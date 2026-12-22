@@ -84,7 +84,7 @@ def performance_gate(op, native, total, mounted):
     failures = []
     if total > limit:
         failures.append(f"{op}: {total:.1f} ms exceeds {limit:.1f} ms")
-    if op != "build" and total >= mounted:
+    if op in ("search", "git") and total >= mounted:
         failures.append(f"{op}: not faster than mounted access")
     return failures
 
@@ -174,7 +174,7 @@ def project_trial(windows, linux):
         head = receive(win)["result"]
         mounted, _, _ = launch(linux, "linux", checkout, project=True)
         with mounted:
-            for op in ("search", "git", "build"):
+            for op in ("search", "git", "core-tests"):
                 samples = []
                 for i in range(6):
                     times = sample(op, windows, checkout, win, mounted, i % 3)

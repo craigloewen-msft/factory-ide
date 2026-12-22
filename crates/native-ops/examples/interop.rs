@@ -362,6 +362,19 @@ fn worker(mounted: bool) -> io::Result<()> {
 
 fn operation(root: &Path, git: &Path, line: &str, project: bool) -> io::Result<()> {
     let start = Instant::now();
+    let cargo = |args: &[&str]| {
+        let mut args = args.to_vec();
+        args.extend([
+            "--offline",
+            "--target-dir",
+            if cfg!(windows) {
+                "target/windows"
+            } else {
+                "target/linux"
+            },
+        ]);
+        run(root, Path::new("cargo"), &args)
+    };
     let result = match line {
         "head" if project => json!(run(root, git, &["rev-parse", "HEAD"])),
         "search" => json!(search(root)),
@@ -369,32 +382,23 @@ fn operation(root: &Path, git: &Path, line: &str, project: bool) -> io::Result<(
             assert!(run(root, git, &["--no-optional-locks", "status", "--porcelain"]).is_empty());
             json!(run(root, git, &["diff"]))
         }
-        "build" => {
-            let mut args = vec!["test", "--lib", "--offline"];
-            if project {
-                if cfg!(windows) {
-                    args.insert(0, "+stable");
-                }
-                args.extend(["--locked", "-p", "kingdom-core"]);
+        "build" if project => {
+            // Let the project's toolchain and default workspace members select the build.
+            cargo(&["build", "--locked"]);
+            json!(true)
+        }
+        "build" => json!(cargo(&["test", "--lib"]).contains("1 passed")),
+        "core-tests" if project => {
+            let mut args = vec!["test", "--lib", "--locked", "-p", "kingdom-core"];
+            if cfg!(windows) {
+                args.insert(0, "+stable");
             }
-            args.extend([
-                "--target-dir",
-                if cfg!(windows) {
-                    "target/windows"
-                } else {
-                    "target/linux"
-                },
-            ]);
-            let output = run(root, Path::new("cargo"), &args);
-            if project {
-                let summary = output
-                    .lines()
-                    .find(|l| l.starts_with("test result: ok."))
-                    .unwrap();
-                json!(summary.split(';').next())
-            } else {
-                json!(output.contains("1 passed"))
-            }
+            let output = cargo(&args);
+            let summary = output
+                .lines()
+                .find(|l| l.starts_with("test result: ok."))
+                .unwrap();
+            json!(summary.split(';').next())
         }
         _ => panic!("unknown trial operation"),
     };
