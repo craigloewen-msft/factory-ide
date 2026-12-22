@@ -487,7 +487,12 @@ fn assemble_with_items(
     // Recorded here rather than in each caller, so the real-folder and
     // proving-ground paths cannot drift -- and only ever *after* a folder has
     // actually opened, so a typo is never remembered and reopened at boot.
-    crate::profile::remember_kingdom(root);
+    // A proving ground is never remembered: it is a rehearsal, reached on
+    // purpose through `FACTORY_REALM`, and remembering it would make every
+    // ordinary start afterwards reopen fake work instead of the user's own.
+    if !kingdom.sandbox {
+        crate::profile::remember_kingdom(root);
+    }
 
     // And the kingdom's wells are brought into line with the agents that are
     // actually alive in it, which is what makes a restart invisible: a
@@ -3481,6 +3486,32 @@ pub(crate) mod tests {
         assert!(
             crate::store::load(&root).is_empty(),
             "and none were recorded to come back on the next open"
+        );
+    }
+
+    /// Opening a proving ground must not replace the real folder boot
+    /// reopens: one rehearsal under `FACTORY_REALM` otherwise sent every
+    /// ordinary start afterwards back to the fake factory.
+    #[tokio::test]
+    async fn a_proving_ground_is_not_remembered_as_the_folder_to_reopen() {
+        let _gate = GLOBAL_KINGDOM.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let _profile = crate::profile::testing::Profile::at(&dir.path().join("profile"));
+
+        let real = dir.path().join("dev");
+        std::fs::create_dir_all(real.join("shopfront")).unwrap();
+        assemble(&real, None).unwrap();
+        let remembered = crate::profile::last_kingdom();
+        assert_eq!(remembered, Some(real.canonicalize().unwrap()));
+
+        let fake = dir.path().join("realm");
+        std::fs::create_dir_all(fake.join("shopfront")).unwrap();
+        std::fs::write(fake.join(crate::mock::MARKER), "").unwrap();
+        assert!(assemble(&fake, None).unwrap().sandbox);
+        assert_eq!(
+            crate::profile::last_kingdom(),
+            remembered,
+            "the real folder is still the one boot reopens"
         );
     }
 
