@@ -381,10 +381,12 @@ fn now_ms() -> i64 {
 }
 
 /// Records that a station started running `cmd` for an item. Not an event.
-pub fn note_command_started(id: &WorkItemId, label: &str, cmd: &str) {
+pub fn note_command_started(id: &WorkItemId, label: &str, cmd: &str) -> i64 {
+    let started = now_ms();
     with_item(id, |item| {
-        item.command_started(kingdom_core::CommandRun::new(label, cmd, now_ms()))
+        item.command_started(kingdom_core::CommandRun::new(label, cmd, started))
     });
+    started
 }
 
 /// Records that the item's running command ended with `exit`.

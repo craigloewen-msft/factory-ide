@@ -102,8 +102,9 @@ async fn run_one(
         }
     }
 
-    super::engine::note_command_started(&bench.item, name, cmd);
-    let ran = tokio::time::timeout(CHECK_PATIENCE, command.output()).await;
+    let started_at = super::engine::note_command_started(&bench.item, name, cmd);
+    let output = super::console::capture(&bench.item, started_at, &mut command);
+    let ran = tokio::time::timeout(CHECK_PATIENCE, output).await;
     let exit = match &ran {
         Ok(Ok(output)) => output.status.code(),
         _ => None,

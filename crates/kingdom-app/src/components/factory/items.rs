@@ -6,6 +6,7 @@
 //! watch an item cross the floor.
 
 use crate::app::KingdomState;
+use crate::factory_api::{ActiveCommand, OutputSource};
 use kingdom_core::{CheckOutcome, Entry, ItemState, Plan, StageKind, ToolOutcome, WorkItem};
 use leptos::prelude::*;
 
@@ -422,77 +423,123 @@ pub(crate) struct ActivityRow {
     pub failed: bool,
     /// Who ran it, when not the item's own agent: a helper agent or the factory.
     pub by: Option<String>,
-    /// The plan and tool call behind the row, so its output can be fetched.
-    /// `None` for the factory's own commands.
-    pub source: Option<(String, String)>,
+    pub source: Option<OutputSource>,
 }
 
-/// Every action an item's runs took -- the agent's tool calls, its helpers'
-/// and the factory's own commands -- merged into one list, newest first.
+pub(crate) const INITIAL_ACTIONS: usize = 50;
+pub(crate) const MORE_ACTIONS: usize = 100;
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct History {
+    pub total: usize,
+    pub running: usize,
+    pub rows: Vec<ActivityRow>,
+}
+
+/// Merge lightweight references first. Even on orders with thousands of
+/// calls, only the visible window needs labels and formatted durations.
 pub(crate) fn history(
     item: &WorkItem,
     runs: &[(&Plan, Option<String>)],
-    now: i64,
-) -> Vec<ActivityRow> {
-    let mut rows: Vec<ActivityRow> = Vec::new();
+    active: &[ActiveCommand],
+    limit: usize,
+) -> History {
+    enum Action<'a> {
+        Tool(
+            &'a Plan,
+            &'a Option<String>,
+            &'a kingdom_core::ToolCall,
+            bool,
+        ),
+        Check(&'a kingdom_core::CommandRun, bool),
+    }
+    let mut actions = Vec::new();
+    let mut running = usize::from(item.running.is_some());
     for (plan, by) in runs {
         for e in &plan.transcript {
             let Entry::Tool(t) = e else { continue };
             let at = t.at.map(|t| t.0).unwrap_or_default();
-            let took = |end: i64| {
-                if t.at.is_some() {
-                    format!(" \u{b7} {}", short_duration(end - at))
-                } else {
-                    String::new()
-                }
-            };
-            let (result, live, failed) = match &t.outcome {
-                None => (format!("running{}", took(now)), true, false),
-                Some(ToolOutcome::Refused { .. }) => ("refused".to_string(), false, true),
-                Some(ToolOutcome::Done { .. }) => (
-                    format!(
-                        "done{}",
-                        t.settled_at.map(|s| took(s.0)).unwrap_or_default()
-                    ),
-                    false,
-                    false,
-                ),
-            };
-            rows.push(ActivityRow {
-                at,
-                what: kingdom_core::describe_action(&t.tool, &t.input),
-                result,
-                live,
-                failed,
-                by: by.clone(),
-                source: Some((plan.id.to_string(), t.id.clone())),
+            let watching = active.iter().any(|c| {
+                matches!(&c.source,
+                OutputSource::Tool(p, id) if p == plan.id.as_str() && *id == t.id)
             });
+            running += usize::from(watching || t.outcome.is_none());
+            actions.push((at, Action::Tool(plan, by, t, watching)));
         }
     }
-    let commands = item
-        .commands
-        .iter()
-        .map(|r| (r, false))
-        .chain(item.running.iter().map(|r| (r, true)));
-    for (r, live) in commands {
-        let result = match (live, r.exit) {
-            (true, _) => "running".to_string(),
-            (_, Some(0)) => "passed".to_string(),
-            (_, Some(c)) => format!("exit {c}"),
-            (_, None) => "did not finish".to_string(),
-        };
-        rows.push(ActivityRow {
-            at: r.started,
-            what: format!("{}: {}", r.label, r.cmd),
-            result: format!("{result} \u{b7} {}", short_duration(r.elapsed_ms(now))),
-            failed: !live && r.exit != Some(0),
-            live,
-            by: Some("factory".into()),
-            source: None,
-        });
+    for r in &item.commands {
+        actions.push((r.started, Action::Check(r, false)));
     }
-    rows.sort_by_key(|r| std::cmp::Reverse(r.at));
-    rows
+    if let Some(r) = &item.running {
+        actions.push((r.started, Action::Check(r, true)));
+    }
+    actions.sort_by_key(|(at, _)| std::cmp::Reverse(*at));
+    let total = actions.len();
+    let mut rows = Vec::with_capacity(total.min(limit));
+    for (at, action) in actions.into_iter().take(limit) {
+        match action {
+            Action::Tool(plan, by, t, watching) => {
+                let took = |end: i64| {
+                    if t.at.is_some() {
+                        format!(" \u{b7} {}", short_duration(end - at))
+                    } else {
+                        String::new()
+                    }
+                };
+                let source = OutputSource::Tool(plan.id.to_string(), t.id.clone());
+                let (result, live, failed) = match &t.outcome {
+                    _ if watching => ("running".into(), true, false),
+                    None => ("running".into(), true, false),
+                    Some(ToolOutcome::Refused { .. }) => ("refused".to_string(), false, true),
+                    Some(ToolOutcome::Done { .. }) => (
+                        format!(
+                            "done{}",
+                            t.settled_at.map(|s| took(s.0)).unwrap_or_default()
+                        ),
+                        false,
+                        false,
+                    ),
+                };
+                rows.push(ActivityRow {
+                    at,
+                    what: kingdom_core::describe_action(&t.tool, &t.input),
+                    result,
+                    live,
+                    failed,
+                    by: by.clone(),
+                    source: (watching || t.outcome.is_some()).then_some(source),
+                });
+            }
+            Action::Check(r, live) => {
+                let result = match (live, r.exit) {
+                    (true, _) => "running".to_string(),
+                    (_, Some(0)) => "passed".to_string(),
+                    (_, Some(c)) => format!("exit {c}"),
+                    (_, None) => "did not finish".to_string(),
+                };
+                rows.push(ActivityRow {
+                    at: r.started,
+                    what: format!("{}: {}", r.label, r.cmd),
+                    result: if live {
+                        result
+                    } else {
+                        format!("{result} · {}", short_duration(r.elapsed_ms(r.started)))
+                    },
+                    failed: !live && r.exit != Some(0),
+                    live,
+                    by: Some("factory".into()),
+                    source: live
+                        .then_some(OutputSource::Check(r.started))
+                        .filter(|s| active.iter().any(|c| &c.source == s)),
+                });
+            }
+        }
+    }
+    History {
+        total,
+        running,
+        rows,
+    }
 }
 
 /// What a card's line tag reads: the line's name, and the pull request's
@@ -571,8 +618,14 @@ mod tests {
         let rows = history(
             &i,
             &[(&run, None), (&helper, Some("helper".into()))],
-            12_000,
-        );
+            &[ActiveCommand {
+                source: OutputSource::Tool(helper.id.to_string(), "b".into()),
+                started: 9000,
+                label: "helper".into(),
+            }],
+            INITIAL_ACTIONS,
+        )
+        .rows;
         let seen: Vec<_> = rows
             .iter()
             .map(|r| (r.what.as_str(), r.result.as_str(), r.live, r.failed))
@@ -580,7 +633,7 @@ mod tests {
         assert_eq!(
             seen,
             vec![
-                ("bash: cargo build", "running \u{b7} 3s", true, false),
+                ("bash: cargo build", "running", true, false),
                 ("tests: cargo test", "exit 101 \u{b7} 4s", false, true),
                 ("read_file: x.rs", "done \u{b7} 2s", false, false),
             ]
@@ -588,9 +641,49 @@ mod tests {
         assert_eq!(rows[0].by.as_deref(), Some("helper"));
         // Tool rows name their call so its output can be opened; the
         // factory's own commands do not.
-        assert_eq!(rows[0].source, Some((helper.id.to_string(), "b".into())));
+        assert_eq!(
+            rows[0].source,
+            Some(OutputSource::Tool(helper.id.to_string(), "b".into()))
+        );
         assert_eq!(rows[1].source, None);
         assert_eq!(short_duration(3_720_000), "1h 2m");
+    }
+
+    #[test]
+    fn activity_pages_do_not_hide_a_running_background_build() {
+        let mut run = plan();
+        let active = ActiveCommand {
+            source: OutputSource::Tool(run.id.to_string(), "0".into()),
+            started: 1,
+            label: "build".into(),
+        };
+        for n in 0..=152 {
+            if [0, 50, 51, 150, 151, 152].contains(&n) {
+                for page in 0..3 {
+                    let h = history(
+                        &item(),
+                        &[(&run, None)],
+                        std::slice::from_ref(&active),
+                        INITIAL_ACTIONS + MORE_ACTIONS * page,
+                    );
+                    assert_eq!(h.total, n);
+                    assert_eq!(h.rows.len(), n.min(50 + 100 * page));
+                    assert_eq!(h.running, usize::from(n > 0));
+                    for (idx, row) in h.rows.iter().enumerate() {
+                        assert_eq!(row.at, (n - idx) as i64);
+                        assert_eq!(row.live, row.at == 1);
+                    }
+                }
+            }
+            let mut call = kingdom_core::ToolCall::started(
+                n.to_string(),
+                "bash",
+                serde_json::json!({"cmd":"build"}),
+            );
+            call.at = Some(kingdom_core::Timestamp(n as i64 + 1));
+            call.outcome = Some(ToolOutcome::done("returned a handle"));
+            run.transcript.push(Entry::Tool(call));
+        }
     }
 
     fn plan() -> Plan {

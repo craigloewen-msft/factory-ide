@@ -237,7 +237,7 @@ async fn check_after_rebase(id: &kingdom_core::WorkItemId, tree: &Path) -> Optio
         return None;
     }
     super::engine::note_doing(id, Some("compiling the work on the latest base".into()));
-    super::engine::note_command_started(
+    let started = super::engine::note_command_started(
         id,
         "ship: re-check after rebase",
         "cargo check --workspace --all-targets",
@@ -247,11 +247,11 @@ async fn check_after_rebase(id: &kingdom_core::WorkItemId, tree: &Path) -> Optio
     if let Some(target) = crate::tools::plan_cargo_target(tree) {
         cargo.env("CARGO_TARGET_DIR", target);
     }
-    let out = cargo
+    cargo
         .args(["check", "--workspace", "--all-targets", "--quiet"])
         .current_dir(tree)
-        .output()
-        .await;
+        .stdin(std::process::Stdio::null());
+    let out = super::console::capture(id, started, &mut cargo).await;
     let (code, why) = match out {
         Ok(o) if o.status.success() => (0, None),
         Ok(o) => {

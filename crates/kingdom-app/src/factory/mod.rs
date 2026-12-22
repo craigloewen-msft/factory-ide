@@ -9,6 +9,7 @@
 //! all ([`engine`]). After shipping, [`watch`] looks for escapes, and
 //! [`kaizen`] files and applies what the retro proposes.
 
+pub(crate) mod console;
 pub mod engine;
 pub mod executors;
 pub mod intake;

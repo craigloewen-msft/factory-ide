@@ -438,35 +438,36 @@ fn kill(input: &Value) -> ToolOutcome {
     ToolOutcome::done(job.signal(signal))
 }
 
-/// The output so far of the command a tool call started, if this process
-/// still holds it: its last `lines` lines, and whether it is still running.
+/// Only send identities to the caller; the work order resolves ownership
+/// and labels before returning anything to the browser.
+pub fn running_calls() -> Vec<(kingdom_core::PlanId, String)> {
+    jobs()
+        .lock()
+        .unwrap()
+        .values()
+        .filter(|j| j.finished().is_none())
+        .filter_map(|j| j.owner.clone())
+        .collect()
+}
+
 pub fn live_output(
     plan: &kingdom_core::PlanId,
     call: &str,
-    lines: usize,
-) -> Option<(String, bool)> {
-    let registry = match jobs().lock() {
-        Ok(r) => r,
-        Err(poisoned) => poisoned.into_inner(),
-    };
-    let job = registry
+) -> Option<crate::factory_api::ConsoleOutput> {
+    let job = jobs()
+        .lock()
+        .ok()?
         .values()
         .filter(|j| {
             j.owner
                 .as_ref()
                 .is_some_and(|(p, c)| p == plan && c == call)
         })
-        .max_by_key(|j| j.started)?;
-    let (body, skipped) = match job.output.lock() {
-        Ok(ring) => ring.tail(lines),
-        Err(poisoned) => poisoned.into_inner().tail(lines),
-    };
-    let text = if skipped > 0 {
-        format!("[{skipped} earlier lines not shown]\n{body}")
-    } else {
-        body
-    };
-    Some((text, job.finished().is_none()))
+        .max_by_key(|j| j.started)?
+        .clone();
+    let running = job.finished().is_none();
+    let output = job.preview.lock().ok()?.snapshot(running);
+    Some(output)
 }
 
 /// Drops handles that finished long ago.
@@ -493,6 +494,7 @@ struct Job {
     pgid: i32,
     started: Instant,
     output: Mutex<Ring>,
+    preview: Mutex<crate::factory::console::Preview>,
     /// Set once, by the reaper. A watch channel rather than a `Notify` because
     /// `wait` must work for a caller that arrives *after* the process is
     /// already dead -- a notification has no such memory, and that caller would
@@ -578,16 +580,13 @@ impl Job {
             pgid: child.id() as i32,
             started: Instant::now(),
             output: Mutex::new(Ring::new(RING_BYTES)),
+            preview: Mutex::default(),
             end,
             signalled: Mutex::new(None),
             owner,
         });
 
-        // Plain threads rather than async reads: the crate's tokio has no
-        // `io-util`, so a child's pipes cannot be read asynchronously here. Two
-        // blocking readers per command is the honest cost of that, and it keeps
-        // stdout and stderr interleaved into one ring the way a terminal shows
-        // them.
+        // Two blocking readers interleave stdout and stderr into one ring.
         let readers: Vec<_> = [stdout.map(Pipe::Out), stderr.map(Pipe::Err)]
             .into_iter()
             .flatten()
@@ -773,6 +772,7 @@ impl Pipe {
             match source.read(&mut chunk) {
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
+                    job.preview.lock().unwrap().append(&chunk[..n]);
                     pending.extend_from_slice(&chunk[..n]);
                     while let Some(at) = pending.iter().position(|b| *b == b'\n') {
                         let line: Vec<u8> = pending.drain(..=at).collect();
@@ -1087,7 +1087,7 @@ mod tests {
         let plan = kingdom_core::PlanId::new("live-output-test");
         let owner = Some((plan.clone(), "call-1".to_string()));
         let job = Job::spawn(
-            "echo first; sleep 5",
+            "printf first; sleep 5",
             std::env::temp_dir(),
             vec![],
             vec![],
@@ -1097,14 +1097,17 @@ mod tests {
         jobs().lock().unwrap().insert(job.id.clone(), job.clone());
         let mut seen = None;
         for _ in 0..50 {
-            seen = live_output(&plan, "call-1", 100);
-            if seen.as_ref().is_some_and(|(t, _)| t.contains("first")) {
+            seen = live_output(&plan, "call-1");
+            if seen.as_ref().is_some_and(|o| o.text.contains("first")) {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        assert_eq!(seen, Some(("first".to_string(), true)));
-        assert_eq!(live_output(&plan, "call-2", 100), None);
+        let seen = seen.unwrap();
+        assert_eq!(seen.text, "first");
+        assert!(seen.running && seen.quiet_ms.is_some());
+        assert!(running_calls().contains(&(plan.clone(), "call-1".into())));
+        assert_eq!(live_output(&plan, "call-2"), None);
         job.signal(libc::SIGKILL);
     }
 

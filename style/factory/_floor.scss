@@ -202,10 +202,9 @@ details.card.direct {
 .item-rail {
   min-width: 0;
   display: flex; flex-direction: column;
-  .rail-tabs { display: flex; gap: 4px; margin-bottom: 6px; background: var(--bg, #111); }
+  .rail-tabs { display: flex; flex-wrap: wrap; gap: 4px; margin-bottom: 6px; background: var(--bg, #111); }
   .rail-tab { flex: 1; padding: 4px 8px; border: 1px solid var(--line, #333); background: none; color: inherit; border-radius: 4px; cursor: pointer; }
   .rail-tab.on { border-color: var(--accent, #4a9eff); color: var(--accent, #4a9eff); }
-  .card.activity { max-height: none; }
 }
 @media (min-width: 1101px) and (min-height: 900px) {
   .item-top {
@@ -230,13 +229,39 @@ details.logbook {
   > summary { cursor: pointer; display: flex; align-items: baseline; gap: 10px; h2 { margin: 0; } }
 }
 
-// What an item's stations are running: its own column, scrolling inside.
+// The rail (or the page on small screens) scrolls the history. Only the
+// console needs its own scrollbar. Keep metadata separate from long commands.
 .card.activity {
-  display: flex; flex-direction: column;
-  max-height: 60vh; max-height: 60dvh;
-  min-width: 0;
-  .now, .faint { overflow-wrap: anywhere; }
-  .activity-scroll { flex: 1; min-height: 0; overflow-y: auto; margin-top: 4px; }
+  min-width: 0; overflow-wrap: anywhere;
+  .watch-command {
+    width: 100%; margin-top: 6px; text-align: left; white-space: normal;
+    flex-wrap: wrap; color: var(--cyan); padding: 6px 8px;
+    &[aria-pressed=true] { border-color: currentColor; }
+    .mono { min-width: 0; color: var(--text); }
+  }
+  .watch-panel { margin-top: 10px; }
+  .watch-panel .row { justify-content: space-between; }
+  .activity-count { margin: 10px 0 4px; }
+  .activity-entry {
+    display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 2px 8px;
+    padding: 5px 0; border-top: 1px solid var(--line-soft);
+    .result { text-align: right; color: var(--muted); }
+    &.live, &.live .result { color: var(--cyan); }
+    &.failed .result { color: var(--red); }
+    .output-toggle, .action-name, .command-output { grid-column: 1 / -1; min-width: 0; }
+  }
+  .output-toggle {
+    background: none; border: 0; padding: 0; color: inherit; cursor: pointer;
+    font: inherit; text-align: left; white-space: normal; overflow-wrap: anywhere;
+    &:hover { text-decoration: underline; }
+    &:focus-visible { outline: 2px solid var(--cyan); }
+  }
+  pre.live-output {
+    margin: 5px 0; max-height: min(18em, 35vh); overflow: auto;
+    white-space: pre-wrap; overflow-wrap: anywhere; color: var(--text);
+    padding: 8px; border-radius: 4px; background: var(--bg);
+  }
+  .load-more { width: 100%; justify-content: center; margin-top: 6px; }
 }
 
 // What an item is doing right now, on its card.
@@ -249,23 +274,3 @@ details.logbook {
   &.live .dot { opacity: 1; animation: activity-pulse 1.4s ease-in-out infinite; }
 }
 @keyframes activity-pulse { 50% { opacity: .25; } }
-
-// Everything an item has run, on its order page.
-.activity-timeline {
-  width: 100%; border-collapse: collapse; margin-top: 4px;
-  td { padding: 1px 6px 1px 0; vertical-align: top; overflow-wrap: anywhere; }
-  td:first-child { white-space: nowrap; }
-  .result { max-width: 8em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  tr.live { color: var(--accent, #4a9eff); font-weight: 600; }
-  tr.failed .result { color: var(--red, #d9534f); }
-  .output-toggle {
-    background: none; border: 0; padding: 0 4px 0 0; color: inherit; cursor: pointer; font: inherit;
-    &:focus-visible { outline: 2px solid var(--accent, #4a9eff); }
-  }
-  tr.output td { padding: 2px 0 6px; }
-  pre.live-output {
-    margin: 0; max-height: 16em; overflow: auto; white-space: pre-wrap;
-    font-weight: 400; padding: 6px; border-radius: 4px;
-    background: var(--sunken, rgba(127, 127, 127, .1));
-  }
-}

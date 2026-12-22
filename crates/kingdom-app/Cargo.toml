@@ -38,6 +38,7 @@ leptos_axum = { version = "0.8", optional = true }
 # `ws` for the chamber's push channel; see `watch.rs`.
 axum = { version = "0.8", features = ["ws"], optional = true }
 tokio = { version = "1", features = [
+    "io-util",
     "rt-multi-thread",
     "macros",
     "net",

@@ -1041,39 +1041,131 @@ pub(crate) fn discussion_brief(item: &WorkItem, changed: &[String], question: &s
     brief
 }
 
-/// What a work order's tool call has printed: the live tail of a command
-/// still running, or what the call settled with. `None` when there is
-/// nothing to show yet -- a running call that is not a command.
-#[server(ToolOutput, "/api")]
+/// A tool is identified by its owning run and call. Stations run one check
+/// per work order at a time; its start stamp identifies the invocation.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum OutputSource {
+    Tool(String, String),
+    Check(i64),
+}
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ActiveCommand {
+    pub source: OutputSource,
+    pub label: String,
+    pub started: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ConsoleOutput {
+    pub text: String,
+    pub running: bool,
+    pub quiet_ms: Option<i64>,
+}
+
+/// A background job can still be running long after its tool call returned.
+/// Discover it independently of the browser's current history window.
+#[server(ActiveCommands, "/api")]
+pub async fn active_commands(item: String) -> Result<Vec<ActiveCommand>, ServerFnError> {
+    let item = kingdom_core::WorkItemId::new(item);
+    let jobs = crate::tools::bash::running_calls();
+    let k = crate::api::lock()?;
+    let mut active = Vec::new();
+    for (plan, call) in jobs {
+        if k.managing_item(&plan).as_ref() != Some(&item) {
+            continue;
+        }
+        let Some(p) = k.plan(&plan) else { continue };
+        let Some(t) = p.transcript.iter().rev().find_map(|e| match e {
+            kingdom_core::Entry::Tool(t) if t.id == call => Some(t),
+            _ => None,
+        }) else {
+            continue;
+        };
+        let who = if p.spawned_by.is_some() {
+            format!("helper: {}", p.title)
+        } else {
+            "agent".into()
+        };
+        active.push(ActiveCommand {
+            source: OutputSource::Tool(plan.to_string(), call),
+            label: format!(
+                "{who} · {}",
+                kingdom_core::describe_action(&t.tool, &t.input)
+            ),
+            started: t.at.map_or(0, |at| at.0),
+        });
+    }
+    if let Some(r) = k
+        .items
+        .iter()
+        .find(|i| i.id == item)
+        .and_then(|i| i.running.as_ref())
+    {
+        if crate::factory::console::preview(&item, r.started).is_some() {
+            active.push(ActiveCommand {
+                source: OutputSource::Check(r.started),
+                label: format!("factory · {}: {}", r.label, r.cmd),
+                started: r.started,
+            });
+        }
+    }
+    active.sort_by_key(|c| std::cmp::Reverse(c.started));
+    Ok(active)
+}
+
+/// Only read a command or a saved result that belongs to this work order.
+/// `None` means the preview is gone for good, unlike a failed request.
+#[server(name = ToolOutput, prefix = "/api", input = leptos::server_fn::codec::Json)]
 pub async fn tool_output(
     item: String,
-    plan: String,
-    call: String,
-) -> Result<Option<String>, ServerFnError> {
+    source: OutputSource,
+    live: bool,
+) -> Result<Option<ConsoleOutput>, ServerFnError> {
     let item = kingdom_core::WorkItemId::new(item);
-    let plan = kingdom_core::PlanId::new(plan);
-    let (owner, known) = {
-        let k = crate::api::lock()?;
-        let known = k.plan(&plan).is_some_and(|p| {
-            p.transcript
-                .iter()
-                .any(|e| matches!(e, kingdom_core::Entry::Tool(t) if t.id == call))
-        });
-        (k.managing_item(&plan), known)
+    let k = crate::api::lock()?;
+    let unknown = || {
+        if live {
+            Ok(None)
+        } else {
+            Err(fail("That action is not part of this work order."))
+        }
     };
-    if owner.as_ref() != Some(&item) || !known {
-        return Err(fail("That action is not part of this work order."));
-    }
-    if let Some((text, true)) = crate::tools::bash::live_output(&plan, &call, 200) {
-        return Ok(Some(text));
-    }
-    let settled = crate::api::snapshot(&plan).and_then(|p| {
-        p.transcript.iter().find_map(|e| match e {
-            kingdom_core::Entry::Tool(t) if t.id == call && t.outcome.is_some() => {
-                Some(t.report().to_string())
+    match source {
+        OutputSource::Check(started) => {
+            let Some(i) = k.items.iter().find(|i| i.id == item) else {
+                return unknown();
+            };
+            let running = i.running.as_ref().is_some_and(|r| r.started == started);
+            if !running && !i.commands.iter().any(|r| r.started == started) {
+                return unknown();
             }
-            _ => None,
-        })
-    });
-    Ok(settled.or_else(|| crate::tools::bash::live_output(&plan, &call, 200).map(|(t, _)| t)))
+            drop(k);
+            Ok(crate::factory::console::preview(&item, started)
+                .map(|preview| preview.lock().unwrap().snapshot(running)))
+        }
+        OutputSource::Tool(plan, call) => {
+            let plan = kingdom_core::PlanId::new(plan);
+            if k.managing_item(&plan).as_ref() != Some(&item) {
+                return unknown();
+            }
+            let Some(t) = k.plan(&plan).and_then(|p| {
+                p.transcript.iter().rev().find_map(|e| match e {
+                    kingdom_core::Entry::Tool(t) if t.id == call => Some(t),
+                    _ => None,
+                })
+            }) else {
+                return unknown();
+            };
+            if live {
+                drop(k);
+                return Ok(crate::tools::bash::live_output(&plan, &call));
+            }
+            Ok(Some(ConsoleOutput {
+                text: t.report().into(),
+                running: t.outcome.is_none(),
+                quiet_ms: None,
+            }))
+        }
+    }
 }

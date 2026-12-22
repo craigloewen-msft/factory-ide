@@ -7,12 +7,14 @@
 use super::andon::RemedyBar;
 use super::intake::{risk_class, RestartFromIntake};
 use super::items::{
-    check_tally, history, now_doing, outcome_of, pill_of, ticking_clock, whereabouts, Stepper,
+    check_tally, history, now_doing, outcome_of, pill_of, short_duration, ticking_clock,
+    whereabouts, Stepper,
 };
 use crate::app::KingdomState;
 use crate::components::conversation::ConversationOf;
 use crate::components::terminal_view::TerminalView;
 use crate::components::{Conversation, Prose, ReviewReport};
+use crate::factory_api::{ActiveCommand, ConsoleOutput, OutputSource};
 use kingdom_core::{
     CheckOutcome, ItemState, PlanId, ReviewComment, ReviewEvent, StageKind, TrailKind, Verdict,
     WorkItem, WorkItemId,
@@ -315,167 +317,301 @@ fn ItemActions(item: Memo<Option<WorkItem>>) -> impl IntoView {
     }
 }
 
-/// What the item is doing now, what it is waiting on, and everything its
-/// agents and stations have run: a column beside the traveler and trail whose
-/// timeline scrolls inside a bounded card.
+/// Recreate the history window and console only when navigating to another order.
 #[component]
 fn Activity(item: Memo<Option<WorkItem>>) -> impl IntoView {
+    let id = Memo::new(move |_| item.with(|i| i.as_ref().map(|i| i.id.to_string())));
+    move || id.get().map(|id| view! { <ActivityLog item=item id=id/> })
+}
+
+#[component]
+fn ActivityLog(item: Memo<Option<WorkItem>>, id: String) -> impl IntoView {
+    use super::items::{History, INITIAL_ACTIONS, MORE_ACTIONS};
     let state = expect_context::<KingdomState>();
     let now = ticking_clock();
-    let open: RwSignal<Option<(String, String)>> = RwSignal::new(None);
-    // The open row's output, refetched on every tick while one is open so a
-    // running command can be watched as it goes.
-    let output: RwSignal<Option<String>> = RwSignal::new(None);
+    let poll = Memo::new(move |_| now.get() / 2000);
+    let id = StoredValue::new(id);
+    let limit = RwSignal::new(INITIAL_ACTIONS);
+    let active = RwSignal::new(Vec::<ActiveCommand>::new());
+    let selected = RwSignal::new(None::<ActiveCommand>);
+    let expanded = RwSignal::new(None::<OutputSource>);
+    let busy = RwSignal::new(false);
     Effect::new(move |_| {
-        let _ = now.get();
-        let Some((plan, call)) = open.get() else {
+        let _ = poll.get();
+        if busy.get_untracked() {
             return;
-        };
-        let Some(item_id) = item.get_untracked().map(|i| i.id.to_string()) else {
-            return;
-        };
+        }
+        busy.set(true);
         leptos::task::spawn_local(async move {
-            let text =
-                match crate::factory_api::tool_output(item_id.clone(), plan.clone(), call.clone())
-                    .await
-                {
-                    Ok(Some(t)) if !t.is_empty() => t,
-                    Ok(Some(_)) => "No output yet.".to_string(),
-                    Ok(None) => "No output until it finishes.".to_string(),
-                    Err(e) => format!("Could not read its output: {e}"),
-                };
-            // Only if the same row is still open when the answer lands.
-            if open.get_untracked() == Some((plan, call)) {
-                output.set(Some(text));
-            }
-        });
-    });
-    move || {
-        let i = item.get()?;
-        let t = now.get();
-        let (current, rows) = state.kingdom.with(|k| {
-            let plan = i.run.as_ref().and_then(|id| k.plan(id));
-            // Every run the item has had, and the helpers each one sent.
-            let mine: Vec<&kingdom_core::Plan> = k
-                .plans
-                .iter()
-                .filter(|p| p.managed_by.as_ref() == Some(&i.id))
-                .collect();
-            let mut runs: Vec<(&kingdom_core::Plan, Option<String>)> =
-                mine.iter().map(|p| (*p, None)).collect();
-            for p in &k.plans {
-                if let Some(s) = &p.spawned_by {
-                    if mine.iter().any(|m| m.id == s.parent) {
-                        runs.push((p, Some(format!("helper: {}", p.title))));
-                    }
+            let Some(id) = id.try_get_value() else { return };
+            if let Ok(commands) = crate::factory_api::active_commands(id).await {
+                if active.try_with_untracked(|old| *old != commands) == Some(true) {
+                    active.set(commands);
                 }
             }
-            (now_doing(&i, plan, t), history(&i, &runs, t))
+            busy.try_set(false);
         });
-        let live = rows.iter().filter(|r| r.live).count();
-        let empty = current.is_none() && rows.is_empty();
-        let summary = current.map(|(c, _)| format!("Now: {c}"));
-        Some(view! {
-            <div class="card activity small">
-                <h2>"Activity"</h2>
-                {summary.map(|s| view! { <div class="mono now">{s}</div> })}
-                <div class="faint">
-                    {if empty {
-                        "No activity yet.".to_string()
-                    } else {
-                        format!("{} actions, {live} running now", rows.len())
-                    }}
-                </div>
-                <div class="activity-scroll">
-                <table class="activity-timeline mono">
-                    {rows
-                        .into_iter()
-                        .map(|r| {
-                            let class = if r.live {
-                                "live"
-                            } else if r.failed {
-                                "failed"
-                            } else {
-                                ""
-                            };
-                            let source = r.source.clone();
-                            let has_output = source.is_some();
-                            let panel_id = source
-                                .as_ref()
-                                .map(|(p, c)| format!("output-{p}-{c}"))
-                                .unwrap_or_default();
-                            let is_open = {
-                                let source = source.clone();
-                                move || source.is_some() && open.get() == source
-                            };
-                            let toggle = {
-                                let source = source.clone();
-                                move |_| {
-                                    if source.is_some() {
-                                        output.set(None);
-                                        open.update(|o| {
-                                            *o = if *o == source { None } else { source.clone() }
-                                        });
-                                    }
-                                }
-                            };
-                            let class = if source.is_some() {
-                                format!("{class} clickable")
-                            } else {
-                                class.to_string()
-                            };
-                            let panel = {
-                                let is_open = is_open.clone();
-                                let panel_id = panel_id.clone();
-                                move || {
-                                    is_open().then(|| view! {
-                                        <tr class="output" id=panel_id.clone()>
-                                            <td colspan="3">
-                                                <pre class="live-output">
-                                                    {move || output.get().unwrap_or_else(|| "Loading\u{2026}".into())}
-                                                </pre>
-                                            </td>
-                                        </tr>
-                                    })
-                                }
-                            };
-                            view! {
-                                <tr class=class>
-                                    <td class="faint">
-                                        {has_output.then(|| {
-                                            let is_open = is_open.clone();
-                                            view! {
-                                                <button
-                                                    type="button"
-                                                    class="output-toggle"
-                                                    title="Show its output"
-                                                    aria-label="Show its output"
-                                                    aria-expanded=move || is_open().to_string()
-                                                    aria-controls=panel_id.clone()
-                                                    on:click=toggle
-                                                >
-                                                    {let is_open = is_open.clone(); move || if is_open() { "\u{25be}" } else { "\u{25b8}" }}
-                                                </button>
-                                            }
-                                        })}
-                                        {crate::components::conversation::clock(
-                                            Some(kingdom_core::Timestamp(r.at)),
-                                        )}
-                                    </td>
-                                    <td>
-                                        {r.by.map(|b| view! { <span class="faint">{b}" \u{b7} "</span> })}
-                                        {r.what}
-                                    </td>
-                                    <td class="result">{r.result}</td>
-                                </tr>
-                                {panel}
-                            }
-                        })
-                        .collect_view()}
-                </table>
-                </div>
-            </div>
+    });
+    let current = move || {
+        item.with(|i| {
+            let i = i.as_ref()?;
+            state
+                .kingdom
+                .with(|k| now_doing(i, i.run.as_ref().and_then(|p| k.plan(p)), now.get()))
+                .map(|(text, _)| format!("Now: {text}"))
         })
+    };
+    // Only the timers and console depend on the clock, not the history DOM.
+    let rows = Memo::new(move |_| {
+        item.with(|i| {
+            let Some(i) = i else {
+                return History::default();
+            };
+            state.kingdom.with(|k| {
+                let runs: Vec<_> = k
+                    .plans
+                    .iter()
+                    .filter(|p| k.managing_item(&p.id).as_ref() == Some(&i.id))
+                    .map(|p| {
+                        (
+                            p,
+                            p.spawned_by
+                                .as_ref()
+                                .map(|_| format!("helper: {}", p.title)),
+                        )
+                    })
+                    .collect();
+                active.with(|jobs| history(i, &runs, jobs, limit.get()))
+            })
+        })
+    });
+    let watch = move |command| {
+        expanded.set(None);
+        selected.set(Some(command));
+    };
+    view! {
+        <div class="card activity small">
+            <h2>"Activity"</h2>
+            <div class="mono now">{current}</div>
+            {move || active.get().into_iter().enumerate().map(|(n, command)| {
+                let label = command.label.clone();
+                let source = command.source.clone();
+                view! {
+                    <button type="button" class="btn sm watch-command"
+                        aria-pressed=move || selected.with(|s| s.as_ref().is_some_and(|c| c.source == source)).to_string()
+                        on:click=move |_| watch(command.clone())>
+                        <strong>{if n == 0 { "View live output" } else { "Watch" }}</strong>
+                        <span class="mono">{label}</span>
+                    </button>
+                }
+            }).collect_view()}
+            {move || selected.get().map(|c| view! {
+                <div class="watch-panel">
+                    <div class="row wrap"><strong>{c.label}</strong>
+                        <button type="button" class="btn sm ghost" on:click=move |_| selected.set(None)>"Close"</button>
+                    </div>
+                    <CommandOutput id=id source=c.source started=Some(c.started) poll=poll now=now/>
+                </div>
+            })}
+            <div class="faint activity-count">{move || rows.with(|h| if h.total == 0 {
+                "No activity yet.".to_string()
+            } else {
+                format!("Showing {} of {} actions · {} running", h.rows.len(), h.total, h.running)
+            })}</div>
+            <div class="activity-timeline mono">
+                {move || rows.get().rows.into_iter().map(|r| {
+                    let at = r.at;
+                    let live = r.live;
+                    let result = r.result;
+                    let action = view! {
+                        {r.by.map(|by| view! { <span class="faint">{by}" · "</span> })}
+                        {r.what}
+                    };
+                    let control = match r.source {
+                        Some(source) => {
+                            let key = source.clone();
+                            let is_open = move || expanded.with(|s| s.as_ref() == Some(&key));
+                            let output = source.clone();
+                            let toggle = move || {
+                                if let Some(command) = active.with(|list| list.iter().find(|c| c.source == source).cloned()) {
+                                    watch(command);
+                                    #[cfg(feature = "hydrate")]
+                                    request_animation_frame(move || {
+                                        if let Some(panel) = document().query_selector(".watch-panel").ok().flatten() {
+                                            panel.scroll_into_view_with_bool(false);
+                                        }
+                                    });
+                                } else {
+                                    selected.set(None);
+                                    expanded.update(|open| *open = (open.as_ref() != Some(&source)).then(|| source.clone()));
+                                }
+                            };
+                            let on_key = toggle.clone();
+                            let shown = is_open.clone();
+                            view! {
+                                <button type="button" class="output-toggle" title="Show output"
+                                    aria-expanded=move || shown().to_string() on:click=move |_| toggle()
+                                    on:keydown=move |ev| if ev.key() == "Enter" {
+                                        ev.prevent_default();
+                                        if !ev.repeat() { on_key(); }
+                                    }>
+                                    <span aria-hidden="true">{let open = is_open.clone(); move || if open() { "▾ " } else { "▸ " }}</span>
+                                    {action}
+                                </button>
+                                {move || is_open().then(|| view! {
+                                    <CommandOutput id=id source=output.clone() started=None poll=poll now=now/>
+                                })}
+                            }.into_any()
+                        }
+                        None => view! { <div class="action-name">{action}</div> }.into_any(),
+                    };
+                    view! {
+                        <div class="activity-entry" class:live=live class:failed=r.failed>
+                            <span class="faint">{crate::components::conversation::clock(Some(kingdom_core::Timestamp(at)))}</span>
+                            <span class="result">{move || if live && at > 0 {
+                                format!("running · {}", short_duration(now.get() - at))
+                            } else { result.clone() }}</span>
+                            {control}
+                        </div>
+                    }
+                }).collect_view()}
+            </div>
+            {move || rows.with(|h| (h.rows.len() < h.total).then(|| view! {
+                <button type="button" class="btn sm load-more"
+                    on:click=move |_| limit.update(|n| *n += MORE_ACTIONS)>"Load more"</button>
+            }))}
+        </div>
+    }
+}
+
+#[derive(Default)]
+struct ConsoleState {
+    latest: Option<ConsoleOutput>,
+    // The server's tail rolls forward even at a fixed scroll offset.
+    paused_text: Option<String>,
+    error: Option<String>,
+    expired: bool,
+}
+
+impl ConsoleState {
+    fn refresh(&mut self, result: Result<Option<ConsoleOutput>, ServerFnError>) {
+        self.error = match result {
+            Ok(Some(output)) => {
+                self.latest = Some(output);
+                None
+            }
+            Ok(None) => {
+                self.expired = true;
+                Some("This preview has expired.".into())
+            }
+            Err(e) => Some(format!("Could not read output. Retrying… {e}")),
+        };
+    }
+
+    fn should_poll(&self) -> bool {
+        !self.expired && self.latest.as_ref().is_none_or(|o| o.running)
+    }
+
+    fn set_following(&mut self, follow: bool) {
+        if follow {
+            self.paused_text = None;
+        } else if self.paused_text.is_none() {
+            self.paused_text = self.latest.as_ref().map(|o| o.text.clone());
+        }
+    }
+
+    fn text(&self) -> &str {
+        if let Some(text) = &self.paused_text {
+            return text;
+        }
+        match &self.latest {
+            Some(o) if o.text.is_empty() && !o.running => "No output.",
+            Some(o) => &o.text,
+            None if self.error.is_some() => "",
+            None => "Loading…",
+        }
+    }
+
+    fn status(&self, started: Option<i64>, now: impl FnOnce() -> i64) -> Option<String> {
+        let o = self.latest.as_ref()?;
+        if self.error.is_some() {
+            return Some("Output is stale".into());
+        }
+        let start = started?;
+        if !o.running {
+            return Some("Finished".into());
+        }
+        let quiet = o.quiet_ms.map_or_else(
+            || "No output yet".into(),
+            |ms| format!("Last output {} ago", short_duration(ms)),
+        );
+        Some(format!(
+            "Running {} · {quiet}",
+            short_duration(now() - start)
+        ))
+    }
+}
+
+/// This component owns one selection. Its signals are disposed when closed
+/// or switched, so a late reply cannot overwrite a different command.
+#[component]
+fn CommandOutput(
+    id: StoredValue<String>,
+    source: OutputSource,
+    started: Option<i64>,
+    poll: Memo<i64>,
+    now: RwSignal<i64>,
+) -> impl IntoView {
+    let state = RwSignal::new(ConsoleState::default());
+    let following = Memo::new(move |_| state.with(|s| s.paused_text.is_none()));
+    let text = Memo::new(move |_| state.with(|s| s.text().to_owned()));
+    let pending = RwSignal::new(false);
+    let console = NodeRef::<leptos::html::Pre>::new();
+    Effect::new(move |_| {
+        let _ = poll.get();
+        if pending.get_untracked() || !state.with_untracked(ConsoleState::should_poll) {
+            return;
+        }
+        pending.set(true);
+        let source = source.clone();
+        let item = id.get_value();
+        leptos::task::spawn_local(async move {
+            let result = crate::factory_api::tool_output(item, source, started.is_some()).await;
+            state.try_update(|s| s.refresh(result));
+            pending.try_set(false);
+        });
+    });
+    #[cfg(feature = "hydrate")]
+    Effect::new(move |_| {
+        text.track();
+        if following.get() {
+            request_animation_frame(move || {
+                if following.try_get_untracked() == Some(true) {
+                    if let Some(el) = console.try_get_untracked().flatten() {
+                        el.set_scroll_top(el.scroll_height());
+                    }
+                }
+            });
+        }
+    });
+    let status = move || state.with(|s| s.status(started, || now.get()));
+    view! {
+        <div class="command-output">
+            <div class="muted">{status}</div>
+            <div role="alert">{move || state.with(|s| s.error.clone())}</div>
+            <pre class="live-output mono" node_ref=console tabindex="0" on:scroll=move |_| {
+                #[cfg(feature = "hydrate")]
+                if let Some(el) = console.try_get_untracked().flatten() {
+                    let at_bottom = el.scroll_height() - el.client_height() - el.scroll_top() <= 4;
+                    if following.get_untracked() != at_bottom {
+                        state.update(|s| s.set_following(at_bottom));
+                    }
+                }
+            }>{move || text.get()}</pre>
+            {move || (!following.get()).then(|| view! {
+                <button type="button" class="btn sm" on:click=move |_| state.update(|s| s.set_following(true))>"Jump to latest"</button>
+            })}
+        </div>
     }
 }
 
@@ -994,6 +1130,68 @@ fn Trail(item: Memo<Option<WorkItem>>) -> impl IntoView {
 
 #[cfg(test)]
 mod tests {
+    use super::{ConsoleOutput, ConsoleState, ServerFnError};
+
+    fn tail(first: usize, running: bool) -> ConsoleOutput {
+        ConsoleOutput {
+            text: (first..first + 200)
+                .map(|n| format!("line {n}\n"))
+                .collect(),
+            running,
+            quiet_ms: Some(1000),
+        }
+    }
+
+    #[test]
+    fn expired_preview_keeps_last_text_but_stops_polling() {
+        let mut state = ConsoleState::default();
+        state.refresh(Ok(Some(tail(1, true))));
+        state.refresh(Ok(None));
+        assert!(!state.should_poll());
+        assert_eq!(state.text(), tail(1, true).text);
+        assert_eq!(
+            state.status(Some(0), || 5000).as_deref(),
+            Some("Output is stale")
+        );
+        assert!(state.error.unwrap().contains("expired"));
+    }
+
+    #[test]
+    fn temporary_preview_error_retries_and_recovers() {
+        let mut state = ConsoleState::default();
+        state.refresh(Ok(Some(tail(1, true))));
+        state.refresh(Err(ServerFnError::new("offline")));
+        assert!(state.should_poll());
+        assert_eq!(state.text(), tail(1, true).text);
+        assert_eq!(
+            state.status(Some(0), || 5000).as_deref(),
+            Some("Output is stale")
+        );
+        state.refresh(Ok(Some(tail(51, true))));
+        assert!(state.error.is_none());
+        assert!(state
+            .status(Some(0), || 7000)
+            .unwrap()
+            .starts_with("Running"));
+        assert_eq!(state.text(), tail(51, true).text);
+    }
+
+    #[test]
+    fn paused_scrollback_survives_rollover_and_completion() {
+        let mut state = ConsoleState::default();
+        state.refresh(Ok(Some(tail(1, true))));
+        state.set_following(false);
+        state.refresh(Ok(Some(tail(51, true))));
+        assert_eq!(state.text(), tail(1, true).text);
+        assert!(state.should_poll());
+        state.refresh(Ok(Some(tail(101, false))));
+        assert!(!state.should_poll());
+        assert_eq!(state.text(), tail(1, true).text);
+        assert_eq!(state.status(Some(0), || 9000).as_deref(), Some("Finished"));
+        state.set_following(true);
+        assert_eq!(state.text(), tail(101, false).text);
+    }
+
     /// On a screen with room to spare, the header stays pinned and the
     /// activity rail is bounded and scrolls inside; smaller screens scroll
     /// as one page (see `tests/item_page_small_screens.rs`).
