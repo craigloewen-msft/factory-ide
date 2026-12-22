@@ -377,6 +377,8 @@ pub async fn advance_review(
 pub enum Finish {
     /// It is done. The plan settles with this outcome.
     Settled(Outcome),
+    /// Work was landed or preserved, but cleanup could not finish.
+    CleanupPending(Outcome, String),
     /// It could not be done, in words worth showing verbatim. The plan keeps
     /// whatever status it had, because nothing about it has changed.
     Refused(String),
@@ -427,7 +429,7 @@ pub async fn merge(
     // folder. Saying so plainly beats pretending to merge (a lie) or refusing
     // (a plan the user cannot close).
     match ready_to_land(city_root, workspace, message).await? {
-        Ready::Land { .. } => land(city_root, workspace).await,
+        Ready::Land { commit, .. } => land(city_root, workspace, &commit).await,
         Ready::InPlace(outcome) => Ok(Finish::Settled(outcome)),
         Ready::Refused(why) => Ok(Finish::Refused(why)),
         Ready::Diverged(why) => Ok(Finish::Diverged(why)),
@@ -446,11 +448,35 @@ pub enum Ready {
     /// that lands is the tree that was built and verified.
     Land {
         rebased: bool,
+        /// Pin the revision before checks run rather than merging a moving branch.
+        commit: String,
     },
     /// Working in place: there is nothing to land, it is already there.
     InPlace(Outcome),
     Refused(String),
     Diverged(String),
+}
+
+/// Never let Git discover the parent repository from a partially removed
+/// checkout. In particular, retrying after a lost response must not run
+/// `git add -A` against the user's own staged changes.
+async fn checked_worktree(workspace: &Workspace) -> Result<&Path, WorktreeError> {
+    let tree = Path::new(&workspace.path);
+    if !tree.join(".git").is_file()
+        || git(tree, &["symbolic-ref", "--quiet", "HEAD"])
+            .await?
+            .trim()
+            != format!(
+                "refs/heads/{}",
+                workspace.branch.as_deref().unwrap_or_default()
+            )
+    {
+        return Err(WorktreeError::Git(format!(
+            "The recorded worktree or branch at {} is no longer there. Check the project history before retrying.",
+            workspace.path
+        )));
+    }
+    Ok(tree)
 }
 
 /// Squashes an isolated plan's work onto the tip of its base, and checks the
@@ -490,17 +516,24 @@ pub async fn ready_to_land(
         )));
     }
 
-    let worktree = PathBuf::from(&workspace.path);
-    match squash_onto(&worktree, base, message).await? {
+    let worktree = checked_worktree(workspace).await?;
+    match squash_onto(worktree, base, message).await? {
         Squash::Diverged(why) => Ok(Ready::Diverged(why)),
-        Squash::Ready { rebased } => Ok(Ready::Land { rebased }),
+        Squash::Ready { rebased } => Ok(Ready::Land {
+            rebased,
+            commit: head_of(worktree).await?,
+        }),
     }
 }
 
 /// Moves the base forward to a plan's work, which [`ready_to_land`] has just
 /// made ready, and removes the plan's worktree and branch -- the second half
 /// of [`merge`].
-pub async fn land(city_root: &Path, workspace: &Workspace) -> Result<Finish, WorktreeError> {
+pub async fn land(
+    city_root: &Path,
+    workspace: &Workspace,
+    expected: &str,
+) -> Result<Finish, WorktreeError> {
     let (Some(branch), Some(base)) = (workspace.branch.as_deref(), workspace.base.as_deref())
     else {
         return Ok(Finish::Refused(
@@ -508,7 +541,26 @@ pub async fn land(city_root: &Path, workspace: &Workspace) -> Result<Finish, Wor
         ));
     };
 
+    let tree = checked_worktree(workspace).await?;
+    if head_of(tree).await? != expected {
+        return Ok(Finish::Refused(
+            "The order changed during verification. Verify it again before landing.".into(),
+        ));
+    }
     reclaim_plan_target(city_root, workspace).await?;
+
+    // Verification can take minutes. Git merges into the current checkout,
+    // not necessarily the branch we saw when preparing the order.
+    let destination = format!("refs/heads/{base}");
+    if git(city_root, &["rev-parse", "--symbolic-full-name", "HEAD"])
+        .await?
+        .trim()
+        != destination
+    {
+        return Ok(Finish::Refused(format!(
+            "The project is no longer on {base}. Switch back to {base} and try again."
+        )));
+    }
 
     // Only ever a fast-forward: the plan's branch is now one commit on top of
     // `base`. `--autostash` sets the user's own uncommitted edits aside and
@@ -517,7 +569,7 @@ pub async fn land(city_root: &Path, workspace: &Workspace) -> Result<Finish, Wor
     // the stash) and that is a plain refusal in git's words.
     if let Err(e) = git(
         city_root,
-        &["merge", "--ff-only", "--autostash", "--quiet", branch],
+        &["merge", "--ff-only", "--autostash", "--quiet", expected],
     )
     .await
     {
@@ -527,22 +579,39 @@ pub async fn land(city_root: &Path, workspace: &Workspace) -> Result<Finish, Wor
         )));
     }
 
-    let commit = head_of(city_root).await?;
+    // Check the named ref, not HEAD: it may now identify a different branch.
+    let commit = git(city_root, &["rev-parse", "--verify", &destination])
+        .await?
+        .trim()
+        .to_string();
+    if commit != expected {
+        return Ok(Finish::Refused(format!("Git completed but {base} is not at {expected}. Check the project history before retrying. The order worktree was kept.")));
+    }
 
-    // The work has landed, so the checkout is now genuinely disposable. `-d`
-    // rather than `-D`: the safe delete, which succeeds only *because* the
-    // branch is merged, so a bug here refuses rather than destroys.
-    git(
-        city_root,
-        &["worktree", "remove", "--force", &workspace.path],
-    )
-    .await?;
-    git(city_root, &["branch", "-d", branch]).await?;
-
-    Ok(Finish::Settled(Outcome::Merged {
+    // The fast-forward has already happened. A file held open on Windows,
+    // for example, can still prevent Git from removing the checkout. Never
+    // report this as a refused merge or retry the landing. Keep the branch
+    // if its worktree could not be removed, and only ever delete with -d.
+    let outcome = Outcome::Merged {
         commit,
         into: base.to_string(),
-    }))
+    };
+    let cleanup = async {
+        git(
+            city_root,
+            &["worktree", "remove", "--force", &workspace.path],
+        )
+        .await?;
+        git(city_root, &["branch", "-d", branch]).await
+    }
+    .await;
+    Ok(match cleanup {
+        Ok(_) => Finish::Settled(outcome),
+        Err(e) => Finish::CleanupPending(outcome, format!(
+            "The commit landed on {base}. Cleanup is incomplete for {} (branch {branch}): {e}. Check the worktree and branch before removing either. Do not merge again.",
+            workspace.path
+        )),
+    })
 }
 
 /// What [`squash_onto`] left behind.
@@ -1124,12 +1193,12 @@ pub async fn archive(
         }));
     };
 
-    let worktree = PathBuf::from(&workspace.path);
+    let worktree = checked_worktree(workspace).await?;
     // Committed first, or `worktree remove --force` would throw the work away --
     // which would make archiving a destructive act wearing a gentle name.
-    commit_pending(&worktree, message).await?;
+    commit_pending(worktree, message).await?;
 
-    let tip = head_of(&worktree).await?;
+    let tip = head_of(worktree).await?;
 
     // The branch `base` names will have moved by the time anyone restores, so
     // the sha is recorded now -- it is what the patch was cut from, and what a
@@ -1160,16 +1229,35 @@ pub async fn archive(
 
     reclaim_plan_target(city_root, workspace).await?;
 
-    git(
+    let removal = git(
         city_root,
         &["worktree", "remove", "--force", &workspace.path],
     )
-    .await?;
+    .await;
+    // Windows can remove the .git link and unregister the worktree before
+    // failing to delete an open file. A retry in that directory would now
+    // operate on the parent checkout. Settle only with a verified branch.
+    let warning = if let Err(error) = removal {
+        let saved = git(
+            city_root,
+            &["rev-parse", "--verify", &format!("refs/heads/{branch}")],
+        )
+        .await?;
+        if saved.trim() != tip {
+            return Err(error);
+        }
+        Some(format!(
+            "Archived on {branch}, but cleanup is incomplete for {}: {error}. Keep the branch and check the remaining files before removing them.",
+            workspace.path
+        ))
+    } else {
+        None
+    };
 
     // Two conditions, both load-bearing. Without a patch the branch is the only
     // copy of the work. And a branch Kingdom did not create is the user's own:
     // deleting that would be destroying his work, not tidying up after ours.
-    let pruned = if patch.is_some() && branch.starts_with(BRANCH_PREFIX) {
+    let pruned = if warning.is_none() && patch.is_some() && branch.starts_with(BRANCH_PREFIX) {
         // `-D`, because the branch was never merged -- that is the whole point.
         // A failure here is untidiness, not lost work, so it does not fail the
         // archive; the branch simply stays, and the outcome says so.
@@ -1178,14 +1266,18 @@ pub async fn archive(
         false
     };
 
-    Ok(Finish::Settled(Outcome::Archived {
+    let outcome = Outcome::Archived {
         branch: branch.to_string(),
         tip,
         base: base.to_string(),
         base_commit,
         patch,
         pruned,
-    }))
+    };
+    Ok(match warning {
+        Some(why) => Finish::CleanupPending(outcome, why),
+        None => Finish::Settled(outcome),
+    })
 }
 
 /// Closes a review: its checkout and its scratch branch go, and nothing lands.
@@ -1707,7 +1799,7 @@ mod tests {
 
         let still = prepare(root, &WorkspaceMode::Fresh, "still").await.unwrap();
         commit(&PathBuf::from(&still.path), "a.txt", "a").await;
-        let Ready::Land { rebased } = ready_to_land(root, &still, "A").await.unwrap() else {
+        let Ready::Land { rebased, .. } = ready_to_land(root, &still, "A").await.unwrap() else {
             panic!("must be ready to land");
         };
         assert!(
@@ -1718,7 +1810,7 @@ mod tests {
         let moved = prepare(root, &WorkspaceMode::Fresh, "moved").await.unwrap();
         commit(&PathBuf::from(&moved.path), "b.txt", "b").await;
         commit(root, "c.txt", "c").await;
-        let Ready::Land { rebased } = ready_to_land(root, &moved, "B").await.unwrap() else {
+        let Ready::Land { rebased, .. } = ready_to_land(root, &moved, "B").await.unwrap() else {
             panic!("must be ready to land");
         };
         assert!(rebased, "the base moved, so the work must be re-checked");
@@ -1823,6 +1915,185 @@ mod tests {
         };
     }
 
+    #[tokio::test]
+    async fn landing_refuses_a_switched_or_detached_destination_after_verification() {
+        let dir = repo().await;
+        let root = dir.path();
+        let ws = prepare(root, &WorkspaceMode::Fresh, "verified")
+            .await
+            .unwrap();
+        let tree = Path::new(&ws.path);
+        std::fs::write(tree.join("extra.txt"), "verified").unwrap();
+        let Ready::Land {
+            commit: expected, ..
+        } = ready_to_land(root, &ws, "land").await.unwrap()
+        else {
+            panic!("expected a prepared commit");
+        };
+        let before = head_of(root).await.unwrap();
+        assert_ne!(expected, before);
+        git(root, &["branch", "other"]).await.unwrap();
+        for target in ["other", "--detach"] {
+            git(root, &["switch", target]).await.unwrap();
+            let checkout = git(root, &["rev-parse", "--abbrev-ref", "HEAD"])
+                .await
+                .unwrap();
+            assert!(matches!(
+                land(root, &ws, &expected).await.unwrap(),
+                Finish::Refused(_)
+            ));
+            assert_eq!(
+                git(root, &["rev-parse", "--abbrev-ref", "HEAD"])
+                    .await
+                    .unwrap(),
+                checkout
+            );
+            for name in ["main", "other", "HEAD"] {
+                assert_eq!(
+                    git(root, &["rev-parse", name]).await.unwrap().trim(),
+                    before
+                );
+            }
+            assert!(!root.join("extra.txt").exists());
+            assert_eq!(head_of(tree).await.unwrap(), expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn landing_requires_the_prepared_commit_on_the_named_base() {
+        let dir = repo().await;
+        let root = dir.path();
+        let ws = prepare(root, &WorkspaceMode::Fresh, "verify-tip")
+            .await
+            .unwrap();
+        let tree = Path::new(&ws.path);
+        let Ready::Land {
+            commit: expected, ..
+        } = ready_to_land(root, &ws, "no changes").await.unwrap()
+        else {
+            panic!("expected a prepared commit");
+        };
+        // Git will return success (already up to date), but the destination
+        // is now a different commit from the one we verified.
+        commit(root, "user.txt", "user").await;
+        let before = head_of(root).await.unwrap();
+        let Finish::Refused(why) = land(root, &ws, &expected).await.unwrap() else {
+            panic!("a successful git exit is not enough");
+        };
+        assert!(why.contains(&expected));
+        assert_eq!(head_of(tree).await.unwrap(), expected);
+        assert_eq!(head_of(root).await.unwrap(), before);
+    }
+
+    #[tokio::test]
+    async fn landing_does_not_merge_a_new_unverified_order_tip() {
+        let dir = repo().await;
+        let root = dir.path();
+        let ws = prepare(root, &WorkspaceMode::Fresh, "new-tip")
+            .await
+            .unwrap();
+        let tree = Path::new(&ws.path);
+        let Ready::Land {
+            commit: expected, ..
+        } = ready_to_land(root, &ws, "land").await.unwrap()
+        else {
+            panic!("expected a prepared commit");
+        };
+        commit(tree, "unchecked.txt", "new").await;
+        assert!(matches!(
+            land(root, &ws, &expected).await.unwrap(),
+            Finish::Refused(_)
+        ));
+        assert_eq!(head_of(root).await.unwrap(), expected);
+        assert!(tree.join("unchecked.txt").exists());
+    }
+
+    #[tokio::test]
+    async fn a_changed_order_branch_refuses_writes() {
+        let dir = repo().await;
+        let root = dir.path();
+        let ws = prepare(root, &WorkspaceMode::Fresh, "changed")
+            .await
+            .unwrap();
+        let tree = Path::new(&ws.path);
+        git(tree, &["switch", "-c", "personal"]).await.unwrap();
+        std::fs::write(tree.join("personal.txt"), "personal").unwrap();
+        assert!(ready_to_land(root, &ws, "land").await.is_err());
+        assert!(land(root, &ws, &head_of(tree).await.unwrap())
+            .await
+            .is_err());
+        assert!(archive(root, &ws, &root.join("archive.patch"), "archive")
+            .await
+            .is_err());
+        assert_eq!(
+            git(tree, &["status", "--porcelain"]).await.unwrap().trim(),
+            "?? personal.txt"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_partial_checkout_cannot_commit_the_parent_on_retry() {
+        let dir = repo().await;
+        let root = dir.path();
+        let ws = prepare(root, &WorkspaceMode::Fresh, "interrupted")
+            .await
+            .unwrap();
+        let tree = Path::new(&ws.path);
+        std::fs::write(tree.join("extra.txt"), "order").unwrap();
+        // The caller missed the successful landing. Recreate the directory
+        // left behind when Windows couldn't unlink a file during removal.
+        assert!(matches!(
+            merge(root, &ws, "land").await.unwrap(),
+            Finish::Settled(_)
+        ));
+        std::fs::create_dir_all(tree).unwrap();
+        std::fs::write(tree.join("extra.txt"), "order").unwrap();
+        std::fs::write(root.join("mine.txt"), "staged").unwrap();
+        git(root, &["add", "mine.txt"]).await.unwrap();
+        let head = head_of(root).await.unwrap();
+        let staged = git(root, &["diff", "--cached"]).await.unwrap();
+        let retry = ready_to_land(root, &ws, "retry").await;
+        assert_eq!(head_of(root).await.unwrap(), head);
+        assert!(retry.is_err());
+        assert!(archive(root, &ws, &root.join("retry.patch"), "retry")
+            .await
+            .is_err());
+        assert_eq!(head_of(root).await.unwrap(), head);
+        assert_eq!(git(root, &["diff", "--cached"]).await.unwrap(), staged);
+    }
+
+    #[tokio::test]
+    async fn a_locked_worktree_does_not_turn_a_landing_into_a_refusal() {
+        let dir = repo().await;
+        let root = dir.path();
+        let ws = prepare(root, &WorkspaceMode::Fresh, "locked")
+            .await
+            .unwrap();
+        let tree = Path::new(&ws.path);
+        std::fs::write(tree.join("extra.txt"), "new").unwrap();
+        // Like an open Windows handle, a Git lock denies removal after merge.
+        git(root, &["worktree", "lock", &ws.path]).await.unwrap();
+        let finish = merge(root, &ws, "Add extra").await.unwrap();
+        let Finish::CleanupPending(Outcome::Merged { commit, into }, warning) = finish else {
+            panic!("expected the landed commit with a cleanup warning");
+        };
+        assert_eq!(into, "main");
+        assert_eq!(commit, head_of(root).await.unwrap());
+        assert_eq!(
+            std::fs::read_to_string(root.join("extra.txt")).unwrap(),
+            "new"
+        );
+        assert!(warning.contains(&ws.path));
+        assert!(tree.exists());
+        assert_eq!(
+            git(root, &["rev-parse", &ws.branch.unwrap()])
+                .await
+                .unwrap()
+                .trim(),
+            commit
+        );
+    }
+
     /// The happy path, and the answer to the question this module deferred:
     /// a worktree is disposable exactly when its work has landed.
     #[tokio::test]
@@ -1896,6 +2167,38 @@ mod tests {
             text.contains("user's line"),
             "the user's edit is kept: {text}"
         );
+    }
+
+    #[tokio::test]
+    async fn an_archive_with_failed_cleanup_keeps_the_branch_and_patch() {
+        let dir = repo().await;
+        let root = dir.path();
+        let ws = prepare(root, &WorkspaceMode::Fresh, "busy").await.unwrap();
+        let patch = root.join("saved.patch");
+        std::fs::write(Path::new(&ws.path).join("extra.txt"), "saved").unwrap();
+        git(root, &["worktree", "lock", &ws.path]).await.unwrap();
+        let finish = archive(root, &ws, &patch, "Save work").await.unwrap();
+        let Finish::CleanupPending(
+            Outcome::Archived {
+                branch,
+                tip,
+                pruned: false,
+                ..
+            },
+            warning,
+        ) = finish
+        else {
+            panic!("expected the saved branch with a cleanup warning");
+        };
+        assert!(warning.contains(&ws.path));
+        assert_eq!(
+            git(root, &["rev-parse", &branch]).await.unwrap().trim(),
+            tip
+        );
+        git(root, &["apply", "--check", "saved.patch"])
+            .await
+            .unwrap();
+        assert!(!root.join("extra.txt").exists());
     }
 
     /// Archiving's whole promise: the checkout goes, the work does not.

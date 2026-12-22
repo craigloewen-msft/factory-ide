@@ -4,7 +4,14 @@ Build from this workspace with Windows Rust + Git for Windows, and WSL Rust:
   cargo.exe +stable build --locked -p native-ops --release --example interop --target-dir 'C:\\path\\to\\scratch'
   cargo build --locked -p native-ops --release --example interop
   python3 scripts/windows-trial.py /mnt/c/path/to/scratch/release/examples/interop.exe "${CARGO_TARGET_DIR:-target}/release/examples/interop"
-Only the mounted comparison and cleanup checks inspect Windows paths from WSL.
+Add --project before the binaries for the real-project trial. It exports this
+repository's HEAD (excluding .factory) into Windows temp storage and runs the
+kingdom-core tests on both platforms. Run only on trusted commits. Requires
+Windows tar.exe and cached dependencies on both hosts for locked offline tests.
+Numbers are in ms: standalone Windows, Windows via WSL, Linux via mount, and
+round trip minus worker time (diagnostic only). Sample 0 is warmup. Both modes
+fail if a warm median exceeds the larger of 1.2x native and native + 100 ms,
+or if search or Git is not faster than mounted access.
 """
 import json
 import os
@@ -33,7 +40,7 @@ def fixture_env():
     return dict(env, GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_NOSYSTEM="1")
 
 
-def launch(binary, system, mount=None, slow=False):
+def launch(binary, system, mount=None, slow=False, project=False):
     env = fixture_env()
     if mount:
         # Warm a separate index. Reusing Windows stat data makes Linux Git
@@ -43,6 +50,8 @@ def launch(binary, system, mount=None, slow=False):
             sp.run(["git", *args], cwd=mount, env=env, check=True)
     started = monotonic()
     flags = ["--mounted"] if mount else ["--slow-test"] if slow else []
+    if project:
+        flags.append("--project")
     # Do not let SIGPIPE kill WSL's relay before the Windows job can see
     # request EOF. Popen's context manager closes both pipes on exit.
     process = sp.Popen([binary, *flags], cwd=mount, env=env, restore_signals=False,
@@ -70,7 +79,18 @@ def measure(process, op):
     return response["us"] / 1000, elapsed
 
 
+def performance_gate(op, native, total, mounted):
+    limit = max(1.2 * native, native + 100)
+    failures = []
+    if total > limit:
+        failures.append(f"{op}: {total:.1f} ms exceeds {limit:.1f} ms")
+    if op != "build" and total >= mounted:
+        failures.append(f"{op}: not faster than mounted access")
+    return failures
+
+
 def compare(windows, linux):
+    failures = []
     win, root, _ = launch(windows, "windows")
     with win:
         control, _, _ = launch(linux, "linux")
@@ -91,11 +111,88 @@ def compare(windows, linux):
                 measure(via_mount, op)
                 samples = [(*measure(win, op), measure(via_mount, op)[0]) for _ in range(5)]
                 native, total, mounted = map(median, zip(*samples))
+                failures.extend(performance_gate(op, native, total, mounted))
                 print(f"{op} x5 medians (ms): Windows {native:.1f}, round trip {total:.1f}, "
                       f"mounted {mounted:.1f}; overhead within budget: "
                       f"{total <= max(1.2 * native, native + 100)}", flush=True)
         assert via_mount.returncode == 0
     assert win.returncode == 0
+    assert not failures, f"Performance gate missed: {failures}"
+
+
+def sample(op, windows, checkout, win, mounted, rotation):
+    # Rotate the order to avoid systematically favoring the second Windows run.
+    routes = [None, win, mounted]
+    results = {}
+    times = {}
+    for process in routes[rotation:] + routes[:rotation]:
+        if process is None:
+            # Standalone Windows, timing the operation without process startup.
+            response = json.loads(sp.check_output(
+                [windows, "--direct", op], cwd=checkout, env=fixture_env(), timeout=300))
+            times[process] = response["us"] / 1000
+        else:
+            start = monotonic()
+            send(process, op)
+            response = receive(process)
+            times[process] = (monotonic() - start) * 1000
+            if process is win:
+                # Compare the same call's timers, not independent samples.
+                overhead = times[win] - response["us"] / 1000
+        assert response["op"] == op
+        result = response["result"]
+        if op == "search":
+            assert "examples/interop.rs:" in result and "[Stopped" not in result
+            result = sorted(result.splitlines())
+        elif op == "git":
+            assert result == ""
+        else:
+            assert result.startswith("test result: ok.") and " 0 passed" not in result
+        results[process] = result
+    assert results[None] == results[win] == results[mounted], results
+    return times[None], times[win], times[mounted], overhead
+
+
+def project_trial(windows, linux):
+    # Only the Windows supervisor owns and removes this disposable checkout.
+    source = Path(__file__).resolve().parents[1]
+    env = fixture_env()
+    revision = sp.check_output(["git", "rev-parse", "HEAD"], cwd=source, env=env, text=True).strip()
+    win, root, _ = launch(windows, "windows", project=True)
+    failed = []
+    with win:
+        checkout = Path(sp.check_output(["wslpath", "-u", root], text=True).strip())
+        assert checkout.name == "fixture" and not any(checkout.iterdir())
+        with TemporaryDirectory() as temp:
+            archive = Path(temp) / "source.tar"
+            sp.run(["git", "archive", "-o", archive, revision, "--", ":!.factory"],
+                   cwd=source, env=env, check=True)
+            print(revision, "archive bytes:", archive.stat().st_size, flush=True)
+            with archive.open("rb") as data:
+                sp.run(["tar.exe", "-xf", "-", "-C", root], stdin=data, check=True)
+        send(win, "prepare")
+        head = receive(win)["result"]
+        mounted, _, _ = launch(linux, "linux", checkout, project=True)
+        with mounted:
+            for op in ("search", "git", "build"):
+                samples = []
+                for i in range(6):
+                    times = sample(op, windows, checkout, win, mounted, i % 3)
+                    print(op, i, [round(t, 1) for t in times], flush=True)
+                    if i:  # discard warmup
+                        samples.append(times)
+                native, total, via_mount, overhead = map(median, zip(*samples))
+                misses = performance_gate(op, native, total, via_mount)
+                failed.extend(misses)
+                print(f"{op} x5 medians (ms): standalone {native:.1f}, round trip {total:.1f}, "
+                      f"mounted {via_mount:.1f}, outside worker {overhead:.1f}; passed: {not misses}; "
+                      f"mounted speedup: {via_mount / total:.2f}x", flush=True)
+        assert mounted.returncode == 0
+        send(win, "head")
+        assert receive(win)["result"] == head
+        measure(win, "git")
+    assert win.returncode == 0 and not checkout.parent.exists()
+    assert not failed, f"Performance gate missed: {failed}"
 
 
 def check_git_isolation(linux):
@@ -113,8 +210,11 @@ def check_git_isolation(linux):
         index = Path(other) / ".git/index"
         before = index.read_bytes(), git("rev-parse", "HEAD")
         # Bypass launch's environment filter to exercise direct use too.
+        # Invalid wrappers must never reach the fixture's offline Cargo test.
         with sp.Popen([linux], stdin=sp.PIPE, stdout=sp.PIPE, text=True,
-                      env=dict(env, GIT_INDEX_FILE=str(index))) as process:
+                      env=dict(env, GIT_INDEX_FILE=str(index),
+                               RUSTC_WRAPPER="missing-trial-wrapper",
+                               RUSTC_WORKSPACE_WRAPPER="missing-workspace-wrapper")) as process:
             receive(process)
             root = receive(process)["root"]
             send(process, "prepare")
@@ -181,6 +281,13 @@ def check_job(windows, cancel):
 if __name__ == "__main__":
     if not __debug__:
         sys.exit("Run without -O: this trial requires assertions.")
+    if sys.argv[1:] in (["-h"], ["--help"]):
+        sys.exit(print(__doc__))
+    if len(sys.argv) not in (3, 4) or (len(sys.argv) == 4 and sys.argv[1] != "--project"):
+        sys.exit("Usage: windows-trial.py [--project] WINDOWS_EXE LINUX_BINARY")
+    if len(sys.argv) == 4:
+        project_trial(*(Path(arg).absolute() for arg in sys.argv[2:]))
+        sys.exit(0)
     win_exe, linux_exe = (Path(arg).absolute() for arg in sys.argv[1:])
     check_git_isolation(linux_exe)
     check_closed_response(win_exe)

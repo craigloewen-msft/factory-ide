@@ -35,6 +35,10 @@ fn run(dir: &Path, program: &Path, args: &[&str]) -> String {
         .current_dir(dir)
         .args(args)
         .env_remove("CARGO_TARGET_DIR")
+        // Keep direct, helper and mounted Cargo runs comparable. An empty
+        // value also overrides wrappers configured in the host's Cargo home.
+        .env("RUSTC_WRAPPER", "")
+        .env("RUSTC_WORKSPACE_WRAPPER", "")
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env(
             "GIT_CONFIG_GLOBAL",
@@ -86,9 +90,24 @@ fn git_path() -> PathBuf {
         .into()
 }
 
-fn prepare(root: &Path, git_path: &Path) -> Value {
+fn snapshot(root: &Path, git_path: &Path) -> String {
     let git = |args: &[&str]| run(root, git_path, args);
     git(&["init", "-q"]);
+    git(&["add", "."]);
+    git(&[
+        "-c",
+        "user.name=Trial",
+        "-c",
+        "user.email=trial@example.invalid",
+        "commit",
+        "-qm",
+        "fixture",
+    ]);
+    git(&["rev-parse", "HEAD"])
+}
+
+fn prepare(root: &Path, git_path: &Path) -> Value {
+    let git = |args: &[&str]| run(root, git_path, args);
     fs::write(
         root.join(".gitignore"),
         "/.kingdom/\n/target/\n/Cargo.lock\n",
@@ -106,17 +125,7 @@ fn prepare(root: &Path, git_path: &Path) -> Value {
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join(format!("{i}.txt")), "a".repeat(4096)).unwrap();
     }
-    git(&["add", "."]);
-    git(&[
-        "-c",
-        "user.name=Trial",
-        "-c",
-        "user.email=trial@example.invalid",
-        "commit",
-        "-qm",
-        "fixture",
-    ]);
-    let head = git(&["rev-parse", "HEAD"]);
+    let head = snapshot(root, git_path);
     let tree = root.join(WORKTREE_DIR).join("order one");
     let path = tree.to_str().unwrap();
     git(&fresh_worktree("trial", path, "HEAD"));
@@ -238,6 +247,13 @@ fn supervise_job(child: &std::process::Child) -> impl FnOnce() {
 
 fn main() -> io::Result<()> {
     let mounted = env::args().any(|arg| arg == "--mounted");
+    if env::args().nth(1).as_deref() == Some("--direct") {
+        // Standalone baseline: no worker, IPC or supervisor in the measurement.
+        let root = env::current_dir()?;
+        let git = git_path();
+        let op = env::args().nth(2).expect("missing operation");
+        return operation(&root, &git, &op, true);
+    }
     if env::args().nth(1).as_deref() == Some("--worker") {
         return worker(mounted);
     }
@@ -316,6 +332,7 @@ fn worker(mounted: bool) -> io::Result<()> {
         return Ok(());
     }
     let git = git_path();
+    let project = env::args().any(|arg| arg == "--project");
     let root = if mounted {
         env::current_dir()?
     } else {
@@ -327,40 +344,59 @@ fn worker(mounted: bool) -> io::Result<()> {
     reply(json!({"root":root,"git":git}))?;
     for line in input {
         let line = line?;
-        let start = Instant::now();
-        let result = match line.as_str() {
-            "prepare" if !mounted => prepare(&root, &git),
-            "search" => json!(search(&root)),
-            "git" => {
-                assert!(run(
-                    &root,
-                    &git,
-                    &["--no-optional-locks", "status", "--porcelain"]
-                )
-                .is_empty());
-                json!(run(&root, &git, &["diff"]))
-            }
-            "build" => {
-                let output = run(
-                    &root,
-                    Path::new("cargo"),
-                    &[
-                        "test",
-                        "--lib",
-                        "--offline",
-                        "--target-dir",
-                        if cfg!(windows) {
-                            "target/windows"
-                        } else {
-                            "target/linux"
-                        },
-                    ],
-                );
-                json!(output.contains("1 passed"))
-            }
-            _ => panic!("unknown trial operation"),
-        };
-        reply(json!({"op":line,"us":start.elapsed().as_micros(),"result":result}))?;
+        if line == "prepare" && !mounted {
+            let start = Instant::now();
+            let result = if project {
+                assert!(!root.join(".git").exists());
+                json!(snapshot(&root, &git))
+            } else {
+                prepare(&root, &git)
+            };
+            reply(json!({"op":line,"us":start.elapsed().as_micros(),"result":result}))?;
+        } else {
+            operation(&root, &git, &line, project)?;
+        }
     }
     Ok(())
+}
+
+fn operation(root: &Path, git: &Path, line: &str, project: bool) -> io::Result<()> {
+    let start = Instant::now();
+    let result = match line {
+        "head" if project => json!(run(root, git, &["rev-parse", "HEAD"])),
+        "search" => json!(search(root)),
+        "git" => {
+            assert!(run(root, git, &["--no-optional-locks", "status", "--porcelain"]).is_empty());
+            json!(run(root, git, &["diff"]))
+        }
+        "build" => {
+            let mut args = vec!["test", "--lib", "--offline"];
+            if project {
+                if cfg!(windows) {
+                    args.insert(0, "+stable");
+                }
+                args.extend(["--locked", "-p", "kingdom-core"]);
+            }
+            args.extend([
+                "--target-dir",
+                if cfg!(windows) {
+                    "target/windows"
+                } else {
+                    "target/linux"
+                },
+            ]);
+            let output = run(root, Path::new("cargo"), &args);
+            if project {
+                let summary = output
+                    .lines()
+                    .find(|l| l.starts_with("test result: ok."))
+                    .unwrap();
+                json!(summary.split(';').next())
+            } else {
+                json!(output.contains("1 passed"))
+            }
+        }
+        _ => panic!("unknown trial operation"),
+    };
+    reply(json!({"op":line,"us":start.elapsed().as_micros(),"result":result}))
 }

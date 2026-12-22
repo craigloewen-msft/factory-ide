@@ -2382,7 +2382,11 @@ pub(crate) async fn conclude(
     // Read before `finish` is consumed by the `update` below, so both the
     // teardown above and the artifact sweep further down can ask the same
     // question of the same answer.
-    let settled = matches!(finish, Finish::Settled(_));
+    let settled = matches!(finish, Finish::Settled(_) | Finish::CleanupPending(..));
+    let warning = match &finish {
+        Finish::CleanupPending(_, why) => Some(why.clone()),
+        _ => None,
+    };
 
     // Only once the work has actually landed. A refused merge leaves the plan
     // in play, and killing the model's dev server under a plan the user is
@@ -2399,7 +2403,7 @@ pub(crate) async fn conclude(
     let mut kingdom = lock()?;
     let mut filed = false;
     let plan = update(&mut kingdom, plan_id, |p| match finish {
-        Finish::Settled(outcome) => {
+        Finish::Settled(outcome) | Finish::CleanupPending(outcome, _) => {
             // The plan's document outlives the checkout it was written in.
             // Usually this is a no-op -- `file_plan` is write-once and an
             // approved plan was filed at the moment of the grant -- but a plan
@@ -2429,6 +2433,9 @@ pub(crate) async fn conclude(
             }
 
             p.note(NoteKind::Merge, outcome.summary());
+            if let Some(why) = warning {
+                p.note(NoteKind::Merge, why);
+            }
             p.settle(outcome);
         }
         // Nothing about the plan has changed, so nothing about its status

@@ -83,17 +83,19 @@ pub async fn ship(item: &WorkItem) -> Event {
     super::engine::note_command_started(id, "ship: rebase onto base", "git rebase + squash");
     let ready = crate::worktree::ready_to_land(&city_root, &workspace, &message).await;
     super::engine::note_command_finished(id, Some(if ready.is_ok() { 0 } else { 1 }));
-    match ready {
-        Ok(crate::worktree::Ready::Land { rebased: true }) => {
-            if let Some(why) = check_after_rebase(id, Path::new(&workspace.path)).await {
-                return Event::ShipNeedsRework {
-                    why,
-                    results: Vec::new(),
-                };
+    let expected = match ready {
+        Ok(crate::worktree::Ready::Land { rebased, commit }) => {
+            if rebased {
+                if let Some(why) = check_after_rebase(id, Path::new(&workspace.path)).await {
+                    return Event::ShipNeedsRework {
+                        why,
+                        results: Vec::new(),
+                    };
+                }
             }
+            Some(commit)
         }
-        Ok(crate::worktree::Ready::Land { rebased: false }) => {}
-        Ok(crate::worktree::Ready::InPlace(_)) => {}
+        Ok(crate::worktree::Ready::InPlace(_)) => None,
         Ok(crate::worktree::Ready::Refused(why)) => return Event::ShipRefused { why },
         Ok(crate::worktree::Ready::Diverged(why)) => {
             return Event::ShipNeedsRework {
@@ -124,8 +126,8 @@ pub async fn ship(item: &WorkItem) -> Event {
             "git merge --squash"
         },
     );
-    let finish = if workspace.is_isolated() {
-        crate::worktree::land(&city_root, &workspace).await
+    let finish = if let Some(commit) = expected {
+        crate::worktree::land(&city_root, &workspace, &commit).await
     } else {
         crate::worktree::merge(&city_root, &workspace, &message).await
     };
@@ -140,9 +142,11 @@ pub async fn ship(item: &WorkItem) -> Event {
     };
 
     let landed = match &finish {
-        crate::worktree::Finish::Settled(kingdom_core::Outcome::Merged { commit, into }) => {
-            Some((commit.clone(), into.clone()))
-        }
+        crate::worktree::Finish::Settled(kingdom_core::Outcome::Merged { commit, into })
+        | crate::worktree::Finish::CleanupPending(
+            kingdom_core::Outcome::Merged { commit, into },
+            _,
+        ) => Some((commit.clone(), into.clone())),
         _ => None,
     };
     let why = match &finish {
@@ -348,13 +352,14 @@ async fn ship_pull_request(item: &WorkItem, number: u64) -> Event {
         let pushed = crate::worktree::push_fix(&city_root, &workspace, &commit_message(item)).await;
         super::engine::note_command_finished(
             id,
-            Some(i32::from(!matches!(pushed, Ok(Finish::Settled(_))))),
+            Some(i32::from(!matches!(
+                pushed,
+                Ok(Finish::Settled(_) | Finish::CleanupPending(..))
+            ))),
         );
         match pushed {
-            Ok(Finish::Settled(outcome)) => {
-                let _ =
-                    crate::api::conclude(&run, &workspace, &root, None, Finish::Settled(outcome))
-                        .await;
+            Ok(finish @ (Finish::Settled(_) | Finish::CleanupPending(..))) => {
+                let _ = crate::api::conclude(&run, &workspace, &root, None, finish).await;
             }
             Ok(Finish::Diverged(why)) => {
                 return Event::ShipNeedsRework {

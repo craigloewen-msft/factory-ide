@@ -242,6 +242,38 @@ async fn an_order_is_built_reviewed_and_shipped() {
     assert_eq!(saved[0].state, shipped.state);
 }
 
+#[tokio::test]
+async fn a_landing_with_pending_cleanup_is_recorded_once_with_a_warning() {
+    let _gate = GLOBAL_KINGDOM.lock().await;
+    let floor = floor();
+    let id = engine::create(&CityId::new("c1"), "Add a greeting", line())
+        .unwrap()
+        .id;
+    let waiting = until(&id, "QC", |i| matches!(i.state, ItemState::Waiting(_))).await;
+    let run = waiting.run.unwrap();
+    let ws = crate::api::snapshot(&run).unwrap().workspace;
+    git(&floor.project, &["worktree", "lock", &ws.path]);
+    engine::apply(&id, Event::Verdict(kingdom_core::Verdict::Accept)).unwrap();
+    let item = until(&id, "shipped", |i| i.state.is_settled()).await;
+    let ItemState::Shipped { commit, .. } = item.state else {
+        panic!("a cleanup issue should not refuse the landing");
+    };
+    assert_eq!(git(&floor.project, &["rev-parse", "HEAD"]), commit);
+    assert_eq!(git(&floor.project, &["rev-list", "--count", "HEAD"]), "2");
+    let root = PathBuf::from(&lock().unwrap().root);
+    let saved = crate::store::load(&root)
+        .into_iter()
+        .find(|p| p.id == run)
+        .unwrap();
+    assert!(matches!(
+        saved.outcome,
+        Some(kingdom_core::Outcome::Merged { .. })
+    ));
+    assert!(saved.transcript.iter().any(|entry| matches!(entry,
+        kingdom_core::Entry::Note(note) if note.body.contains("Cleanup is incomplete") && note.body.contains(&ws.path)
+    )));
+}
+
 /// A report for another attempt is refused, so a run cannot move an item on
 /// with an answer to a question it was not asked; the right one is taken.
 /// A discussion at QC reads the run's worktree, answers, can sit beside
