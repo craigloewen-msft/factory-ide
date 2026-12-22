@@ -854,7 +854,7 @@ fn which(program: &str) -> bool {
         .is_some_and(|p| std::env::split_paths(&p).any(|d| d.join(program).is_file()))
 }
 
-fn plan_cargo_target(root: &Path) -> Option<std::path::PathBuf> {
+pub(crate) fn plan_cargo_target(root: &Path) -> Option<std::path::PathBuf> {
     if !root.join("Cargo.toml").is_file() {
         return None;
     }

@@ -224,6 +224,11 @@ cargo clippy --workspace --all-targets --no-default-features --features kingdom-
 cargo check -p kingdom-app --target wasm32-unknown-unknown --features hydrate --no-default-features
 ```
 
+Run build-heavy Cargo commands **one at a time per worktree**. Wait for a
+background test run to finish before starting Clippy or another build. They
+share a target directory and can block each other. Separate worktrees have
+separate targets and can build in parallel.
+
 No test launches a browser by default, so the suite needs nothing installed. The
 exception is opt-in: `cargo test -p kingdom-browser -- --ignored` launches a
 real Chrome. The factory finds Chrome itself at runtime — `PATH`, the usual install

@@ -238,7 +238,12 @@ async fn check_after_rebase(id: &kingdom_core::WorkItemId, tree: &Path) -> Optio
         "ship: re-check after rebase",
         "cargo check --workspace --all-targets",
     );
-    let out = tokio::process::Command::new("cargo")
+    // Use the same target as Build, not one inherited from an outer build.
+    let mut cargo = tokio::process::Command::new("cargo");
+    if let Some(target) = crate::tools::plan_cargo_target(tree) {
+        cargo.env("CARGO_TARGET_DIR", target);
+    }
+    let out = cargo
         .args(["check", "--workspace", "--all-targets", "--quiet"])
         .current_dir(tree)
         .output()
@@ -716,6 +721,57 @@ mod tests {
             number: n,
             url: String::new(),
         }
+    }
+
+    // WO-308: a nested Cargo check must not queue behind builds in the
+    // invoking test runner's target. Use a file there to fail fast instead.
+    #[tokio::test]
+    async fn rebase_check_uses_the_worktrees_own_target() {
+        use std::fs;
+
+        // Re-enter just this test in the fixture so only the child inherits
+        // the unusable target, never other tests running in parallel.
+        let root = std::env::current_dir().unwrap();
+        if root.join("wo-308-parent-target").is_file() {
+            let tree = root.join(".kingdom/rebased");
+            if let Some(why) = super::check_after_rebase(&WorkItemId::new("WO-308"), &tree).await {
+                panic!("{why}");
+            }
+            return;
+        }
+
+        let project = tempfile::tempdir().unwrap();
+        let tree = project.path().join(".kingdom/rebased");
+        fs::create_dir_all(tree.join("src")).unwrap();
+        fs::write(
+            tree.join("Cargo.toml"),
+            "[package]\nname = \"rebased\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[workspace]\n",
+        )
+        .unwrap();
+        fs::write(tree.join("src/lib.rs"), "pub fn valid() {}\n").unwrap();
+        let parent = project.path().join("wo-308-parent-target");
+        fs::write(&parent, "busy").unwrap();
+
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "factory::ship::tests::rebase_check_uses_the_worktrees_own_target",
+            ])
+            .current_dir(project.path())
+            .env("CARGO_TARGET_DIR", &parent)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(fs::read_to_string(parent).unwrap(), "busy");
+        assert!(project
+            .path()
+            .join("target/plans/rebased/debug/deps")
+            .is_dir());
     }
 
     #[test]
