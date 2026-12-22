@@ -1,22 +1,25 @@
-//! The metrics dashboard: decisions, spend, time and tool calls, sliced by
-//! project and model, every row opening onto the orders behind it.
-//!
-//! Every figure comes from [`kingdom_core::insights::compute`].
-
-use super::metrics::{pct, span};
+//! Question-led metrics views. Chart marks and table rows use the same contributors.
+use super::metrics::{pct, span, usd};
 use super::shell::project_href;
 use crate::app::KingdomState;
-use kingdom_core::insights::{Breakdown, Contributor, Decisions, Insights, Row, Split, ToolRow};
+use kingdom_core::insights::{
+    self, Breakdown, Contributor, Decisions, Insights, Row, Series, Split, ToolRow,
+};
+use kingdom_core::range::{day_of, iso, label, DateRange};
+use kingdom_core::{WatchOutcome, WorkItem};
 use leptos::prelude::*;
 
-/// What a row's value measures, so it can be written down.
+mod charts;
+use charts::*;
+
 #[derive(Clone, Copy, PartialEq)]
-pub(crate) enum Unit {
+enum Unit {
     Tokens,
     Ms,
+    MsPerOrder,
     Count,
+    Dollars,
 }
-
 pub(crate) fn tokens(n: f64) -> String {
     let n = n.max(0.0);
     if n >= 1e6 {
@@ -30,228 +33,118 @@ pub(crate) fn tokens(n: f64) -> String {
 
 fn amount(unit: Unit, v: f64) -> String {
     match unit {
+        Unit::Dollars => usd(Some(v)),
         Unit::Tokens => tokens(v),
-        Unit::Ms => span(Some(v as i64)),
+        Unit::Ms | Unit::MsPerOrder => span(Some(v as i64)),
         Unit::Count => format!("{v:.0}"),
-    }
-}
-
-fn usd(x: Option<f64>) -> String {
-    x.map(|x| format!("${x:.2}")).unwrap_or_default()
-}
-
-/// How many orders are measured; under a model filter, the two populations
-/// apart, since tokens and actions follow the model across orders it only
-/// helped on.
-pub(crate) fn orders_note(m: &Insights) -> String {
-    if m.touched == m.items {
-        format!("{} orders measured", m.items)
-    } else {
-        format!(
-            "{} orders mostly on this model (decisions, time) \u{b7} {} it spent on (tokens, actions)",
-            m.items, m.touched
-        )
     }
 }
 
 /// The colour an outcome is drawn in.
 fn tone(key: &str) -> &'static str {
     match key {
-        "accepted" | "verified" => "green",
+        "accepted" | "verified" | "shipped" => "green",
         "changes" | "rework" | "watching" => "amber",
-        "fix" | "done" => "blue",
+        "fix" | "done" | "cost" => "blue",
         "closed" | "floor" => "violet",
         "scrapped" | "escaped" => "red",
         _ => "grey",
     }
 }
 
-#[derive(Clone, Copy, PartialEq)]
-enum Tab {
-    Decisions,
-    Spend,
-    Time,
-    Tools,
-}
-
-const TABS: [(Tab, &str); 4] = [
-    (Tab::Decisions, "Decisions"),
-    (Tab::Spend, "Tokens"),
-    (Tab::Time, "Time"),
-    (Tab::Tools, "Actions"),
-];
-
-/// The dashboard, over `range`; its own project and model filters.
-#[component]
-pub fn Dashboard(range: Memo<kingdom_core::range::DateRange>) -> impl IntoView {
-    let state = expect_context::<KingdomState>();
-    let (project, set_project) = signal(String::new());
-    let (model, set_model) = signal(String::new());
-    let (tab, set_tab) = signal(Tab::Decisions);
-    let data = LocalResource::new(move || {
-        let shell = Some(state.project.get().to_query()).filter(|q| !q.is_empty());
-        let picked = project.get();
-        let project = if picked.is_empty() {
-            shell
-        } else {
-            Some(picked)
-        };
-        let model = Some(model.get()).filter(|m| !m.is_empty());
-        let r = range.get();
-        let (from, to) = (
-            kingdom_core::range::iso(r.from),
-            kingdom_core::range::iso(r.to),
-        );
-        async move { crate::factory_api::factory_insights(project, model, from, to).await }
-    });
-    let picker = move |label: &'static str,
-                       options: Vec<String>,
-                       value: ReadSignal<String>,
-                       set: WriteSignal<String>| {
-        view! {
-            <label class="dash-filter">
-                <span class="tiny faint">{label}</span>
-                <select on:change=move |ev| set.set(event_target_value(&ev))>
-                    <option value="" selected=move || value.get().is_empty()>"All"</option>
-                    {options
-                        .into_iter()
-                        .map(|o| {
-                            let v = o.clone();
-                            view! {
-                                <option value=o.clone() selected=move || value.get() == v>{o.clone()}</option>
-                            }
-                        })
-                        .collect_view()}
-                </select>
-            </label>
-        }
-    };
-    let body = move || match data.get() {
-        None => view! { <p class="sub">"Measuring\u{2026}"</p> }.into_any(),
-        Some(Err(e)) => view! { <div class="callout red">{e.to_string()}</div> }.into_any(),
-        Some(Ok(m)) => {
-            let filters = view! {
-                <div class="dash-filters">
-                    {picker("Project", m.projects.clone(), project, set_project)}
-                    {picker("Model", m.models.clone(), model, set_model)}
-                    <span class="tiny faint">{orders_note(&m)}</span>
-                </div>
-            };
-            let panel = match tab.get() {
-                Tab::Decisions => view! { <DecisionsTab m=m.clone()/> }.into_any(),
-                Tab::Spend => view! {
-                    <BreakdownTab b=m.spend.clone() unit=Unit::Tokens
-                        title="Where the tokens go"
-                        sub="Tokens spent, by the stage, project, model or line that spent them. Open a row for the orders behind it."/>
-                }
-                .into_any(),
-                Tab::Time => view! {
-                    <BreakdownTab b=m.time.clone() unit=Unit::Ms
-                        title="Where the time goes"
-                        sub="Hours from request to finish, by what the order was doing: queued, at a station, waiting on you, or stopped."/>
-                }
-                .into_any(),
-                Tab::Tools => view! { <ToolsTab rows=m.tools.clone()/> }.into_any(),
-            };
-            view! {
-                {filters}
-                <Tiles m=m.clone()/>
-                {panel}
-            }
-            .into_any()
-        }
-    };
-    view! {
-        <div class="dashboard">
-            <div class="dash-tabs" role="tablist">
-                {TABS
-                    .iter()
-                    .map(|&(t, label)| {
-                        view! {
-                            <button role="tab" class="dash-tab" class:on=move || tab.get() == t
-                                on:click=move |_| set_tab.set(t)>{label}</button>
-                        }
-                    })
-                    .collect_view()}
-            </div>
-            {body}
-        </div>
-    }
-}
-
-#[component]
-fn Tiles(m: Insights) -> impl IntoView {
-    let share = |d: &Decisions, key: &str| {
-        let n: f64 = d
-            .outcomes
-            .iter()
-            .filter(|r| r.key == key)
-            .map(|r| r.value)
-            .sum();
-        pct((d.verdicts > 0).then(|| n / d.verdicts as f64))
-    };
-    let top = |rows: &[Row]| {
-        rows.first()
-            .map(|r| r.label.clone())
-            .unwrap_or("\u{2014}".into())
-    };
-    let costliest = {
-        let mut s = m.spend.by_stage.clone();
-        s.sort_by(|a, b| b.value.total_cmp(&a.value));
-        top(&s)
-    };
-    let slowest = {
-        let mut s = m.time.by_stage.clone();
-        s.sort_by(|a, b| b.value.total_cmp(&a.value));
-        top(&s)
-    };
-    let calls: usize = m.tools.iter().map(|t| t.calls).sum();
-    view! {
-        <div class="dash-tiles">
-            <div class="tile">
-                <div class="label">"Designs approved"</div>
-                <div class="value green">{share(&m.design, "accepted")}</div>
-                <div class="tiny faint">{format!("{} changes requested \u{b7} {} verdicts on {} designs", share(&m.design, "changes"), m.design.verdicts, m.design.items)}</div>
-            </div>
-            <div class="tile">
-                <div class="label">"Ship QC accepted"</div>
-                <div class="value green">{share(&m.ship, "accepted")}</div>
-                <div class="tiny faint">{format!("{} sent back \u{b7} {} verdicts on {} orders", share(&m.ship, "rework"), m.ship.verdicts, m.ship.items)}</div>
-            </div>
-            <div class="tile">
-                <div class="label">"Tokens"</div>
-                <div class="value">{tokens(m.tokens as f64)}</div>
-                <div class="tiny faint">{format!("{} \u{b7} costliest: {costliest}", usd(m.usd))}</div>
-            </div>
-            <div class="tile">
-                <div class="label">"Slowest phase"</div>
-                <div class="value small">{slowest}</div>
-                <div class="tiny faint">{format!("{} actions taken", calls)}</div>
-            </div>
-        </div>
-    }
-}
-
-/// A link to an order, and what it contributed.
-fn contributors(list: &[Contributor], unit: Unit) -> impl IntoView {
-    let state = expect_context::<KingdomState>();
-    let items = list
+fn history(order: &WorkItem) -> impl IntoView {
+    let mut rounds = [0, 0];
+    let verdicts = order
+        .verdicts
         .iter()
-        .map(|c| {
-            let href = project_href(&format!("/order/{}", c.id), &state.project.get_untracked());
-            view! {
-                <li>
-                    <a href=href class="mono">{c.id.clone()}</a>
-                    <span class="grow">{c.title.clone()}</span>
-                    <span class="tiny faint">{c.project.clone()}</span>
-                    <span class="tiny">{amount(unit, c.value)}</span>
-                </li>
-            }
+        .map(|v| {
+            let design = insights::is_design(order, v);
+            let station = if design { "Design QC" } else { "Ship QC" };
+            let n = &mut rounds[design as usize];
+            *n += 1;
+            let date =
+                v.at.map(|a| iso(day_of(a)))
+                    .unwrap_or_else(|| "Undated".into());
+            let (_, result) = insights::outcome_of(&v.verdict, design);
+            view! {<div>{format!("{date} · {station} #{n} · {result}")}</div>}
         })
         .collect_view();
-    view! { <ul class="contributors">{items}</ul> }
+    let finish = order
+        .finished()
+        .map(|t| format!("{} · {}", iso(day_of(t)), order.state.label()));
+    let watch = order.outcome.as_ref().map(|o| match o {
+        WatchOutcome::Escaped { at, signal } => format!(
+            "{} · Escaped: {signal}",
+            at.map(|a| iso(day_of(a)))
+                .unwrap_or_else(|| "Undated".into())
+        ),
+        _ => o.label().into(),
+    });
+    view! {<div class="order-history muted">{verdicts}<div>{finish}</div><div>{watch}</div></div>}
 }
 
+/// Order histories already arrive through the shell. Resolve only the visible page.
+fn contributors(list: &[Contributor], unit: Unit) -> impl IntoView {
+    let state = expect_context::<KingdomState>();
+    let list = list.to_vec();
+    let limit = RwSignal::new(insights::CONTRIBUTORS);
+    move || {
+        let page = &list[..list.len().min(limit.get())];
+        let items = state.items.with(|orders| {
+            page.iter().map(|c| {
+                let href = project_href(&format!("/order/{}", c.id), &state.project.get_untracked());
+                let order = orders.iter().find(|i| i.id.as_str() == c.id);
+                let name = order.map(|i| format!("{} · {} · {}", i.title, i.project, i.state.label()));
+                let value = if unit == Unit::Dollars {
+                    usd(order.and_then(|o| o.cost.usd))
+                } else {
+                    amount(unit, c.value)
+                };
+                view! {
+                    <li>
+                        <a href=href class="mono">{c.id.clone()}</a>
+                        <details class="grow"><summary>{name}</summary>{order.map(history)}</details>
+                        <span>{value}</span>
+                    </li>
+                }
+            }).collect_view()
+        });
+        view! {<ul class="contributors">{items}</ul>
+        {(page.len()<list.len()).then(||view!{<button class="btn sm" on:click=move |_|limit.update(|n|*n+=insights::CONTRIBUTORS)>"Show more"</button>})}}
+    }
+}
+
+fn undated(n: usize, noun: &'static str) -> impl IntoView {
+    (n>0).then(||view!{<p class="small muted">{format!("Excluded {n} undated {noun} from the timeline.")}</p>})
+}
+
+fn order_count(n: usize) -> String {
+    format!("{n} {}", if n == 1 { "order" } else { "orders" })
+}
+
+fn ratio(n: usize, total: usize) -> String {
+    pct((total > 0).then(|| n as f64 / total as f64))
+}
+
+fn toggle(labels: &'static [&'static str], selected: RwSignal<usize>) -> impl IntoView {
+    view! {<div class="seg row wrap">{labels.iter().enumerate().map(move |(i,label)|view!{
+        <button class="btn sm" class:on=move ||selected.get()==i aria-pressed=move ||(selected.get()==i).to_string() on:click=move |_|selected.set(i)>{*label}</button>
+    }).collect_view()}</div>}
+}
+
+#[component]
+fn Card(#[prop(into)] title: String, children: Children) -> impl IntoView {
+    let wide = RwSignal::new(false);
+    let table = RwSignal::new(false);
+    view! {<section class="card measure" class:wide=move ||wide.get() class:tabular=move ||table.get()>
+        <h2>{title}</h2>
+        {children()}
+        <div class="card-options">
+            <button on:click=move |_|table.update(|v| *v = !*v)>{move ||if table.get(){"View as chart"}else{"View as table"}}</button>
+            <button on:click=move |_|wide.update(|v| *v = !*v)>{move ||if wide.get(){"Collapse"}else{"Expand"}}</button>
+        </div>
+    </section>}
+}
 /// Ranked bars; each opens onto the orders that contributed.
 fn ranked(rows: &[Row], unit: Unit) -> impl IntoView {
     if rows.is_empty() {
@@ -263,21 +156,27 @@ fn ranked(rows: &[Row], unit: Unit) -> impl IntoView {
         .fold(f64::MIN_POSITIVE, f64::max);
     rows.iter()
         .map(|r| {
-            let tip = format!(
+            let tip = if unit == Unit::MsPerOrder {
+                format!("{} · {}", amount(unit, r.value), order_count(r.count))
+            } else if unit == Unit::Count && r.value == r.count as f64 {
+                format!("{} · {}", order_count(r.count), pct(Some(r.share)))
+            } else { format!(
                 "{} \u{b7} {} \u{b7} {} orders{}",
                 amount(unit, r.value),
                 pct(Some(r.share)),
                 r.count,
                 r.usd.map(|u| format!(" \u{b7} ${u:.2}")).unwrap_or_default()
-            );
+            ) };
+            let open = RwSignal::new(false);
+            let list = r.contributors.clone();
             view! {
-                <details class="rank">
+                <details class="rank" on:toggle=move |e|open.set(event_target::<web_sys::HtmlDetailsElement>(&e).open())>
                     <summary>
                         <span class="rank-label">{r.label.clone()}</span>
                         <span class="rank-bar"><i class=tone(&r.key) style=format!("width:{:.1}%", r.value / top * 100.0)></i></span>
                         <span class="rank-value">{tip}</span>
                     </summary>
-                    {contributors(&r.contributors, unit)}
+                    {move ||open.get().then(||contributors(&list,unit))}
                 </details>
             }
         })
@@ -285,181 +184,247 @@ fn ranked(rows: &[Row], unit: Unit) -> impl IntoView {
         .into_any()
 }
 
-/// A 100% bar of outcomes with its legend.
-fn stacked(rows: &[Row]) -> impl IntoView {
-    let segs = rows
-        .iter()
-        .filter(|r| r.value > 0.0)
-        .map(|r| {
-            let t = format!("{}: {} ({})", r.label, r.value, pct(Some(r.share)));
-            view! { <i class=tone(&r.key) style=format!("width:{:.2}%", r.share * 100.0) title=t></i> }
-        })
-        .collect_view();
-    view! { <div class="stack">{segs}</div> }
-}
-
-/// A donut of outcomes, with the headline share in the middle.
-fn donut(rows: &[Row], headline: String, caption: &'static str) -> impl IntoView {
-    const R: f64 = 40.0;
-    let circ = 2.0 * std::f64::consts::PI * R;
-    let mut offset = 0.0;
-    let arcs = rows
-        .iter()
-        .filter(|r| r.value > 0.0)
-        .map(|r| {
-            let len = r.share * circ;
-            let dash = format!("{len:.2} {:.2}", circ - len);
-            let off = format!("{:.2}", -offset);
-            offset += len;
-            view! {
-                <circle class=format!("arc {}", tone(&r.key)) r=R cx="50" cy="50"
-                    stroke-dasharray=dash stroke-dashoffset=off>
-                    <title>{format!("{}: {}", r.label, pct(Some(r.share)))}</title>
-                </circle>
-            }
-        })
-        .collect_view();
-    view! {
-        <svg class="donut" viewBox="0 0 100 100">
-            <circle class="track" r=R cx="50" cy="50"></circle>
-            <g transform="rotate(-90 50 50)">{arcs}</g>
-            <text x="50" y="50" class="big">{headline}</text>
-            <text x="50" y="64" class="cap">{caption}</text>
-        </svg>
-    }
-}
-
 fn legend(rows: &[Row]) -> impl IntoView {
     rows.iter()
         .map(|r| {
+            let open = RwSignal::new(false);
+            let list = r.contributors.clone();
             view! {
-                <details class="legend-row">
+                <details class="legend-row" on:toggle=move |e|open.set(event_target::<web_sys::HtmlDetailsElement>(&e).open())>
                     <summary>
                         <span class=format!("swatch {}", tone(&r.key))></span>
                         <span class="grow">{r.label.clone()}</span>
                         <b>{pct(Some(r.share))}</b>
                         <span class="tiny faint">{format!("{:.0}", r.value)}</span>
                     </summary>
-                    {contributors(&r.contributors, Unit::Count)}
+                    {move ||open.get().then(||contributors(&list,Unit::Count))}
                 </details>
             }
         })
         .collect_view()
 }
 
-fn splits(title: &'static str, splits: &[Split]) -> impl IntoView {
-    view! {
-        <div class="split-table">
-            <h3>{title}</h3>
-            {splits
-                .iter()
-                .map(|s| {
-                    view! {
-                        <div class="split-row">
-                            <span class="small mono">{s.name.clone()}</span>
-                            {stacked(&s.rows)}
-                            <span class="tiny faint">{s.total}</span>
-                        </div>
-                    }
-                })
-                .collect_view()}
-        </div>
-    }
+pub(super) fn panel(
+    m: &Insights,
+    tab: &str,
+    design: bool,
+    range: DateRange,
+    model: &str,
+) -> AnyView {
+    let led = if model.is_empty() {
+        "All models".into()
+    } else {
+        format!("Orders led by {model} · most tokens, otherwise build model")
+    };
+    let body = match tab {
+        "flow" => flow(m, range),
+        "quality" => quality(m, range),
+        "cost" => cost(m, range, model),
+        _ => performance(
+            if design {
+                m.design.clone()
+            } else {
+                m.ship.clone()
+            },
+            design,
+            range,
+        ),
+    };
+    view! {<div class="scope-note tiny muted">{led}" · UTC dates"</div>{body}}.into_any()
 }
 
-fn gate(title: &'static str, sub: &'static str, d: &Decisions) -> impl IntoView {
-    let accepted = d
-        .outcomes
-        .iter()
-        .find(|r| r.key == "accepted")
-        .map(|r| r.share);
-    let first = pct((d.items > 0).then(|| d.first_time as f64 / d.items as f64));
-    let rounds = d
-        .rounds
-        .map(|r| format!("{r:.1}"))
-        .unwrap_or("\u{2014}".into());
+fn performance(d: Decisions, design: bool, range: DateRange) -> AnyView {
+    let station = if design { "Design QC" } else { "Ship QC" };
     if d.verdicts == 0 {
-        return view! {
-            <div class="card">
-                <h2>{title}</h2>
-                <p class="muted small">"No verdicts given here in this window."</p>
-            </div>
-        }
-        .into_any();
+        return view!{<div class="card"><h2>{format!("No {station} decisions in this period")}</h2><p class="small muted">"Try another station, date range, project or model."</p>{undated(d.undated,"decisions")}</div>}.into_any();
     }
-    view! {
-        <div class="card gate-card">
-            <h2>{title}</h2>
-            <p class="sub small">{sub}</p>
-            <div class="gate-head">
-                {donut(&d.outcomes, pct(accepted), "accepted")}
-                <div class="legend">{legend(&d.outcomes)}</div>
-            </div>
-            <div class="row tiny faint">
-                {format!("{} verdicts on {} orders \u{b7} {first} accepted the first time \u{b7} {rounds} rounds each", d.verdicts, d.items)}
-            </div>
-            <h3>"How they ended up"</h3>
-            {stacked(&d.ended)}
-            <div class="legend">{legend(&d.ended)}</div>
-            <div class="grid g2">
-                {splits("By project", &d.by_project)}
-                {splits("By model", &d.by_model)}
-            </div>
+    let title = format!("What were the outcomes at {station}?");
+    let first = format!("{} of {}", d.first_time, d.first_reviews);
+    let intro = format!(
+        "{} {} on {}",
+        d.verdicts,
+        if d.verdicts == 1 {
+            "decision"
+        } else {
+            "decisions"
+        },
+        order_count(d.items)
+    );
+    let trend_view = trend(&d, range);
+    view!{
+        {undated(d.undated,"decisions")}
+        <div class="measure-grid">
+            <Card title=title>
+                <div class="small muted">{intro}" · Open a result for orders"</div>
+                {outcomes(&d.outcomes,d.verdicts)}
+            </Card>
+            <Card title="How did the outcome mix change?">{trend_view}</Card>
+            <Card title="How often did work pass on the first try?">
+                <div class="summary-stat"><strong>{ratio(d.first_time,d.first_reviews)}</strong>{format!("{first} first reviews at {station}")}</div>
+                {first_pass(&d.chart,&d.first,range)}
+            </Card>
+            <Card title="Which orders needed several rounds?">
+                <div class="small muted">"Decisions per order in this period. Expand for full histories."</div>
+                <div class="ranks">{ranked(&d.attempts,Unit::Count)}</div>
+                <h3>"Where are those orders now?"</h3>{stack(&d.ended)}{legend(&d.ended)}
+            </Card>
         </div>
-    }
-    .into_any()
+        {comparisons(vec![d.by_project,d.by_model,d.by_line],true)}
+    }.into_any()
 }
 
-#[component]
-fn DecisionsTab(m: Insights) -> impl IntoView {
-    view! {
-        <div class="grid g2">
-            {gate("Designs", "Your verdicts on proposals, before any code was written.", &m.design)}
-            {gate("Ship QC", "Your verdicts on finished work at quality control.", &m.ship)}
+fn flow(m: &Insights, range: DateRange) -> AnyView {
+    let d = m.delivery.clone();
+    let stopped = m.stops.clone();
+    let missing = m.undated_stops;
+    let n: usize = d.rework.iter().map(|r| r.count).sum();
+    let floor = d.floor.first().map_or(0, |r| r.count);
+    let totals = |key: &str| {
+        d.finished
+            .values()
+            .flatten()
+            .filter(|r| r.key == key)
+            .map(|r| r.count)
+            .sum::<usize>()
+    };
+    let (shipped, done, scrapped) = (totals("shipped"), totals("done"), totals("scrapped"));
+    let time = m.time.clone();
+    view!{
+        <div class="measure-grid">
+            <Card title="How much work finished?">
+                <div class="summary-stat"><strong>{d.completed}</strong><span class="green">{format!("{shipped} shipped")}</span><span class="blue">{format!("{done} reviews done")}</span><span class="red">{format!("{scrapped} scrapped")}</span></div>
+                {columns(&d.finished,range,1,Unit::Count,false)}
+                <details class="small"><summary>{format!("On the floor now · {floor} live orders")}</summary>{d.floor.first().map(|r|contributors(&r.contributors,Unit::Count))}</details>
+            </Card>
+            <Card title="How long did completed orders take?">
+                <div class="summary-stat"><span class="green">{format!("Median {}",span(d.median))}</span><span class="amber">{format!("90th percentile {}",span(d.p90))}</span></div>
+                {lead(&d.lead,range)}
+            </Card>
+            <Card title="Where did that time go?">
+                <p class="small muted">"Waiting on you measures elapsed time, not active review."</p>
+                {breakdown(time,Unit::Ms,d.completed)}
+            </Card>
+            <Card title="What stopped work or sent it back?">
+                <h3>"Stops in this period"</h3>{ranked(&stopped,Unit::Count)}{undated(missing,"stops")}
+                <h3>{format!("Rework · {} of {} completed orders ({})",n,d.completed,ratio(n,d.completed))}</h3>
+                {ranked(&d.rework,Unit::Count)}
+            </Card>
         </div>
-        <div class="card">
-            <h2>"Why the line stopped"</h2>
-            <p class="sub small">"Each stop in the window, by kind."</p>
-            {ranked(&m.stops, Unit::Count)}
+    }.into_any()
+}
+
+fn quality(m: &Insights, range: DateRange) -> AnyView {
+    let d = m.delivery.clone();
+    let n: usize = d.shipments.iter().map(|r| r.count).sum();
+    let escapes: usize = d.escapes.values().flatten().map(|r| r.count).sum();
+    view!{
+        <div class="measure-grid">
+            <Card title="Of the orders we shipped, how many held up?">
+                <div class="summary-stat"><strong>{n}</strong>"shipped in this period · status today"</div>
+                {stack(&d.shipments)}{legend(&d.shipments)}
+                <p class="small muted">"Still watching means the outcome is pending. An escape is a problem found after shipping."</p>
+            </Card>
+            <Card title="When did problems surface?">
+                <div class="summary-stat"><strong>{escapes}</strong>"detected in this period, including earlier shipments"</div>
+                {columns(&d.escapes,range,1,Unit::Count,false)}{undated(d.undated_escapes,"escapes")}
+            </Card>
         </div>
+        {(n>0).then(||comparisons(vec![d.by_line,d.by_builder],false))}
+    }.into_any()
+}
+
+fn cost(m: &Insights, range: DateRange, model: &str) -> AnyView {
+    let d = m.delivery.clone();
+    let spend = m.spend.clone();
+    let total = d.settled.first().cloned().unwrap_or_default();
+    let verified = d
+        .shipments
+        .iter()
+        .find(|r| r.key == "verified")
+        .cloned()
+        .unwrap_or_default();
+    let currency = RwSignal::new(usize::from(total.usd.is_none()));
+    let scope = if model.is_empty() {
+        "all models"
+    } else {
+        model
+    };
+    let usage = format!(
+        "Usage by {scope} · {} orders · {} tokens · {}",
+        m.touched,
+        m.tokens,
+        usd(m.usd)
+    );
+    let partial = m.partial_usage;
+    let models = m.usage.clone();
+    view!{
+        <div class="measure-grid">
+            <Card title="What did each verified outcome cost?">
+                {toggle(&["Dollars","Tokens"],currency)}
+                {move ||{
+                    let dollars=currency.get()==0;
+                    let unit=if dollars{Unit::Dollars}else{Unit::Tokens};
+                    let cost=if dollars{usd(total.usd)}else{tokens(total.value)};
+                    let per=if verified.count==0 {"—".into()}else if dollars {usd(total.usd.map(|u|u/verified.count as f64))}else{tokens(total.value/verified.count as f64)};
+                    view!{
+                        <div class="summary-stat"><strong>{per}</strong>"per verified order"</div>
+                        <details class="small"><summary>{format!("{cost} across {} settled orders, including scrap and escapes",total.count)}</summary>{contributors(&total.contributors,unit)}</details>
+                        <details class="small"><summary>{format!("Divided by {} now verified",verified.count)}</summary>{contributors(&verified.contributors,Unit::Count)}</details>
+                        <h3>"Total spend by finish date"</h3>
+                        {columns(&d.cost,range,1,unit,false)}
+                    }
+                }}
+                {d.partial.then(||view!{<p class="small amber">"Incomplete pricing · dollar totals and build costs include known prices only."</p>})}
+            </Card>
+            <Card title="Which stages and models used the most?">
+                <p class="small">{usage}</p>
+                <p class="small muted">"Orders finished or last updated in this period. Includes helper calls, not other models’ usage."</p>
+                {partial.then(||view!{<p class="small amber">"Incomplete pricing · known prices only."</p>})}
+                {breakdown(spend,Unit::Tokens,0)}
+                {models.into_iter().map(|r|view!{<details class="small"><summary>{format!("{} · {} requests",r.model,r.requests)}</summary>{format!("{} orders · {} input tokens · {} output tokens",r.items,r.tokens_in,r.tokens_out)}</details>}).collect_view()}
+            </Card>
+        </div>
+        {(!d.builders.is_empty()).then(||view!{<div class="card table-wrap"><h2>"What did the builder cost versus the whole order?"</h2>
+            <table class="t small"><thead><tr><th>"Build model"</th><th>"Settled"</th><th>"Builder / order"</th><th>"Whole order"</th></tr></thead>
+            <tbody>{d.builders.into_iter().map(|b|view!{<tr><td>{b.model}</td><td>{b.finished}</td><td>{usd(b.usd_per_item)}</td><td>{usd(b.order_usd_per_item)}</td></tr>}).collect_view()}</tbody></table>
+        </div>})}
+        <ToolsTab rows=m.tools.clone()/>{undated(m.undated_actions,"actions")}
+    }.into_any()
+}
+
+/// Stage times are contributions to the average completed order. For a group
+/// of orders, only the measured orders in that group belong in the average.
+fn time_per_order(rows: &mut [Row], stage_completions: Option<usize>) {
+    for row in rows.iter_mut() {
+        let count = stage_completions.unwrap_or(row.count);
+        row.value /= count as f64;
+    }
+    if stage_completions.is_none() {
+        rows.sort_by(|a, b| b.value.total_cmp(&a.value));
     }
 }
 
-#[component]
-fn BreakdownTab(b: Breakdown, unit: Unit, title: &'static str, sub: &'static str) -> impl IntoView {
-    let (by, set_by) = signal(0_usize);
-    let views: [(&str, Vec<Row>); 4] = [
-        ("Stage", b.by_stage),
-        ("Project", b.by_project),
-        ("Model", b.by_model),
-        ("Line", b.by_line),
-    ];
-    let names: Vec<&'static str> = views.iter().map(|(n, _)| *n).collect();
-    let views = StoredValue::new(views.map(|(_, r)| r));
+fn breakdown(b: Breakdown, unit: Unit, completed: usize) -> impl IntoView {
+    let by = RwSignal::new(0);
+    let avg = RwSignal::new(0);
+    let views = [b.by_stage, b.by_project, b.by_model, b.by_line];
     view! {
-        <div class="card">
-            <div class="row card-head">
-                <div>
-                    <h2>{title}</h2>
-                    <p class="sub small">{sub}</p>
-                </div>
-                <div class="seg right">
-                    {names
-                        .into_iter()
-                        .enumerate()
-                        .map(|(i, n)| view! {
-                            <button class="btn sm" class:on=move || by.get() == i on:click=move |_| set_by.set(i)>
-                                {format!("By {}", n.to_lowercase())}
-                            </button>
-                        })
-                        .collect_view()}
-                </div>
-            </div>
-            <div class="ranks">{move || views.with_value(|v| ranked(&v[by.get()], unit))}</div>
+        <div class="row wrap">{toggle(&["Stage","Project","Model","Line"],by)}
+            {(completed>0).then(||toggle(&["Total","Per order"],avg))}
         </div>
+        <div class="ranks">{move ||{
+            let group = by.get();
+            let rows = &views[group];
+            if avg.get() == 1 {
+                let mut averages = rows.clone();
+                time_per_order(&mut averages, (group == 0).then_some(completed));
+                ranked(&averages, Unit::MsPerOrder)
+            } else {
+                ranked(rows, unit)
+            }
+        }}</div>
     }
 }
-
 #[derive(Clone, Copy, PartialEq)]
 enum Sort {
     Calls,
@@ -472,7 +437,7 @@ fn tools_by(rows: &[ToolRow], sort: Sort) -> Vec<ToolRow> {
     let mut v = rows.to_vec();
     match sort {
         Sort::Calls => v.sort_by_key(|t| std::cmp::Reverse(t.calls)),
-        Sort::Time => v.sort_by_key(|t| std::cmp::Reverse(t.ms)),
+        Sort::Time => v.sort_by_key(|t| std::cmp::Reverse(t.avg_ms)),
         Sort::Tokens => v.sort_by_key(|t| std::cmp::Reverse(t.est_tokens)),
         Sort::Refused => v.sort_by_key(|t| std::cmp::Reverse(t.refused)),
     }
@@ -494,12 +459,12 @@ fn ToolsTab(rows: Vec<ToolRow>) -> impl IntoView {
     };
     let (top_calls, top_ms, top_tok) = (
         max(|t| t.calls as f64),
-        max(|t| t.ms as f64),
+        max(|t| t.avg_ms.unwrap_or_default() as f64),
         max(|t| t.est_tokens as f64),
     );
     let head = move |label: &'static str, s: Sort| {
         view! {
-            <th class="sortable" class:on=move || sort.get() == s on:click=move |_| set_sort.set(s)>{label}</th>
+            <th class="sortable" class:on=move || sort.get() == s ><button class="sort-btn" on:click=move |_| set_sort.set(s)>{label}</button></th>
         }
     };
     let body = move || {
@@ -526,7 +491,7 @@ fn ToolsTab(rows: Vec<ToolRow>) -> impl IntoView {
                             </details>
                         </td>
                         {cell(t.calls as f64, top_calls, t.calls.to_string(), "blue")}
-                        {cell(t.ms as f64, top_ms, format!("{} \u{b7} avg {}", span(Some(t.ms)), span(t.avg_ms)), "amber")}
+                        {cell(t.avg_ms.unwrap_or_default() as f64, top_ms, span(t.avg_ms), "amber")}
                         {cell(t.est_tokens as f64, top_tok, tokens(t.est_tokens as f64), "violet")}
                         <td class:no={t.refused > 0} title="Cut off: calls stopped by a server restart or a halt, not failed by the tool.">
                             {format!("{} ({fail})", t.refused)}
@@ -540,9 +505,9 @@ fn ToolsTab(rows: Vec<ToolRow>) -> impl IntoView {
     };
     view! {
         <div class="card">
-            <h2>"Actions"</h2>
+            <h2>"Which actions do agents use most?"</h2>
             <p class="sub small">
-                "Every tool call the agents made, by tool. Tokens are estimated from the size of \
+                "Actions by date of use. Tokens are estimated from the size of \
                  what came back, which the next request has to carry. Click a heading to sort; \
                  open a tool for the orders that used it most."
             </p>
@@ -551,7 +516,7 @@ fn ToolsTab(rows: Vec<ToolRow>) -> impl IntoView {
                     <tr>
                         <th>"Tool"</th>
                         {head("Calls", Sort::Calls)}
-                        {head("Time", Sort::Time)}
+                        {head("Avg time", Sort::Time)}
                         {head("Est. tokens", Sort::Tokens)}
                         {head("Refused", Sort::Refused)}
                         <th>"Orders"</th>
@@ -569,15 +534,27 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_model_filter_names_both_populations() {
-        let mut m = Insights {
-            items: 2,
-            touched: 2,
-            ..Insights::default()
-        };
-        assert_eq!(orders_note(&m), "2 orders measured");
-        m.touched = 5;
-        assert!(orders_note(&m).contains("5 it spent on"));
+    fn per_order_ranks_groups_by_their_own_measured_orders() {
+        let mut rows = [
+            Row {
+                value: 360.,
+                count: 6,
+                ..Default::default()
+            },
+            Row {
+                value: 252.,
+                count: 1,
+                ..Default::default()
+            },
+        ];
+        let mut stages = rows.clone();
+        time_per_order(&mut rows, None);
+        assert_eq!(rows[0].count, 1);
+        assert_eq!(rows[0].value, 252.);
+        assert_eq!(rows[1].value, 60.);
+
+        time_per_order(&mut stages, Some(7));
+        assert_eq!(stages[1].value, 36.);
     }
 
     #[test]

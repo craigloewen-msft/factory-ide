@@ -160,7 +160,7 @@ pub fn Shell() -> impl IntoView {
     // Applied only when the query itself changes, so a rerun with a stale
     // query cannot undo a choice made in the chooser before navigation lands.
     Effect::new(move |last: Option<Option<String>>| {
-        let p = query.with(|q| q.get("project")).filter(|p| !p.is_empty());
+        let p = query.with(|q| q.get("project"));
         if last.as_ref() != Some(&p) {
             if let Some(p) = &p {
                 state.set_project(ProjectFilter::from_query(p));
@@ -191,8 +191,13 @@ pub fn Shell() -> impl IntoView {
 
     let choose_project = {
         let navigate = navigate.clone();
+        let metrics = super::metrics::use_metrics_filters(state);
         move |project: ProjectFilter| {
             let path = location.pathname.get_untracked();
+            if path == "/metrics" {
+                metrics.run(vec![("project", project.to_query())]);
+                return;
+            }
             state.set_project(project.clone());
             state.remember_project();
             navigate(&project_href(&path, &project), Default::default());

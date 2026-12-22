@@ -5,14 +5,15 @@
 //! server gathers [`ToolUse`]s from each item's conversation, because a
 //! work item does not keep its tool calls itself.
 
-use crate::metrics::{build_model, DAY_MS};
+use crate::metrics::{self, build_model, ChartDay, ModelRow, ModelUsage, DAY_MS};
 use crate::pipeline::StageKind;
+use crate::range::day_of;
 use crate::work::{ItemState, QcVerdict, TrailKind, Verdict, WatchOutcome, WorkItem};
 use crate::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-/// How many orders a row names as what contributed to it.
+/// Orders to show before expanding a row.
 pub const CONTRIBUTORS: usize = 5;
 
 /// Bytes of a tool's result per token it costs the next request, roughly.
@@ -51,10 +52,9 @@ pub struct Insights {
     /// Every project and model seen, for the filters.
     pub projects: Vec<String>,
     pub models: Vec<String>,
-    /// Orders whose decisions, time and stops are measured: under a model
-    /// filter, those that model mostly worked on.
+    /// Active orders led by the selected model. Dated events are filtered separately.
     pub items: usize,
-    /// Orders whose tokens and actions are measured: under a model filter,
+    /// Orders whose tokens are measured: under a model filter,
     /// every order that model spent anything on. Equal to `items` otherwise.
     pub touched: usize,
     pub tokens: u64,
@@ -68,6 +68,11 @@ pub struct Insights {
     pub tools: Vec<ToolRow>,
     /// Why the line stopped, most frequent first.
     pub stops: Vec<Row>,
+    pub delivery: Delivery,
+    pub usage: Vec<ModelUsage>,
+    pub undated_actions: usize,
+    pub undated_stops: usize,
+    pub partial_usage: bool,
 }
 
 /// One measured row: a stage, a project, an outcome.
@@ -88,8 +93,6 @@ pub struct Row {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Contributor {
     pub id: String,
-    pub title: String,
-    pub project: String,
     pub value: f64,
 }
 
@@ -99,7 +102,7 @@ pub struct Decisions {
     pub verdicts: usize,
     /// Orders judged.
     pub items: usize,
-    /// Of those, accepted on their first verdict.
+    /// Accepted on their first-ever station verdict in the period.
     pub first_time: usize,
     /// Verdicts per order, on average.
     pub rounds: Option<f64>,
@@ -107,17 +110,50 @@ pub struct Decisions {
     pub outcomes: Vec<Row>,
     /// How the judged orders ended up.
     pub ended: Vec<Row>,
-    /// The outcomes again, one table per project and per model.
+    /// The outcomes grouped by project, primary model and line.
     pub by_project: Vec<Split>,
     pub by_model: Vec<Split>,
+    pub by_line: Vec<Split>,
+    pub undated: usize,
+    pub first_reviews: usize,
+    pub attempts: Vec<Row>,
+    pub daily: Series,
+    pub weekly: Series,
+    pub first: Series,
+    pub chart: Vec<ChartDay>,
 }
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct Split {
     pub name: String,
     pub total: usize,
+    pub first_reviews: usize,
+    pub first_time: usize,
     pub rows: Vec<Row>,
 }
+
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct Delivery {
+    pub finished: Series,
+    pub floor: Vec<Row>,
+    pub rework: Vec<Row>,
+    pub completed: usize,
+    pub lead: Series,
+    pub median: Option<i64>,
+    pub p90: Option<i64>,
+    pub shipments: Vec<Row>,
+    pub by_line: Vec<Split>,
+    pub by_builder: Vec<Split>,
+    pub escapes: Series,
+    pub undated_escapes: usize,
+    pub cost: Series,
+    pub settled: Vec<Row>,
+    pub partial: bool,
+    pub builders: Vec<ModelRow>,
+}
+
+/// Sparse series indexed by UTC day (or start of a seven-day bucket).
+pub type Series = BTreeMap<i64, Vec<Row>>;
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct Breakdown {
@@ -218,42 +254,57 @@ pub fn compute_between(
             .iter()
             .flat_map(|i| i.spend.iter().map(|e| e.model.clone())),
     );
+    models.extend(tools.iter().map(|t| t.model.clone()));
     models.sort();
     models.dedup();
 
     let chosen = crate::ProjectFilter::from_query(filter.project.as_deref().unwrap_or(""));
-    // Orders in the window and project. Spend and actions are counted
-    // per model call, so under a model filter they take that model's share
-    // of every order that used it; decisions, time and stops belong to a
-    // whole order, so they count only orders that model mostly worked on.
-    let in_scope: Vec<&WorkItem> = items
+    // Keep event populations independent of an order's last update.
+    let scoped: Vec<_> = items
         .iter()
-        .filter(|i| active_at(i).is_some_and(|t| t >= from && t <= now.0))
         .filter(|i| chosen.includes(&i.project))
         .collect();
-    let touched: Vec<&WorkItem> = in_scope
+    let model = filter.model.as_deref();
+    let mine: Vec<_> = scoped
         .iter()
         .copied()
+        .filter(|i| model.is_none_or(|m| item_model(i) == m))
+        .collect();
+    let active = |i: &&WorkItem| active_at(i).is_some_and(|t| (from..=now.0).contains(&t));
+    let touched: Vec<_> = scoped
+        .iter()
+        .copied()
+        .filter(active)
         .filter(|i| {
-            filter
-                .model
-                .as_deref()
-                .is_none_or(|m| item_model(i) == m || i.spend.iter().any(|e| e.model == m))
+            model.is_none_or(|m| item_model(i) == m || i.spend.iter().any(|e| e.model == m))
         })
         .collect();
-    let mine: Vec<&WorkItem> = in_scope
+    let ids: std::collections::BTreeSet<_> = scoped.iter().map(|i| i.id.as_str()).collect();
+    let mut undated_actions = 0;
+    let tools: Vec<_> = tools
+        .iter()
+        .filter(|t| ids.contains(t.item.as_str()))
+        .filter(|t| model.is_none_or(|m| t.model == m))
+        .filter(|t| match t.at {
+            Some(a) => (start..=now).contains(&a),
+            None => {
+                undated_actions += 1;
+                false
+            }
+        })
+        .collect();
+    let settled: Vec<_> = mine
         .iter()
         .copied()
-        .filter(|i| filter.model.as_deref().is_none_or(|m| item_model(i) == m))
+        .filter(|i| i.finished().is_some_and(|t| (start..=now).contains(&t)))
         .collect();
-    let ids: Vec<&str> = touched.iter().map(|i| i.id.as_str()).collect();
-    let tools: Vec<&ToolUse> = tools
+    let completed: Vec<_> = settled
         .iter()
-        .filter(|t| ids.contains(&t.item.as_str()))
-        .filter(|t| filter.model.as_deref().is_none_or(|m| t.model == m))
-        .filter(|t| t.at.is_none_or(|a| a.0 >= from && a.0 <= now.0))
+        .copied()
+        .filter(|i| !matches!(i.state, ItemState::Scrapped { .. }))
         .collect();
-
+    let mut usage = metrics::model_usage(&touched);
+    usage.retain(|r| model.is_none_or(|m| r.model == m));
     let spend = spend(&touched, filter.model.as_deref());
     let tokens = spend.by_project.iter().map(|r| r.value as u64).sum();
     let usd = sum(spend.by_project.iter().map(|r| r.usd));
@@ -261,15 +312,24 @@ pub fn compute_between(
         days,
         projects,
         models,
-        items: mine.len(),
+        items: mine.iter().copied().filter(active).count(),
         touched: touched.len(),
         tokens,
         usd,
-        design: decisions(&mine, from, now, true),
-        ship: decisions(&mine, from, now, false),
+        design: decisions(&mine, start, now, days, true),
+        ship: decisions(&mine, start, now, days, false),
         spend,
-        time: time(&mine),
-        tools: tool_rows(&touched, &tools),
+        time: time(&completed),
+        tools: tool_rows(&scoped, &tools),
+        delivery: delivery(&mine, &settled, &completed, start, now),
+        usage,
+        undated_actions,
+        undated_stops: mine
+            .iter()
+            .flat_map(|i| &i.trail)
+            .filter(|e| e.kind == TrailKind::Stopped && e.at.is_none())
+            .count(),
+        partial_usage: touched.iter().any(|i| partial(i, model)),
         stops: stops(&mine, from, now),
     }
 }
@@ -282,12 +342,7 @@ fn sum(values: impl Iterator<Item = Option<f64>>) -> Option<f64> {
 }
 
 /// One row being tallied: its label, value, dollars, and who contributed.
-type Tallied = (
-    String,
-    f64,
-    Option<f64>,
-    BTreeMap<String, (f64, String, String)>,
-);
+type Tallied = (String, f64, Option<f64>, BTreeMap<String, f64>);
 
 /// Accumulates values per key, remembering who contributed.
 #[derive(Default)]
@@ -305,11 +360,8 @@ impl Tally {
         if let Some(u) = usd {
             row.2 = Some(row.2.unwrap_or(0.0) + u);
         }
-        let c = row
-            .3
-            .entry(item.id.to_string())
-            .or_insert_with(|| (0.0, item.title.clone(), item.project.to_string()));
-        c.0 += value;
+        let c = row.3.entry(item.id.to_string()).or_default();
+        *c += value;
     }
 
     /// Rows largest first. `order` keeps a fixed order instead, by key.
@@ -322,15 +374,10 @@ impl Tally {
                 let count = who.len();
                 let mut contributors: Vec<Contributor> = who
                     .into_iter()
-                    .map(|(id, (value, title, project))| Contributor {
-                        id,
-                        title,
-                        project,
-                        value,
-                    })
+                    .map(|(id, value)| Contributor { id, value })
                     .collect();
                 contributors.sort_by(|a, b| b.value.total_cmp(&a.value).then(a.id.cmp(&b.id)));
-                contributors.truncate(CONTRIBUTORS);
+
                 Row {
                     key,
                     label,
@@ -361,12 +408,12 @@ const ENDED_ORDER: [&str; 6] = [
     "verified", "watching", "escaped", "done", "scrapped", "floor",
 ];
 
-fn outcome_of(v: &Verdict, design: bool) -> (&'static str, &'static str) {
+pub fn outcome_of(v: &Verdict, design: bool) -> (&'static str, &'static str) {
     match (v, design) {
         (Verdict::Accept, true) => ("accepted", "Approved"),
-        (Verdict::Rework { .. }, true) => ("changes", "Changes requested, with comments"),
+        (Verdict::Rework { .. }, true) => ("changes", "Changes requested"),
         (Verdict::Accept, false) => ("accepted", "Accepted"),
-        (Verdict::Rework { .. }, false) => ("rework", "Sent back, with comments"),
+        (Verdict::Rework { .. }, false) => ("rework", "Sent back"),
         (Verdict::Reroute { .. }, _) => ("fix", "Turned into a fix"),
         (Verdict::Close { .. }, _) => ("closed", "Closed without shipping"),
         (Verdict::Scrap { .. }, _) => ("scrapped", "Scrapped"),
@@ -382,72 +429,274 @@ fn ended(item: &WorkItem) -> (&'static str, &'static str) {
         (ItemState::Shipped { .. }, Some(WatchOutcome::Escaped { .. })) => {
             ("escaped", "Shipped, then escaped")
         }
-        (ItemState::Shipped { .. }, _) => ("watching", "Shipped, still watched"),
+        (ItemState::Shipped { .. }, Some(WatchOutcome::Watching { .. })) => {
+            ("watching", "Shipped, still watched")
+        }
+        (ItemState::Shipped { .. }, None) => ("unknown", "Shipped, outcome unrecorded"),
         (ItemState::Done { .. }, _) => ("done", "Done without shipping"),
         (ItemState::Scrapped { .. }, _) => ("scrapped", "Scrapped"),
         _ => ("floor", "Still on the floor"),
     }
 }
 
-fn decisions(items: &[&WorkItem], from: i64, now: Timestamp, design: bool) -> Decisions {
+#[derive(Default)]
+struct Group {
+    outcomes: Tally,
+    first_reviews: usize,
+    first_time: usize,
+}
+
+type Groups = BTreeMap<String, Group>;
+
+fn splits(groups: Groups, order: &[&str]) -> Vec<Split> {
+    let mut result: Vec<_> = groups
+        .into_iter()
+        .map(|(name, g)| {
+            let rows = g.outcomes.rows(Some(order));
+            Split {
+                name,
+                total: rows.iter().map(|r| r.value as usize).sum(),
+                rows,
+                first_reviews: g.first_reviews,
+                first_time: g.first_time,
+            }
+        })
+        .collect();
+    result.sort_by(|a, b| b.total.cmp(&a.total).then(a.name.cmp(&b.name)));
+    result
+}
+
+type Buckets = BTreeMap<i64, Tally>;
+fn series(buckets: Buckets, order: &[&str]) -> Series {
+    buckets
+        .into_iter()
+        .map(|(day, t)| (day, t.rows(Some(order))))
+        .collect()
+}
+
+fn decisions(
+    items: &[&WorkItem],
+    start: Timestamp,
+    now: Timestamp,
+    days: i64,
+    design: bool,
+) -> Decisions {
     let order: &[&str] = if design { &DESIGN_ORDER } else { &SHIP_ORDER };
     let mut out = Decisions::default();
     let mut all = Tally::default();
     let mut ends = Tally::default();
-    let mut per_project: BTreeMap<String, Tally> = BTreeMap::new();
-    let mut per_model: BTreeMap<String, Tally> = BTreeMap::new();
+    let mut attempts = Tally::default();
+    let mut daily = Buckets::new();
+    let mut weekly = Buckets::new();
+    let mut first = Buckets::new();
+    let mut projects = Groups::new();
+    let mut models = Groups::new();
+    let mut lines = Groups::new();
     for item in items {
-        let judged: Vec<&QcVerdict> = item
+        let mut count = 0;
+        // Enumerate before filtering: the first verdict in a date window
+        // isn't necessarily the first time the order reached this station.
+        for (round, v) in item
             .verdicts
             .iter()
             .filter(|v| is_design(item, v) == design)
-            .filter(|v| v.at.is_none_or(|t| t.0 >= from && t.0 <= now.0))
-            .collect();
-        if judged.is_empty() {
+            .enumerate()
+        {
+            let Some(at) = v.at else {
+                out.undated += 1;
+                continue;
+            };
+            if !(start..=now).contains(&at) {
+                continue;
+            }
+            let day = day_of(at);
+            let week = day - (day - day_of(start)) % 7;
+            let (key, label) = outcome_of(&v.verdict, design);
+            count += 1;
+            all.add(key, label, item, 1., None);
+            daily
+                .entry(day)
+                .or_default()
+                .add(key, label, item, 1., None);
+            weekly
+                .entry(week)
+                .or_default()
+                .add(key, label, item, 1., None);
+            let passed = usize::from(v.verdict == Verdict::Accept);
+            if round == 0 {
+                out.first_reviews += 1;
+                out.first_time += passed;
+                first
+                    .entry(day)
+                    .or_default()
+                    .add("first", "First reviews", item, 1., None);
+            }
+            for group in [
+                projects.entry(item.project.to_string()).or_default(),
+                models.entry(item_model(item)).or_default(),
+                lines.entry(item.line.name.clone()).or_default(),
+            ] {
+                group.outcomes.add(key, label, item, 1., None);
+                if round == 0 {
+                    group.first_reviews += 1;
+                    group.first_time += passed;
+                }
+            }
+        }
+        if count == 0 {
             continue;
         }
         out.items += 1;
-        out.verdicts += judged.len();
-        if judged[0].verdict == Verdict::Accept {
-            out.first_time += 1;
-        }
-        let model = item_model(item);
-        for v in &judged {
-            let (key, label) = outcome_of(&v.verdict, design);
-            all.add(key, label, item, 1.0, None);
-            per_project
-                .entry(item.project.to_string())
-                .or_default()
-                .add(key, label, item, 1.0, None);
-            per_model
-                .entry(model.clone())
-                .or_default()
-                .add(key, label, item, 1.0, None);
-        }
+        out.verdicts += count;
+        let bucket = ["1", "2", "3", "4+"][count.min(4) - 1];
+        attempts.add(
+            bucket,
+            &format!(
+                "{bucket} {}",
+                if count == 1 { "decision" } else { "decisions" }
+            ),
+            item,
+            1.,
+            None,
+        );
         let (key, label) = ended(item);
-        ends.add(key, label, item, 1.0, None);
+        ends.add(key, label, item, 1., None);
     }
     out.rounds = (out.items > 0).then(|| out.verdicts as f64 / out.items as f64);
     out.outcomes = all.rows(Some(order));
     out.ended = ends.rows(Some(&ENDED_ORDER));
-    let split = |m: BTreeMap<String, Tally>| -> Vec<Split> {
-        let mut v: Vec<Split> = m
-            .into_iter()
-            .map(|(name, t)| {
-                let rows = t.rows(Some(order));
-                Split {
-                    name,
-                    total: rows.iter().map(|r| r.value as usize).sum(),
-                    rows,
-                }
-            })
-            .collect();
-        v.sort_by(|a, b| b.total.cmp(&a.total).then(a.name.cmp(&b.name)));
-        v
-    };
-    out.by_project = split(per_project);
-    out.by_model = split(per_model);
+    out.attempts = attempts.rows(Some(&["1", "2", "3", "4+"]));
+    out.daily = series(daily, order);
+    out.weekly = series(weekly, order);
+    out.first = series(first, &[]);
+    out.chart = metrics::chart(items, now, days, Some(design));
+    out.by_project = splits(projects, order);
+    out.by_model = splits(models, order);
+    out.by_line = splits(lines, order);
     out
+}
+
+fn partial(item: &WorkItem, model: Option<&str>) -> bool {
+    let missing = |c: &crate::Cost| c.tokens() > 0 && c.usd.is_none();
+    missing(&item.cost)
+        || item
+            .spend
+            .iter()
+            .any(|e| model.is_none_or(|m| m == e.model) && missing(&e.cost))
+}
+
+fn delivery(
+    mine: &[&WorkItem],
+    settled: &[&WorkItem],
+    completed: &[&WorkItem],
+    start: Timestamp,
+    now: Timestamp,
+) -> Delivery {
+    let mut floor = Tally::default();
+    let mut escapes = Buckets::new();
+    let mut undated_escapes = 0;
+    for i in mine {
+        if !i.state.is_settled() {
+            floor.add("floor", "On the floor now", i, 1., None);
+        }
+        if let Some(WatchOutcome::Escaped { at, .. }) = &i.outcome {
+            match at {
+                Some(at) if (start..=now).contains(at) => escapes
+                    .entry(day_of(*at))
+                    .or_default()
+                    .add("escaped", "Escapes", i, 1., None),
+                None => undated_escapes += 1,
+                _ => {}
+            }
+        }
+    }
+    let mut finished = Buckets::new();
+    let mut cost = Buckets::new();
+    let mut total = Tally::default();
+    let mut shipments = Tally::default();
+    let mut lines = Groups::new();
+    let mut builders = Groups::new();
+    for i in settled {
+        let day = day_of(i.finished().unwrap());
+        let label = if matches!(i.state, ItemState::Done { .. }) {
+            "Reviews done"
+        } else {
+            i.state.label()
+        };
+        finished
+            .entry(day)
+            .or_default()
+            .add(i.state.key(), label, i, 1., None);
+        for t in [&mut total, cost.entry(day).or_default()] {
+            t.add(
+                "cost",
+                "Whole orders",
+                i,
+                i.cost.tokens() as f64,
+                i.cost.usd,
+            );
+        }
+        if matches!(i.state, ItemState::Shipped { .. }) {
+            let (key, label) = match &i.outcome {
+                Some(WatchOutcome::Watching { .. }) => ("watching", "Still watching"),
+                Some(o) => (o.key(), o.label()),
+                None => ("unknown", "Unrecorded"),
+            };
+            shipments.add(key, label, i, 1., None);
+            for group in [
+                lines.entry(i.line.name.clone()).or_default(),
+                builders.entry(build_model(i)).or_default(),
+            ] {
+                group.outcomes.add(key, label, i, 1., None);
+            }
+        }
+    }
+    let mut rework = Tally::default();
+    let mut lead = Buckets::new();
+    let mut durations = Vec::new();
+    for i in completed {
+        if let Some(ms) = metrics::lead(i) {
+            durations.push(ms);
+            lead.entry(day_of(i.finished().unwrap())).or_default().add(
+                "lead",
+                "Lead time",
+                i,
+                ms as f64,
+                None,
+            );
+        }
+        let qc = i
+            .verdicts
+            .iter()
+            .any(|v| matches!(v.verdict, Verdict::Rework { .. }));
+        let checks = i.trail.iter().any(|t| t.kind == TrailKind::ChecksFailed);
+        let (key, label) = match (qc, checks) {
+            (true, true) => ("both", "Both"),
+            (true, false) => ("rework", "QC send-back"),
+            (false, true) => ("checks", "Failed checks"),
+            (false, false) => continue,
+        };
+        rework.add(key, label, i, 1., None);
+    }
+    durations.sort_unstable();
+    Delivery {
+        finished: series(finished, &["shipped", "done", "scrapped"]),
+        floor: floor.rows(None),
+        rework: rework.rows(None),
+        completed: completed.len(),
+        lead: series(lead, &[]),
+        median: metrics::percentile(&durations, 50),
+        p90: metrics::percentile(&durations, 90),
+        shipments: shipments.rows(Some(&ENDED_ORDER)),
+        by_line: splits(lines, &ENDED_ORDER),
+        by_builder: splits(builders, &ENDED_ORDER),
+        escapes: series(escapes, &[]),
+        undated_escapes,
+        cost: series(cost, &[]),
+        settled: total.rows(None),
+        partial: settled.iter().any(|i| partial(i, None)),
+        builders: metrics::models(settled),
+    }
 }
 
 fn stage_order() -> Vec<&'static str> {
@@ -628,7 +877,7 @@ fn stops(items: &[&WorkItem], from: i64, now: Timestamp) -> Vec<Row> {
     let mut t = Tally::default();
     for item in items {
         for e in &item.trail {
-            if e.kind != TrailKind::Stopped || e.at.is_some_and(|a| a.0 < from || a.0 > now.0) {
+            if e.kind != TrailKind::Stopped || e.at.is_none_or(|a| a.0 < from || a.0 > now.0) {
                 continue;
             }
             match e.stop {
@@ -674,6 +923,122 @@ mod tests {
         Verdict::Rework {
             note: "tidy".into(),
         }
+    }
+
+    #[test]
+    fn historical_qc_is_station_specific_and_not_reset_by_the_window() {
+        let mut i = item(1, "web", Pipeline::feature());
+        let start = Timestamp(4 * DAY_MS);
+        let end = Timestamp(6 * DAY_MS - 1);
+        i.verdicts = vec![
+            verdict(rework(), None, Some(true)),
+            verdict(Verdict::Accept, None, Some(true)),
+            verdict(Verdict::Accept, None, Some(false)),
+            verdict(rework(), None, Some(false)),
+        ];
+        i.verdicts[0].at = Some(Timestamp(start.0 - 1));
+        i.verdicts[1].at = Some(start);
+        i.verdicts[2].at = Some(end);
+        i.verdicts[3].at = None;
+        let m = compute_between(&[i], &[], start, end, 2, &Filter::default());
+        assert_eq!(
+            (
+                m.design.verdicts,
+                m.design.first_reviews,
+                m.design.first_time
+            ),
+            (1, 0, 0)
+        );
+        assert_eq!(m.design.chart[0].center, Some(0.));
+        assert_eq!(
+            (m.ship.first_reviews, m.ship.first_time, m.ship.undated),
+            (1, 1, 1)
+        );
+        assert_eq!(m.ship.chart[1].p, Some(1.));
+        assert_eq!(m.ship.daily[&5][0].key, "accepted");
+        assert_eq!(m.ship.by_line[0].first_time, 1);
+    }
+
+    #[test]
+    fn daily_weekly_and_drilldowns_reconcile_beyond_one_page() {
+        let items: Vec<_> = (1..=8)
+            .map(|n| {
+                let mut i = item(n, "web", Pipeline::feature());
+                i.verdicts = vec![
+                    verdict(rework(), None, Some(true)),
+                    verdict(Verdict::Accept, None, Some(true)),
+                ];
+                i.verdicts[0].at = Some(Timestamp(DAY_MS));
+                i
+            })
+            .collect();
+        let m = compute_between(&items, &[], Timestamp(0), NOW, 11, &Filter::default());
+        assert_eq!(m.design.verdicts, 16);
+        for series in [m.design.daily, m.design.weekly] {
+            assert_eq!(series.len(), 2);
+            for row in series.values().flatten() {
+                assert_eq!(row.contributors.len(), 8);
+                assert_eq!(
+                    row.contributors.iter().map(|c| c.value).sum::<f64>(),
+                    row.value
+                );
+            }
+        }
+        assert_eq!(m.design.attempts[0].key, "2");
+        assert_eq!(m.design.first_time, 0);
+    }
+
+    #[test]
+    fn shipments_and_detected_escapes_have_different_dates() {
+        let mut i = item(1, "web", Pipeline::feature());
+        i.note_usage("copilot/claude-opus-5", 100, 10);
+        i.note_usage("unknown-helper", 7, 0);
+        i.verdicts = vec![verdict(rework(), None, Some(true))];
+        i.trail.push(TrailEntry {
+            at: Some(Timestamp(2 * DAY_MS)),
+            stage: 0,
+            kind: TrailKind::ChecksFailed,
+            note: String::new(),
+            stop: None,
+        });
+        i.state = ItemState::Shipped {
+            commit: "abc".into(),
+            into: "main".into(),
+        };
+        i.created_at = Some(Timestamp(DAY_MS));
+        i.finished_at = Some(Timestamp(3 * DAY_MS));
+        i.outcome = Some(WatchOutcome::Escaped {
+            at: Some(NOW),
+            signal: "reverted".into(),
+        });
+        let items = [i];
+        let at_finish = |filter: &Filter| {
+            compute_between(
+                &items,
+                &[],
+                Timestamp(3 * DAY_MS),
+                Timestamp(4 * DAY_MS - 1),
+                1,
+                filter,
+            )
+        };
+        let m = at_finish(&Filter::default()).delivery;
+        assert_eq!(m.shipments[0].key, "escaped");
+        assert!(m.escapes.is_empty());
+        assert_eq!(m.median, Some(2 * DAY_MS));
+        assert_eq!(m.rework[0].key, "both");
+        assert_eq!(m.rework[0].count, 1);
+        assert!(m.partial);
+        assert_eq!(m.settled[0].value, 117.);
+        let helper = at_finish(&Filter {
+            model: Some("unknown-helper".into()),
+            ..Default::default()
+        });
+        assert!(helper.delivery.settled.is_empty());
+        assert_eq!(helper.tokens, 7);
+        let detected = compute(&items, &[], NOW, 1, &Filter::default()).delivery;
+        assert!(detected.shipments.is_empty());
+        assert_eq!(detected.escapes[&10][0].count, 1);
     }
 
     #[test]
@@ -854,6 +1219,10 @@ mod tests {
             at(4, 0, TrailKind::Gated),
             at(6, 0, TrailKind::Shipped),
         ];
+        i.state = ItemState::Done {
+            note: String::new(),
+        };
+        i.finished_at = Some(Timestamp(start + 6 * 3_600_000));
         let m = compute(&[i], &[], NOW, 30, &Filter::default());
         let get = |k: &str| m.time.by_stage.iter().find(|r| r.key == k).map(|r| r.value);
         assert_eq!(get("queued"), Some(3_600_000.0));
@@ -871,7 +1240,7 @@ mod tests {
             item: "WO-1".into(),
             tool: tool.into(),
             model: "gpt-x".into(),
-            at: None,
+            at: Some(NOW),
             ms,
             refused,
             interrupted: false,

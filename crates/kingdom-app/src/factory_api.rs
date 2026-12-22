@@ -631,8 +631,7 @@ pub async fn factory_metrics(
     })
 }
 
-/// Where decisions, tokens, time and tool calls went over the last `days`,
-/// narrowed to one project and one model when given.
+/// Shared metrics snapshot for all tabs, including references to contributing orders.
 #[server(FactoryInsights, "/api")]
 pub async fn factory_insights(
     project: Option<String>,

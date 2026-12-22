@@ -20,14 +20,6 @@
   details summary { cursor: pointer; color: var(--muted); padding: 3px 0; }
 
   // ---------- metrics ----------
-  .kpi.alarm { border-color: var(--red); }
-  .kpi.alarm .value { color: var(--red); }
-  .stream { display: flex; flex-direction: column; gap: 10px; margin-top: 8px; }
-  .stream-row { display: grid; grid-template-columns: 1fr auto; gap: 2px 8px; align-items: baseline; }
-  .stream-row .bar { grid-column: 1 / -1; }
-  .spend-days { display: flex; align-items: flex-end; gap: 2px; height: 120px; }
-  .spend-day { flex: 1; height: 100%; display: flex; align-items: flex-end; }
-  .spend-day i { display: block; width: 100%; min-height: 1px; background: var(--accent, #4a8); border-radius: 2px 2px 0 0; }
   .pchart { width: 100%; height: 170px; margin-top: 8px; background: var(--panel-2); border-radius: 6px; }
   .pchart path { fill: none; vector-effect: non-scaling-stroke; }
   .pchart .limit { stroke: var(--red); stroke-dasharray: 4 3; opacity: .6; }
@@ -160,15 +152,6 @@
     border: 1px solid var(--line); border-radius: 6px; padding: 4px 8px; min-width: 160px;
   }
 
-  .dash-tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 12px; }
-  .tile {
-    padding: 14px 16px; border: 1px solid var(--line); border-radius: 12px;
-    background: linear-gradient(160deg, var(--panel-2), var(--panel));
-    .label { font-size: 12px; color: var(--muted); text-transform: uppercase; letter-spacing: .04em; }
-    .value { font-size: 30px; font-weight: 600; margin: 4px 0; color: var(--tone, var(--text)); }
-    .value.small { font-size: 20px; padding: 6px 0; }
-  }
-
   h3 { font-size: 12px; color: var(--muted); text-transform: uppercase; letter-spacing: .04em; margin: 16px 0 8px; }
   .card-head { align-items: flex-start; gap: 12px; flex-wrap: wrap; }
   .card-head .right { margin-left: auto; }
@@ -183,22 +166,22 @@
   .donut .cap { font-size: 8px; fill: var(--muted); }
 
   .legend { display: flex; flex-direction: column; gap: 2px; flex: 1; min-width: 0; }
-  .legend-row summary { display: flex; gap: 8px; align-items: center; list-style: none; padding: 3px 4px; border-radius: 5px; font-size: 13px; color: var(--text); }
-  .legend-row summary:hover { background: var(--panel-2); }
+  .legend-row > summary { display: flex; gap: 8px; align-items: center; list-style: none; padding: 3px 4px; border-radius: 5px; font-size: 13px; color: var(--text); }
+  .legend-row > summary:hover { background: var(--panel-2); }
   .swatch { width: 10px; height: 10px; border-radius: 3px; background: var(--tone); flex: none; }
 
-  .stack { display: flex; height: 12px; border-radius: 6px; overflow: hidden; background: var(--panel-3); flex: 1; }
+  .stack { display: flex; height: 12px; border-radius: 6px; overflow: hidden; background: var(--panel-3); flex: none; }
   .stack i { display: block; height: 100%; background: var(--tone); }
   .split-row { display: grid; grid-template-columns: 120px 1fr 28px; gap: 8px; align-items: center; margin: 5px 0; }
   .split-row .mono { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
   .ranks { display: flex; flex-direction: column; gap: 4px; margin-top: 10px; }
-  .rank summary {
+  .rank > summary {
     display: grid; grid-template-columns: minmax(120px, 200px) 1fr minmax(160px, auto); gap: 12px;
     align-items: center; list-style: none; cursor: pointer; padding: 6px 8px; border-radius: 7px;
     &:hover { background: var(--panel-2); }
   }
-  .rank[open] summary { background: var(--panel-2); }
+  .rank[open] > summary { background: var(--panel-2); }
   .rank-label { font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .rank-bar { height: 10px; background: var(--panel-3); border-radius: 5px; overflow: hidden; }
   .rank-bar i { display: block; height: 100%; border-radius: 5px; background: linear-gradient(90deg, var(--tone, var(--blue)), color-mix(in srgb, var(--tone, var(--blue)) 60%, transparent)); }
@@ -226,12 +209,10 @@
     .dash-tab { flex: 1; padding: 6px 8px; }
     .dash-filter, .dash-filter select { min-width: 0; width: 100%; }
     .dash-filters { display: grid; grid-template-columns: 1fr 1fr; }
-    .dash-tiles { grid-template-columns: 1fr 1fr; }
-    .tile .value { font-size: 22px; }
     .gate-head { flex-direction: column; align-items: stretch; }
     .donut { align-self: center; }
     .split-row { grid-template-columns: 90px 1fr 24px; }
-    .rank summary { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+    .rank > summary { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
     .rank-value { grid-column: 1 / -1; text-align: left; }
     .card-head .right { margin-left: 0; flex-wrap: wrap; }
     .tools-table { display: block; overflow-x: auto; }
@@ -254,4 +235,90 @@
     label { display: flex; flex-direction: column; gap: 2px; font-size: 12px; }
     input[type=date] { color-scheme: dark; padding: 4px 6px; } }
   .range-actions { display: flex; justify-content: flex-end; gap: 6px; }
+}
+
+// The chart, its exact values and its order list share a card.
+.factory-page.metrics {
+  container-type: inline-size;
+  :focus-visible { outline: 2px solid var(--amber); outline-offset: 2px; }
+  .dash-filters h1 { margin-right: auto; }
+  .measure > .stack { margin: 6px 0 12px; }
+  .measure > .stack:empty { display: none; }
+  .dash-filter select { max-width: 240px; }
+  .metric-nav, .modes { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+  .station-switch .on { color: var(--amber); }
+  .scope-note { margin-top: -5px; }
+  .measure-grid { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 14px; align-items: start; }
+  .measure { margin: 0; min-width: 0; width: 100%; min-height: 100%; display: flex; flex-direction: column; overflow-wrap: anywhere; }
+  .card + .card { margin-top: 0; }
+  .measure.wide { grid-column: 1 / -1; }
+  .card-options { display: flex; gap: 14px; margin-top: auto; padding-top: 14px; justify-content: flex-end; }
+  .card-options button, .sort-btn { cursor: pointer; border: 0; background: none; padding: 2px 0; font-size: 12px; color: var(--muted); }
+  .card-options button:hover, .sort-btn:hover, summary:hover { color: var(--amber); }
+  .measure h2 { margin-bottom: 12px; }
+  .measure p { margin: 4px 0 10px; }
+  .summary-stat { display: flex; gap: 10px; align-items: baseline; flex-wrap: wrap; margin: 5px 0 10px; color: var(--muted); font-size: 13px; }
+  .summary-stat strong { font-weight: 600; font-size: 26px; color: var(--text); }
+  .summary-stat span, .measure p.amber { color: var(--tone); }
+  .gate-head { flex: 1; }
+  .donut { width: 158px; height: 158px; align-self: center; }
+  .donut .arc { cursor: pointer; }
+  .donut .arc:hover { stroke-width: 16; }
+  .legend-row > summary, .rank > summary { padding: 7px 4px; }
+  .legend-row b, .rank-value { font-variant-numeric: tabular-nums; }
+  .legend-row .tiny { min-width: 2em; text-align: right; font-size: 12px; }
+  .rank > summary { grid-template-columns: minmax(65px, 1fr) minmax(40px, 1fr) auto; }
+  .rank-label, .rank-value { white-space: normal; }
+  .contributors { margin-left: 0; }
+  .contributors details { min-width: 0; }
+  .contributors details summary { display: list-item; font-size: 12px; padding: 3px 0; background: none; color: var(--text); }
+  .order-history { padding: 5px 0; line-height: 1.6; }
+  .plot { margin: 12px 0 4px; }
+  .plot .tiny { min-height: 16px; }
+  .columns, .line-plot { position: relative; height: 136px; margin: 5px 0; border-block: 1px solid var(--line); background: linear-gradient(var(--line-soft) 1px, transparent 1px) 0 0 / 100% 25%; }
+  .columns { display: flex; justify-content: space-around; }
+  .bucket { display: flex; flex: 1; flex-direction: column-reverse; align-items: center; max-width: 48px; }
+  .mark { border: 0; cursor: pointer; padding: 0; background: var(--tone); width: 82%; min-height: 3px; }
+  .bucket .mark:last-child { border-radius: 3px 3px 0 0; }
+  .mark:hover, .mark:focus-visible { filter: brightness(1.25); box-shadow: 0 0 0 1px var(--text); z-index: 1; }
+  .line-plot .mark { position: absolute; border-radius: 50%; width: 9px; height: 9px; transform: translate(-50%,-50%); }
+  .line-plot .mark.amber { width: 7px; height: 7px; border-radius: 1px; }
+  .pchart { height: 100%; margin: 0; background: transparent; }
+  .pchart .slow { stroke: var(--amber); stroke-width: 2; }
+  .mark-detail { padding: 10px; background: var(--panel-2); border-radius: 8px; margin-top: 8px; }
+  .measure:not(.wide) :is(.limit,.center,.limits-note), .measure:not(.tabular) .chart-table { display: none; }
+  .wide { .columns,.line-plot { height: 225px; } .donut { width: 220px; height: 220px; } }
+  .tabular {
+    .plot,.donut,.rank-bar,.stack,.swatch { display: none; }
+    .gate-head { display: block; }
+    .rank > summary { grid-template-columns: 1fr auto; }
+    .rank,.legend-row { border-bottom: 1px solid var(--line-soft); }
+  }
+  .chart-table { margin: 10px 0; max-height: 330px; overflow: auto; }
+  .wide .chart-table { max-height: none; }
+  .chart-table button { white-space: normal; text-align: start; }
+  .table-wrap, .dashboard > .card { overflow-x: auto; }
+  .comparisons { background: var(--panel); border: 1px solid var(--line-soft); padding: 12px 16px; border-radius: var(--radius); }
+  .comparisons > summary { font-weight: 600; font-size: 14px; color: var(--text); }
+  .comparisons .seg { margin: 12px 0; }
+  .comparison > summary { display: grid; align-items: center; gap: 12px; grid-template-columns: minmax(140px,1fr) 2fr auto auto; font-size: 13px; padding: 8px 0; overflow-wrap: anywhere; }
+  @container (max-width: 940px) {
+    .measure-grid { grid-template-columns: minmax(0,1fr); }
+    .dash-filter select { min-width: 0; width: 100%; }
+    .dash-filter { min-width: 0; flex: 1; }
+    .dash-filters h1 { width: 100%; }
+    .dash-tabs { flex-wrap: wrap; }
+  }
+  @container (max-width: 640px) {
+    .dash-filters { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); }
+    .dash-filters h1, .range-picker { grid-column: 1/-1; }
+    .range-trigger { white-space: normal; min-width: 0; flex: 1; justify-content: center; }
+    .range-panel { width: 100%; flex-wrap: wrap; max-height: 60vh; overflow: auto; }
+    .range-presets { flex-direction: row; flex-wrap: wrap; }
+    .metric-nav .dash-tabs { width: 100%; display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); }
+    .dash-tab { padding: 7px 2px; font-size: 12px; }
+    .comparison > summary, .rank > summary { grid-template-columns: repeat(2,minmax(0,1fr)); }
+    .rank-value { grid-column: 1 / -1; text-align: start; }
+    .gate-head { flex-direction: column; align-items: stretch; }
+  }
 }

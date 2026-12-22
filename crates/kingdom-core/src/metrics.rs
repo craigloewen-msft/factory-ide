@@ -276,16 +276,16 @@ pub fn compute_between(items: &[WorkItem], start: Timestamp, now: Timestamp, day
         lines: lines(&finished, items, from, now),
         models: models(&finished),
         model_usage: model_usage(&finished),
-        chart: chart(items, now, days),
+        chart: chart(&items.iter().collect::<Vec<_>>(), now, days, None),
     }
 }
 
-fn lead(item: &WorkItem) -> Option<i64> {
+pub(crate) fn lead(item: &WorkItem) -> Option<i64> {
     Some(item.finished()?.0 - item.created_at?.0).filter(|ms| *ms >= 0)
 }
 
 /// Nearest-rank percentile of sorted values.
-fn percentile(sorted: &[i64], p: usize) -> Option<i64> {
+pub(crate) fn percentile(sorted: &[i64], p: usize) -> Option<i64> {
     if sorted.is_empty() {
         return None;
     }
@@ -401,7 +401,7 @@ fn spend_by_area(finished: &[&WorkItem]) -> Vec<SpendArea> {
 /// Usage per model across every finished item's per-stage spend, costliest
 /// first. Unlike [`ModelRow`], no line is left out and no item is reduced to
 /// one model, so a subagent's model gets a row of its own.
-fn model_usage(finished: &[&WorkItem]) -> Vec<ModelUsage> {
+pub(crate) fn model_usage(finished: &[&WorkItem]) -> Vec<ModelUsage> {
     let mut rows: BTreeMap<&str, ModelUsage> = BTreeMap::new();
     for i in finished {
         let mut seen = std::collections::BTreeSet::new();
@@ -583,7 +583,7 @@ pub fn build_model(item: &WorkItem) -> String {
         .unwrap_or_else(|| UNRECORDED_MODEL.to_string())
 }
 
-fn models(finished: &[&WorkItem]) -> Vec<ModelRow> {
+pub(crate) fn models(finished: &[&WorkItem]) -> Vec<ModelRow> {
     let mut by: BTreeMap<String, Vec<&WorkItem>> = BTreeMap::new();
     for i in finished.iter().filter(|i| i.line.builds()) {
         by.entry(build_model(i)).or_default().push(i);
@@ -644,11 +644,19 @@ struct Judged {
     model: String,
 }
 
-fn chart(items: &[WorkItem], now: Timestamp, days: i64) -> Vec<ChartDay> {
+pub(crate) fn chart(
+    items: &[&WorkItem],
+    now: Timestamp,
+    days: i64,
+    design: Option<bool>,
+) -> Vec<ChartDay> {
     let judged: Vec<Judged> = items
         .iter()
         .filter_map(|i| {
-            let first = i.verdicts.first()?;
+            let first = i
+                .verdicts
+                .iter()
+                .find(|v| design.is_none_or(|d| crate::insights::is_design(i, v) == d))?;
             Some(Judged {
                 day: first.at?.0.div_euclid(DAY_MS),
                 passed: first.verdict == Verdict::Accept,
