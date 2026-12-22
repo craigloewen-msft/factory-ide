@@ -97,6 +97,8 @@ fn contributors(list: &[Contributor], unit: Unit) -> impl IntoView {
                 let name = order.map(|i| format!("{} · {} · {}", i.title, i.project, i.state.label()));
                 let value = if unit == Unit::Dollars {
                     usd(order.and_then(|o| o.cost.usd))
+                } else if unit == Unit::Tokens {
+                    format!("{} tokens", tokens(c.value))
                 } else {
                     amount(unit, c.value)
                 };
@@ -146,7 +148,7 @@ fn Card(#[prop(into)] title: String, children: Children) -> impl IntoView {
     </section>}
 }
 /// Ranked bars; each opens onto the orders that contributed.
-fn ranked(rows: &[Row], unit: Unit) -> impl IntoView {
+fn ranked(rows: &[Row], unit: Unit) -> AnyView {
     if rows.is_empty() {
         return view! { <p class="muted small">"Nothing measured in this window."</p> }.into_any();
     }
@@ -160,28 +162,78 @@ fn ranked(rows: &[Row], unit: Unit) -> impl IntoView {
                 format!("{} · {}", amount(unit, r.value), order_count(r.count))
             } else if unit == Unit::Count && r.value == r.count as f64 {
                 format!("{} · {}", order_count(r.count), pct(Some(r.share)))
-            } else { format!(
-                "{} \u{b7} {} \u{b7} {} orders{}",
-                amount(unit, r.value),
-                pct(Some(r.share)),
-                r.count,
-                r.usd.map(|u| format!(" \u{b7} ${u:.2}")).unwrap_or_default()
-            ) };
-            let open = RwSignal::new(false);
-            let list = r.contributors.clone();
-            view! {
-                <details class="rank" on:toggle=move |e|open.set(event_target::<web_sys::HtmlDetailsElement>(&e).open())>
-                    <summary>
-                        <span class="rank-label">{r.label.clone()}</span>
-                        <span class="rank-bar"><i class=tone(&r.key) style=format!("width:{:.1}%", r.value / top * 100.0)></i></span>
-                        <span class="rank-value">{tip}</span>
-                    </summary>
-                    {move ||open.get().then(||contributors(&list,unit))}
-                </details>
-            }
+            } else {
+                format!(
+                    "{} \u{b7} {} \u{b7} {} orders{}",
+                    amount(unit, r.value),
+                    pct(Some(r.share)),
+                    r.count,
+                    r.usd
+                        .map(|u| format!(" \u{b7} ${u:.2}"))
+                        .unwrap_or_default()
+                )
+            };
+            rank(r, tip, r.value / top, unit)
         })
         .collect_view()
         .into_any()
+}
+
+fn rank(r: &Row, tip: String, fraction: f64, unit: Unit) -> impl IntoView {
+    let open = RwSignal::new(false);
+    let list = r.contributors.clone();
+    view! {
+        <details class="rank" on:toggle=move |e|open.set(event_target::<web_sys::HtmlDetailsElement>(&e).open())>
+            <summary>
+                <span class="rank-label">{r.label.clone()}</span>
+                <span class="rank-bar"><i class=tone(&r.key) style=format!("width:{:.1}%", fraction * 100.0)></i></span>
+                <span class="rank-value">{tip}</span>
+            </summary>
+            {move ||open.get().then(||contributors(&list,unit))}
+        </details>
+    }
+}
+
+fn model_usage(rows: &[Row]) -> AnyView {
+    let mut models: Vec<_> = rows.iter().collect();
+    models.sort_by(|a, b| {
+        b.usd
+            .partial_cmp(&a.usd)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    let Some(top) = models.first().and_then(|r| r.usd) else {
+        return view! {
+            {(!rows.is_empty()).then(|| view! { <h3>"Token usage · no prices available"</h3> })}
+            {ranked(rows, Unit::Tokens)}
+        }
+        .into_any();
+    };
+    let total: f64 = models.iter().filter_map(|r| r.usd).sum();
+    let ranks = models
+        .into_iter()
+        .map(|r| {
+            let cost = match r.usd {
+                Some(value) if total > 0.0 => {
+                    format!("{} · {}", usd(r.usd), pct(Some(value / total)))
+                }
+                Some(_) => usd(r.usd),
+                None => "Price unavailable".into(),
+            };
+            let tip = format!(
+                "{cost} · {} tokens · {}",
+                tokens(r.value),
+                order_count(r.count)
+            );
+            let fraction = if top > 0.0 {
+                r.usd.unwrap_or_default() / top
+            } else {
+                0.0
+            };
+            // Per-order contributions are model tokens, not the whole order's cost.
+            rank(r, tip, fraction, Unit::Tokens)
+        })
+        .collect_view();
+    view! { <h3>"Spend by model"</h3>{ranks} }.into_any()
 }
 
 fn legend(rows: &[Row]) -> impl IntoView {
@@ -405,17 +457,28 @@ fn time_per_order(rows: &mut [Row], stage_completions: Option<usize>) {
 }
 
 fn breakdown(b: Breakdown, unit: Unit, completed: usize) -> impl IntoView {
-    let by = RwSignal::new(0);
+    breakdown_with_selection(b, unit, completed, RwSignal::new(0))
+}
+
+fn breakdown_with_selection(
+    b: Breakdown,
+    unit: Unit,
+    completed: usize,
+    by: RwSignal<usize>,
+) -> impl IntoView {
     let avg = RwSignal::new(0);
+    let is_model_usage = move || unit == Unit::Tokens && by.get() == 2;
     let views = [b.by_stage, b.by_project, b.by_model, b.by_line];
     view! {
         <div class="row wrap">{toggle(&["Stage","Project","Model","Line"],by)}
             {(completed>0).then(||toggle(&["Total","Per order"],avg))}
         </div>
-        <div class="ranks">{move ||{
+        <div class="ranks" class:model-usage=is_model_usage>{move ||{
             let group = by.get();
             let rows = &views[group];
-            if avg.get() == 1 {
+            if is_model_usage() {
+                model_usage(rows)
+            } else if avg.get() == 1 {
                 let mut averages = rows.clone();
                 time_per_order(&mut averages, (group == 0).then_some(completed));
                 ranked(&averages, Unit::MsPerOrder)
@@ -532,6 +595,86 @@ fn ToolsTab(rows: Vec<ToolRow>) -> impl IntoView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn model_bar_widths_follow_spend_not_token_counts() {
+        let model = |name: &str, tokens: f64, cost: f64| Row {
+            key: name.into(),
+            label: name.into(),
+            value: tokens,
+            share: tokens / 1_100.0,
+            count: 1,
+            usd: Some(cost),
+            ..Default::default()
+        };
+        let spend = Breakdown {
+            by_model: vec![
+                model("high-volume", 1_000.0, 4.0),
+                model("high-cost", 100.0, 12.0),
+            ],
+            ..Default::default()
+        };
+        let html = Owner::new().with(|| {
+            let by = RwSignal::new(2); // Model
+            breakdown_with_selection(spend, Unit::Tokens, 0, by)
+                .into_view()
+                .to_html()
+        });
+        let width = |name: &str| {
+            let row = html
+                .split_once(name)
+                .unwrap()
+                .1
+                .split_once("</summary>")
+                .unwrap()
+                .0;
+            let fill = row.split_once("width:").unwrap().1;
+            fill.split_once('%')
+                .unwrap()
+                .0
+                .trim()
+                .parse::<f64>()
+                .unwrap()
+        };
+        let expensive = width("high-cost");
+        let cheap = width("high-volume");
+        assert!(
+            (expensive - 100.0).abs() < 0.1 && (cheap - 100.0 / 3.0).abs() < 0.1,
+            "expected $12 and $4 bars to fill 100% and 33.3% of their tracks, got {expensive}% and {cheap}%"
+        );
+        assert!(html.find("high-cost").unwrap() < html.find("high-volume").unwrap());
+        assert!(html.contains("$12.00 · 75% · 100 tokens"));
+        assert!(html.contains("$4.00 · 25% · 1.0k tokens"));
+    }
+
+    #[test]
+    fn model_usage_compares_only_known_costs() {
+        let render = |prices: &[Option<f64>]| {
+            let rows: Vec<_> = prices
+                .iter()
+                .map(|&usd| Row {
+                    value: 50.0,
+                    usd,
+                    ..Default::default()
+                })
+                .collect();
+            Owner::new().with(|| model_usage(&rows).to_html())
+        };
+        let mixed = render(&[None, Some(0.), Some(2.), Some(2.)]);
+        assert_eq!(mixed.matches("$2.00 · 50%").count(), 2);
+        assert_eq!(mixed.matches("width:100.0%").count(), 2);
+        assert_eq!(mixed.matches("width:0.0%").count(), 2);
+        assert!(mixed.contains("$0.00 · 0%"));
+        assert!(mixed.contains("Price unavailable"));
+        let zero = render(&[Some(0.)]);
+        assert!(zero.contains("width:0.0%"));
+        assert!(zero.contains("$0.00 · 50 tokens"));
+        assert!(render(&[Some(0.01)]).contains("$0.01 · 100%"));
+        let unknown = render(&[None]);
+        assert!(unknown.contains("Token usage · no prices available"));
+        assert!(unknown.contains("width:100.0%"));
+        assert!(render(&[]).contains("Nothing measured"));
+    }
 
     #[test]
     fn per_order_ranks_groups_by_their_own_measured_orders() {
