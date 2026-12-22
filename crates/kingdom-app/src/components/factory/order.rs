@@ -14,7 +14,8 @@ use crate::components::conversation::ConversationOf;
 use crate::components::terminal_view::TerminalView;
 use crate::components::{Conversation, Prose, ReviewReport};
 use kingdom_core::{
-    CheckOutcome, ItemState, PlanId, ReviewComment, ReviewEvent, Verdict, WorkItem, WorkItemId,
+    CheckOutcome, ItemState, PlanId, ReviewComment, ReviewEvent, StageKind, TrailKind, Verdict,
+    WorkItem, WorkItemId,
 };
 use leptos::prelude::*;
 use leptos_router::hooks::use_params_map;
@@ -815,13 +816,7 @@ fn Traveler(item: Memo<Option<WorkItem>>) -> impl IntoView {
                                         {format!("{stage}, attempt {} \u{2014} {:?}", r.attempt, r.status)}
                                     </div>
                                     <div>{r.summary.clone()}</div>
-                                    <ul class="small evidence">
-                                        {r
-                                            .evidence
-                                            .iter()
-                                            .map(|e| view! { <li class="mono">{e.clone()}</li> })
-                                            .collect_view()}
-                                    </ul>
+                                    {report_evidence(&r.evidence)}
                                     {run.map(|run| view! { <ReportShots run=run picked=r.screenshots.clone()/> })}
                                 </dd>
                             }
@@ -1058,6 +1053,55 @@ mod tests {
     }
 }
 
+fn report_evidence(evidence: &[String]) -> Option<impl IntoView> {
+    (!evidence.is_empty()).then(|| view! {
+        <ul class="small evidence">
+            {evidence.iter().map(|e| view! { <li class="mono">{e.clone()}</li> }).collect_view()}
+        </ul>
+    })
+}
+
+/// At the gate after implementation, lead with the result rather than the plan.
+fn final_report(item: &WorkItem) -> Option<impl IntoView> {
+    if !matches!(&item.state, ItemState::Waiting(g) if !g.before)
+        || item.stage_kind() != Some(StageKind::Qc)
+        || is_spec(item)
+        || item.line.reviews_pull_request()
+    {
+        return None;
+    }
+    let summary = item.delivered()?.trim();
+    let report = item.report.as_ref()?;
+    let kind = item.line.stages.get(report.stage)?.kind;
+    let review = kind == StageKind::Review;
+    if summary.is_empty() || !(kind.builds() || review) {
+        return None;
+    }
+
+    // Review replaces the build report, but each completed attempt left its summary.
+    let built = if review {
+        let build = item.line.build_stage_before(report.stage)?;
+        item.trail
+            .iter()
+            .rev()
+            .find(|t| t.stage == build && t.kind == TrailKind::Reported)
+            .map(|t| t.note.trim())
+            .filter(|s| !s.is_empty() && *s != summary)
+            .map(|s| view! { <Prose text=s.to_string()/> })
+    } else {
+        None
+    };
+    Some(view! {
+        <section>
+            <h3>"Final report"</h3>
+            {built}
+            {review.then(|| view! { <h4>"Agent review"</h4> })}
+            <Prose text=summary.to_string()/>
+            {report_evidence(&report.evidence)}
+        </section>
+    })
+}
+
 #[component]
 fn Packet(item: WorkItem) -> impl IntoView {
     let state = expect_context::<KingdomState>();
@@ -1087,8 +1131,12 @@ fn Packet(item: WorkItem) -> impl IntoView {
     };
     let spec = is_spec(&item);
     let spec_gate = item.line.spec_before_gate(item.stage).is_some();
-    // At the proposal's own stop the proposal is shown whole, above.
-    let summary = item.delivered().map(str::to_string).filter(|_| !spec_gate);
+    let report = final_report(&item);
+    let show_spec = report.is_none();
+    let summary = item
+        .delivered()
+        .filter(|_| !spec_gate && show_spec)
+        .map(str::to_string);
     let proposal = spec_gate.then(|| {
         item.spec
             .clone()
@@ -1152,6 +1200,7 @@ fn Packet(item: WorkItem) -> impl IntoView {
                         </div>
                     }
                 })}
+            {report}
             {proposal
                 .map(|text| {
                     view! {
@@ -1207,7 +1256,7 @@ fn Packet(item: WorkItem) -> impl IntoView {
                         view! {
                             <dt class="kv-wide">"Spec"</dt>
                             <dd class="spec kv-wide">
-                                <details open>
+                                <details open=show_spec>
                                     <summary class="small muted">"What the spec promised"</summary>
                                     <Prose text=s/>
                                 </details>
@@ -1671,6 +1720,66 @@ fn packet_heading(item: &WorkItem, before: bool) -> &'static str {
 mod packet_tests {
     use super::*;
     use kingdom_core::{CityId, Pipeline, StageKind};
+
+    fn at_qc(line: Pipeline, after: StageKind) -> WorkItem {
+        let stage = line.stages.iter().position(|s| s.kind == after).unwrap();
+        let mut item = WorkItem::new(
+            WorkItemId::numbered(1),
+            CityId::new("web"),
+            "Fix dates",
+            line,
+            None,
+        );
+        item.stage = stage + 1;
+        item.state = ItemState::Waiting(Default::default());
+        item.spec = Some("Original proposal".into());
+        item.report = Some(
+            serde_json::from_value(serde_json::json!({
+                "stage": stage, "attempt": 1, "status": "Done",
+                "summary": "Fixed **dates**.", "evidence": ["212 passed", "lint skipped"]
+            }))
+            .unwrap(),
+        );
+        item
+    }
+
+    #[test]
+    fn ship_qc_renders_the_result_and_evidence() {
+        let item = at_qc(Pipeline::bug_fix(), StageKind::Build);
+        let html = Owner::new().with(|| final_report(&item).unwrap().to_html());
+        assert!(html.contains("Final report"));
+        assert!(html.contains("Fixed <strong>dates</strong>"));
+        assert!(html.contains("212 passed") && html.contains("lint skipped"));
+        assert!(!html.contains("Original proposal"));
+    }
+
+    #[test]
+    fn review_follows_only_the_latest_build_summary() {
+        let mut item = at_qc(Pipeline::feature(), StageKind::Review);
+        let gate = item.stage;
+        item.stage = item.line.build_stage_before(gate).unwrap();
+        item.log(None, TrailKind::Reported, "Old fix");
+        item.log(None, TrailKind::Reported, "Revised fix");
+        item.stage = gate;
+        let report = item.report.as_mut().unwrap();
+        report.summary = "No findings".into();
+        report.evidence.clear();
+        let html = Owner::new().with(|| final_report(&item).unwrap().to_html());
+        assert!(html.find("Revised fix").unwrap() < html.find("Agent review").unwrap());
+        assert!(html.contains("No findings"));
+        assert!(!html.contains("Old fix") && !html.contains("<ul"));
+    }
+
+    #[test]
+    fn only_completed_work_gets_a_final_report() {
+        assert!(final_report(&at_qc(Pipeline::bug_fix(), StageKind::Spec)).is_none());
+        assert!(final_report(&at_qc(Pipeline::pr_review(), StageKind::Review)).is_none());
+        let mut item = at_qc(Pipeline::change(), StageKind::Build);
+        item.report.as_mut().unwrap().status = kingdom_core::ReportStatus::Blocked;
+        assert!(final_report(&item).is_none());
+        item.report = None;
+        assert!(final_report(&item).is_none());
+    }
 
     /// WO-142: once "Approve and merge" moves a pull-request review off QC,
     /// its findings card must stop offering the verdict buttons. The item

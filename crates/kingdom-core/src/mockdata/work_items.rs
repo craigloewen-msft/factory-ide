@@ -141,8 +141,14 @@ impl Story {
     }
 
     fn report(mut self, status: ReportStatus, summary: &str, evidence: &[&str]) -> Self {
+        // At QC the report belongs to the agent that just finished, not the gate.
+        let stage = if self.item.stage_kind() == Some(StageKind::Qc) {
+            self.item.stage - 1
+        } else {
+            self.item.stage
+        };
         self.item.report = Some(StageReport {
-            stage: self.item.stage,
+            stage,
             attempt: self.item.attempts.max(1),
             status,
             summary: summary.into(),
@@ -340,6 +346,7 @@ pub fn catalogue(cities: &[City], _plans: &[Plan]) -> Vec<WorkItem> {
             .external("lantern", 318, false)
             .risk(Risk::High, Size::S, &["Changes money-facing output", "Touches date handling"])
             .walk_to(qc)
+            .spec("Reproduce the month-end error with a customer west of UTC, then use the customer's time zone when formatting invoice dates.")
             .repro("npm test -- invoice-date.spec.ts")
             .checks(&[("tests", "npm test", CheckOutcome::Passed), ("lint", "npm run lint", CheckOutcome::Passed), ("types", "npx tsc --noEmit", CheckOutcome::Passed)])
             .doubts(&["Changes a file on the risky list: src/billing/invoice.ts"])
