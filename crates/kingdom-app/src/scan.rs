@@ -67,29 +67,33 @@ pub fn scan_kingdom(root: &Path) -> std::io::Result<Vec<City>> {
             continue;
         }
 
-        // One walk yields both the size signal and the shape the map draws, so
-        // adding the skyline costs no extra traversal.
-        let mut budget = COUNT_CAP;
-        let structure = survey(&path, name, "", SCAN_DEPTH, &mut budget);
-        let file_count = structure.total_files();
-
-        cities.push(City {
-            id: CityId::new(name),
-            name: name.to_string(),
-            path: name.to_string(),
-            kind: detect_kind(&path),
-            file_count,
-            has_git: path.join(".git").exists(),
-            // Real git status needs a git library or subprocess; deferred until
-            // the agent layer is real, since that is what will make it matter.
-            dirty_files: 0,
-            structure: Some(structure),
-        });
+        cities.push(inspect(&path, name));
     }
 
     // Alphabetical, so map positions stay stable across scans.
     cities.sort_by_key(|c| c.name.to_lowercase());
     Ok(cities)
+}
+
+pub(crate) fn inspect(path: &Path, name: &str) -> City {
+    // One walk yields both the size signal and the shape the map draws, so
+    // adding the skyline costs no extra traversal.
+    let mut budget = COUNT_CAP;
+    let structure = survey(path, name, "", SCAN_DEPTH, &mut budget);
+    let file_count = structure.total_files();
+
+    City {
+        id: CityId::new(name),
+        name: name.to_string(),
+        path: name.to_string(),
+        kind: detect_kind(path),
+        file_count,
+        has_git: path.join(".git").exists(),
+        // Real git status needs a git library or subprocess; deferred until
+        // the agent layer is real, since that is what will make it matter.
+        dirty_files: 0,
+        structure: Some(structure),
+    }
 }
 
 /// Infers a project's stack from marker files in its root.

@@ -16,6 +16,11 @@ name = "kingdom-seed"
 path = "src/bin/kingdom-seed.rs"
 test = false
 
+[[bin]]
+name = "add-windows-project"
+required-features = ["ssr"]
+test = false
+
 [dependencies]
 kingdom-core.workspace = true
 kingdom-browser = { workspace = true, optional = true }
@@ -114,6 +119,7 @@ web-sys = { version = "0.3", features = [
     "DomTokenList",
     "Element",
     "HtmlCanvasElement",
+    "HtmlDialogElement",
     "HtmlElement",
     "HtmlImageElement",
     "HtmlTextAreaElement",

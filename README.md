@@ -76,6 +76,19 @@ profile moves from `~/.kingdom` to `~/.factory` on first start.
 The fixtures are plain Rust in `crates/kingdom-core/src/mockdata/fixtures.rs`;
 edit and re-seed with `--force`.
 
+### Add a Windows project from WSL
+
+Open your usual dev folder. In the **All projects** menu, choose **Add Windows
+project…**, paste the full path of a Git checkout (for example,
+`C:\cDev\glazewm`), and select **Add**. The Factory remembers this path only
+for the open folder. It uses `wslpath` and WSL Git to access the original
+checkout. **Windows** identifies the project location; work orders still run
+in WSL, not a native Windows shell.
+
+Use the same menu to retry a disconnected drive or remove a registration.
+Removing it leaves the checkout and work history intact. External projects
+are disabled in proving grounds and sandbox mode.
+
 ## Project layout
 
 ```

@@ -662,9 +662,11 @@ points such a plan at a `FACTORY_HOME` inside its workspace.
 projects both called `dev` do not share a drawer. It is derived and never
 authoritative: `kingdom.json` holds the real root.
 
-Cities are **not** stored — they are rescanned every open, because disk is their
-source of truth. Plans are, because a plan owns a worktree and forgetting it
-orphans real work.
+Cities are rescanned on every open, because disk is their source of truth.
+`projects.json` in the same drawer holds only the IDs and Windows paths of
+explicitly added checkouts. Unavailable registrations stay in the project menu
+for retry or removal, not in the list of targets for new work. Plans are
+stored because a plan owns a worktree and forgetting it orphans real work.
 
 **Why out here.** Which folder was last opened is the one fact that cannot be
 read from inside a kingdom not yet opened, so it has nowhere else to live — and

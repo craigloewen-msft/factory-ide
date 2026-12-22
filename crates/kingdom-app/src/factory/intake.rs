@@ -351,7 +351,7 @@ pub async fn review_pull_request(project: &CityId, number: u64) -> Result<WorkIt
     let root = {
         let k = lock().map_err(|e| e.to_string())?;
         let city = k.city(project).ok_or("No such project in this factory.")?;
-        Path::new(&k.root).join(&city.path)
+        city.checkout(&k.root)
     };
     let repository = github::repository(&root).await?;
     let (pull, _) = github::view(&root, number).await?;
@@ -464,7 +464,7 @@ pub async fn take_pull_request(url: &str) -> Result<WorkItem, String> {
         let k = lock().map_err(|e| e.to_string())?;
         k.cities
             .iter()
-            .map(|c| (c.id.clone(), Path::new(&k.root).join(&c.path)))
+            .map(|c| (c.id.clone(), c.checkout(&k.root)))
             .collect()
     };
     let mut found = None;
@@ -557,7 +557,7 @@ pub async fn fix_line(project: &CityId, pr: &External, title: &str, findings: &s
     let found = (|| {
         let k = lock().ok()?;
         let city = k.city(project)?;
-        Some((city.name.clone(), Path::new(&k.root).join(&city.path)))
+        Some((city.name.clone(), city.checkout(&k.root)))
     })();
     let Some((name, _root)) = found else {
         return Pipeline::bug_fix();
@@ -708,7 +708,7 @@ async fn poll_all() -> Result<usize, String> {
         let projects = k
             .cities
             .iter()
-            .map(|c| (c.id.clone(), c.name.clone(), root.join(&c.path)))
+            .map(|c| (c.id.clone(), c.name.clone(), c.checkout(&root)))
             .collect();
         (root, projects)
     };
@@ -1215,7 +1215,7 @@ async fn assess_request(id: &RequestId) -> Result<(TriageReport, Decision), Stri
         (
             request,
             city.name.clone(),
-            Path::new(&k.root).join(&city.path),
+            city.checkout(&k.root),
             candidates,
         )
     };
@@ -1555,7 +1555,7 @@ pub async fn seen_mark(
     let root = {
         let k = lock().map_err(|e| e.to_string())?;
         k.city(project)
-            .map(|c| std::path::Path::new(&k.root).join(&c.path))
+            .map(|c| c.checkout(&k.root))
             .ok_or("No such project in this factory.")?
     };
     let pull = external.key.starts_with("pr:");

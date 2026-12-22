@@ -36,7 +36,7 @@ impl Bench {
         let plan = item.run.as_ref().and_then(|r| kingdom.plan(r));
         let workspace = plan.map(|p| p.workspace.clone());
         let isolation = plan.map(|p| p.isolation).unwrap_or_default();
-        let city_root = root.join(&city.path);
+        let city_root = city.checkout(&root);
         let dir = match &workspace {
             Some(w) => PathBuf::from(&w.path),
             None => city_root.clone(),

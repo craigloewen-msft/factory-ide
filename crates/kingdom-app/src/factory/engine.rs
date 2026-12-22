@@ -231,7 +231,7 @@ pub fn item(id: &WorkItemId) -> Option<WorkItem> {
 pub fn project_root(project: &CityId) -> Option<std::path::PathBuf> {
     let k = lock().ok()?;
     let city = k.city(project)?;
-    Some(std::path::Path::new(&k.root).join(&city.path))
+    Some(city.checkout(&k.root))
 }
 
 /// One pass: dispatch what can be, and pick up anything orphaned.

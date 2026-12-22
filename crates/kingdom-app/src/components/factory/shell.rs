@@ -184,7 +184,7 @@ pub fn Shell() -> impl IntoView {
         state.kingdom.with(|k| {
             k.cities
                 .iter()
-                .map(|c| (c.id.clone(), c.name.clone()))
+                .map(|c| (c.id.clone(), k.project_label(c)))
                 .collect::<Vec<_>>()
         })
     };
@@ -203,6 +203,7 @@ pub fn Shell() -> impl IntoView {
             navigate(&project_href(&path, &project), Default::default());
         }
     };
+    let dialog = NodeRef::<leptos::html::Dialog>::new();
     let (chooser_open, set_chooser_open) = signal(false);
     // "Deselect all" only unticks the open menu: an empty filter means every
     // project, so the applied filter changes on the next tick, not before.
@@ -219,7 +220,7 @@ pub fn Shell() -> impl IntoView {
                 let id = filter.single().cloned().unwrap_or_else(|| CityId::new(""));
                 state
                     .kingdom
-                    .with(|k| k.city(&id).map(|c| c.name.clone()))
+                    .with(|k| k.city(&id).map(|c| k.project_label(c)))
                     .unwrap_or_else(|| id.to_string())
             }
             n => format!("{n} projects"),
@@ -299,6 +300,7 @@ pub fn Shell() -> impl IntoView {
 
     view! {
         <div class="factory-shell">
+            <WindowsProjects dialog=dialog choose=Callback::new(choose_project.clone())/>
             <div class="brand">
                 <span class="logo"></span>
                 "Factory"
@@ -339,6 +341,12 @@ pub fn Shell() -> impl IntoView {
                     </button>
                     <Show when=move || chooser_open.get()>
                         <div class="project-filter-menu" role="menu">
+                            <Show when=move || state.kingdom.with(|k| k.windows_projects.is_some())>
+                                <button class="add-windows" on:click=move |_| {
+                                    set_chooser_open.set(false);
+                                    if let Some(el) = dialog.get() { let _ = el.show_modal(); }
+                                }>"+ Add Windows project…"</button>
+                            </Show>
                             <div class="project-filter-actions">
                                 <button
                                     class="small"
@@ -463,6 +471,101 @@ pub fn Shell() -> impl IntoView {
                 <Outlet/>
             </main>
         </div>
+    }
+}
+
+#[component]
+fn WindowsProjects(
+    dialog: NodeRef<leptos::html::Dialog>,
+    choose: Callback<ProjectFilter>,
+) -> impl IntoView {
+    let state = expect_context::<KingdomState>();
+    let path = RwSignal::new(String::new());
+    let error = RwSignal::new(None::<String>);
+    let change = Action::new(move |(input, remove): &(Option<String>, Option<String>)| {
+        let root = state.kingdom.with_untracked(|k| k.root.clone());
+        let (input, remove) = (input.clone(), remove.clone());
+        error.set(None);
+        async move {
+            let result =
+                crate::factory_api::change_windows_project(root.clone(), input, remove.clone())
+                    .await;
+            if !state.kingdom.with_untracked(|k| k.root == root) {
+                return;
+            }
+            match result {
+                Err(e) => error.set(Some(e.to_string())),
+                Ok((cities, projects)) => {
+                    state.kingdom.update(|k| {
+                        k.cities = cities;
+                        k.windows_projects = Some(projects);
+                    });
+                    if let Some(id) = remove.map(CityId::new) {
+                        let mut filter = state.project.get_untracked();
+                        if filter.0.remove(&id) {
+                            choose.run(filter);
+                        }
+                        if state.selected.get_untracked().as_ref() == Some(&id) {
+                            state.selected.set(None);
+                        }
+                    } else {
+                        path.set(String::new());
+                    }
+                }
+            }
+        }
+    });
+    let pending = change.pending();
+    let projects = Memo::new(move |_| {
+        state
+            .kingdom
+            .with(|k| k.windows_projects.clone().unwrap_or_default())
+    });
+    view! {
+        <dialog class="factory-page windows-projects" node_ref=dialog aria-labelledby="windows-title"
+            on:close=move |_| { path.set(String::new()); error.set(None); }>
+            <div class="row">
+                <h2 id="windows-title">"Add Windows project"</h2>
+                <button class="btn sm right" on:click=move |_| { if let Some(el) = dialog.get() { el.close(); } }>"Close"</button>
+            </div>
+            <form on:submit=move |ev| {
+                ev.prevent_default();
+                if !pending.get_untracked() { change.dispatch((Some(path.get_untracked()), None)); }
+            }>
+                <label for="windows-path">"Windows Git checkout"</label>
+                <div class="row">
+                    <input id="windows-path" required autofocus autocomplete="off" spellcheck="false"
+                        placeholder="C:\\dev\\my-app" prop:value=move || path.get()
+                        on:input=move |ev| { path.set(event_target_value(&ev)); error.set(None); }/>
+                    <button class="btn primary" disabled=move || pending.get() || path.get().trim().is_empty()>"Add"</button>
+                </div>
+            </form>
+            <div class="muted small">"Uses the original checkout. Work orders run in WSL."</div>
+            <Show when=move || pending.get()><div role="status">"Updating projects…"</div></Show>
+            {move || error.get().map(|message| view! { <div role="alert">{message}</div> })}
+            <div aria-live="polite">
+                {move || projects.get().into_iter().map(|p| {
+                    let name = state.kingdom.with_untracked(|k| k.city(&p.id).map(|c| k.project_label(c)));
+                    let retry = p.path.clone();
+                    view! {
+                        <div class="registration">
+                            <strong>{name.unwrap_or_else(|| "Windows project unavailable".into())}</strong>
+                            <code class="muted">{p.path}</code>
+                            {p.error.map(|e| view! {
+                                <div role="alert">{e}</div>
+                                <button class="btn sm" disabled=move || pending.get() on:click=move |_| {
+                                    change.dispatch((Some(retry.clone()), None));
+                                }>"Retry"</button>
+                            })}
+                            <button class="btn sm ghost" title="Leaves files and history intact" disabled=move || pending.get()
+                                on:click=move |_| { change.dispatch((None, Some(p.id.to_string()))); }>
+                                "Remove from this folder"
+                            </button>
+                        </div>
+                    }
+                }).collect_view()}
+            </div>
+        </dialog>
     }
 }
 

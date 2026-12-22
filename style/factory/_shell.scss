@@ -138,3 +138,25 @@ body.resizing { user-select: none; cursor: col-resize; }
   padding: 4px 6px; border-radius: 4px; cursor: pointer; white-space: nowrap;
 }
 .topbar .project-filter-option:hover { background: var(--panel-2); }
+
+.topbar .add-windows {
+  display: block; width: 100%; margin-bottom: 5px; padding: 6px;
+  text-align: left; background: transparent; border: 0; border-radius: 4px;
+  font: inherit; color: var(--amber); cursor: pointer;
+  &:hover { background: var(--panel-2); }
+}
+.factory-shell .windows-projects {
+  width: min(440px, 90vw); max-height: 85vh; padding: 20px;
+  background: var(--panel); color: var(--text); border: 1px solid var(--line);
+  border-radius: var(--radius); box-shadow: 0 12px 48px rgba(0, 0, 0, .45);
+  &::backdrop { background: rgba(0, 0, 0, .55); }
+  form { margin: 16px 0 8px; }
+  input {
+    min-width: 0; flex: 1; padding: 8px; font: 13px var(--mono);
+    background: var(--bg); color: var(--text); border: 1px solid var(--line); border-radius: 5px;
+  }
+  input:focus { outline: 1px solid var(--amber); }
+  .registration { margin-top: 14px; border-top: 1px solid var(--line); padding-top: 12px; }
+  .registration code { display: block; overflow-wrap: anywhere; margin: 4px 0 8px; }
+  [role=alert] { color: var(--red); margin: 8px 0; }
+}

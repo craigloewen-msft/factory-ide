@@ -49,7 +49,7 @@ async fn open(item: &WorkItem) -> Result<PlanId, String> {
         let city = kingdom
             .city(&item.project)
             .ok_or_else(|| format!("{}'s project is no longer in this factory.", item.id))?;
-        std::path::Path::new(&kingdom.root).join(&city.path)
+        city.checkout(&kingdom.root)
     };
 
     let isolation = item.effective_isolation();
@@ -499,7 +499,7 @@ pub async fn retire(item: &WorkItem) {
                 let city = kingdom.city(&p.city)?;
                 Some((
                     p.workspace.clone(),
-                    std::path::Path::new(&kingdom.root).join(&city.path),
+                    city.checkout(&kingdom.root),
                     std::path::PathBuf::from(&kingdom.root),
                 ))
             })

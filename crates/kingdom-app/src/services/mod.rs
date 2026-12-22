@@ -963,7 +963,7 @@ pub async fn inventory(kingdom: &Kingdom) -> ResourceInventory {
     let mut scopes: Vec<(Scope, Option<&kingdom_core::City>)> = vec![(Scope::Host, None)];
     let root = Path::new(&kingdom.root);
     for city in &kingdom.cities {
-        scopes.push((Scope::City(root.join(&city.path)), Some(city)));
+        scopes.push((Scope::City(city.checkout(root)), Some(city)));
     }
 
     // The manifests are read **before** any runtime is asked anything, so that

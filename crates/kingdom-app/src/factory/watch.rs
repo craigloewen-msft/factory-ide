@@ -95,7 +95,7 @@ pub async fn check() -> usize {
                 let city = k.city(&i.project)?;
                 Some(Watched {
                     id: i.id.clone(),
-                    project_root: Path::new(&k.root).join(&city.path),
+                    project_root: city.checkout(&k.root),
                     commit: commit.clone(),
                     into: into.clone(),
                     issue: i

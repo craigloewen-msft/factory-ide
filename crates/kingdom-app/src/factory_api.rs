@@ -18,7 +18,26 @@ fn project_root(project: &kingdom_core::CityId) -> Result<std::path::PathBuf, Se
     let city = k
         .city(project)
         .ok_or_else(|| fail("No such project in this factory."))?;
-    Ok(std::path::Path::new(&k.root).join(&city.path))
+    Ok(city.checkout(&k.root))
+}
+
+/// Only registration accepts a filesystem path. Work always selects an ID.
+#[server(ChangeWindowsProject, "/api")]
+pub async fn change_windows_project(
+    root: String,
+    path: Option<String>,
+    remove: Option<String>,
+) -> Result<(Vec<kingdom_core::City>, Vec<kingdom_core::WindowsProject>), ServerFnError> {
+    tokio::task::spawn_blocking(move || {
+        crate::projects::change(
+            std::path::Path::new(&root),
+            path,
+            remove.map(kingdom_core::CityId::new),
+        )
+    })
+    .await
+    .map_err(|e| fail(e.to_string()))?
+    .map_err(fail)
 }
 
 /// Every work item in the open factory, oldest first.
@@ -371,7 +390,7 @@ pub async fn plant_status(project: String) -> Result<kingdom_core::PlantStatus, 
             .cities
             .iter()
             .filter(|c| project.includes(&c.id))
-            .map(|c| (c.name.clone(), std::path::Path::new(&k.root).join(&c.path)))
+            .map(|c| (c.name.clone(), c.checkout(&k.root)))
             .collect();
         (k.root.clone(), projects)
     };

@@ -862,7 +862,7 @@ pub(crate) async fn spawn_subagents(
         // hand rather than looked up: the kingdom lock is held here and is not
         // reentrant, so `city_root_of` from inside this block would deadlock the
         // whole server. See `events::publish_within`.
-        let city_root = std::path::Path::new(&kingdom.root).join(&city.path);
+        let city_root = city.checkout(&kingdom.root);
 
         let mut subagents = Vec::new();
         for errand in tasks {

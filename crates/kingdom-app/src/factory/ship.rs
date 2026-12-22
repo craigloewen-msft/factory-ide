@@ -55,7 +55,7 @@ pub async fn ship(item: &WorkItem) -> Event {
             let city = kingdom.city(&p.city)?;
             Some((
                 p.workspace.clone(),
-                std::path::Path::new(&kingdom.root).join(&city.path),
+                city.checkout(&kingdom.root),
                 std::path::PathBuf::from(&kingdom.root),
                 p.status.is_settled(),
             ))
@@ -316,7 +316,7 @@ async fn ship_pull_request(item: &WorkItem, number: u64) -> Event {
             let city = kingdom.city(&p.city)?;
             Some((
                 p.workspace.clone(),
-                std::path::Path::new(&kingdom.root).join(&city.path),
+                city.checkout(&kingdom.root),
                 std::path::PathBuf::from(&kingdom.root),
                 p.status.is_settled(),
             ))

@@ -64,6 +64,10 @@ pub struct Kingdom {
     /// Absolute path to the dev folder on the host machine.
     pub root: String,
     pub cities: Vec<City>,
+    /// Explicit registrations, including any unavailable on this open.
+    /// None in a proving ground or a sandbox, where external paths are forbidden.
+    #[serde(default)]
+    pub windows_projects: Option<Vec<WindowsProject>>,
     pub plans: Vec<Plan>,
     /// True when this kingdom is a seeded proving ground rather than real work.
     ///
@@ -106,6 +110,7 @@ impl Kingdom {
             name: "No Kingdom".into(),
             root: String::new(),
             cities: Vec::new(),
+            windows_projects: None,
             plans: Vec::new(),
             sandbox: false,
             items: Vec::new(),
@@ -123,6 +128,18 @@ impl Kingdom {
 
     pub fn is_open(&self) -> bool {
         !self.root.is_empty()
+    }
+
+    pub fn project_label(&self, project: &City) -> String {
+        if self
+            .windows_projects
+            .as_ref()
+            .is_some_and(|list| list.iter().any(|p| p.id == project.id))
+        {
+            format!("{} · Windows", project.name)
+        } else {
+            project.name.clone()
+        }
     }
 
     pub fn city(&self, id: &CityId) -> Option<&City> {
@@ -340,7 +357,7 @@ impl Kingdom {
 pub struct City {
     pub id: CityId,
     pub name: String,
-    /// Path relative to the kingdom root.
+    /// Local folder name, or the absolute WSL path of a validated registration.
     pub path: String,
     pub kind: CityKind,
     /// Rough size signal, used to scale the city on the map.
@@ -354,6 +371,22 @@ pub struct City {
     /// `None` when the structure was not scanned; the map then falls back to a
     /// plain keep glyph, so every caller predating the skyline still works.
     pub structure: Option<Folder>,
+}
+
+/// Only the ID and Windows path are durable. Availability is checked on open.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WindowsProject {
+    pub id: CityId,
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+impl City {
+    /// An absolute project path replaces the base; local names stay relative.
+    pub fn checkout(&self, root: impl AsRef<std::path::Path>) -> std::path::PathBuf {
+        root.as_ref().join(&self.path)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -4718,6 +4751,7 @@ mod transcript_tests {
             name: "Testburg".into(),
             root: "/dev".into(),
             cities: Vec::new(),
+            windows_projects: None,
             plans: vec![parent.clone(), first, second, later],
             sandbox: false,
             items: Vec::new(),
@@ -4930,6 +4964,7 @@ mod transcript_tests {
             name: "Testburg".into(),
             root: "/dev".into(),
             cities: Vec::new(),
+            windows_projects: None,
             plans: vec![waiting],
             sandbox: false,
             items: Vec::new(),

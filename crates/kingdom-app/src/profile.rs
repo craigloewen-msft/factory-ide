@@ -10,6 +10,7 @@
 //!   services.toml               shared resources the user keeps for every project
 //!   kingdoms/<key>/
 //!     kingdom.json              which root this folder is for
+//!     projects.json             explicit Windows checkout registrations
 //!     plans/<id>.json           (see `store.rs`)
 //!     plans/<id>--<slug>.md     the plan itself, filed when its worktree goes
 //!     archive/<id>.patch

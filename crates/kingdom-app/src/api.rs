@@ -135,7 +135,7 @@ pub fn city_root_of(id: &PlanId) -> Option<std::path::PathBuf> {
 pub fn city_root_in(kingdom: &Kingdom, id: &PlanId) -> Option<std::path::PathBuf> {
     let plan = kingdom.plan(id)?;
     let city = kingdom.city(&plan.city)?;
-    Some(std::path::Path::new(&kingdom.root).join(&city.path))
+    Some(city.checkout(&kingdom.root))
 }
 
 /// A plan on its way to a browser and nowhere else.
@@ -398,7 +398,7 @@ fn assemble_with_items(
 ) -> Result<Kingdom, ServerFnError> {
     use crate::scan::scan_kingdom;
 
-    let cities = scan_kingdom(root)
+    let mut cities = scan_kingdom(root)
         .map_err(|e| ServerFnError::new(format!("Could not read {}: {e}", root.display())))?;
 
     // A kingdom recorded under the old layout -- inside its own root -- has its
@@ -408,6 +408,7 @@ fn assemble_with_items(
         println!("  {line}");
     }
 
+    let windows_projects = crate::projects::load(root, &mut cities);
     // Cities are rescanned every time -- disk is their source of truth. Plans
     // are not: they are the one thing here that disk cannot tell us again.
     let recorded = crate::store::load(root);
@@ -469,6 +470,7 @@ fn assemble_with_items(
             .unwrap_or("Factory")
             .to_string(),
         root: root.to_string_lossy().to_string(),
+        windows_projects,
         cities,
         plans,
         sandbox: crate::mock::is_proving_ground(root),
@@ -536,7 +538,7 @@ pub(crate) fn reconcile_wells(kingdom: &Kingdom) {
     let projects: Vec<std::path::PathBuf> = kingdom
         .cities
         .iter()
-        .map(|c| std::path::Path::new(&kingdom.root).join(&c.path))
+        .map(|c| c.checkout(&kingdom.root))
         .collect();
 
     // A test assembling a kingdom has no runtime, and panicking there would
@@ -649,7 +651,7 @@ fn within_sandbox(sandbox: &std::path::Path, requested: &std::path::Path) -> Res
 }
 
 #[cfg(feature = "ssr")]
-fn sandbox_enforced() -> bool {
+pub(crate) fn sandbox_enforced() -> bool {
     matches!(
         crate::profile::env("SANDBOX")
             .unwrap_or_default()
@@ -721,7 +723,7 @@ pub async fn begin_plan(
         let Some(city) = kingdom.city(&city_id) else {
             return Err(ServerFnError::new("No such project in this factory."));
         };
-        std::path::Path::new(&kingdom.root).join(&city.path)
+        city.checkout(&kingdom.root)
     };
 
     // The branch is named after the plan, so the name has to be settled before
@@ -859,7 +861,7 @@ pub async fn list_pull_requests(
                 "That project is no longer in this factory.".to_string(),
             ));
         };
-        std::path::Path::new(&kingdom.root).join(&city.path)
+        city.checkout(&kingdom.root)
     };
     Ok(crate::github::list(&root).await)
 }
@@ -910,10 +912,7 @@ pub async fn post_review_comments(
         let Some(city) = kingdom.city(&reviewing.city) else {
             return Err(ServerFnError::new("That review's project is gone."));
         };
-        (
-            std::path::Path::new(&kingdom.root).join(&city.path),
-            pr.clone(),
-        )
+        (city.checkout(&kingdom.root), pr.clone())
     };
 
     let url = crate::github::post_review(&city_root, pr.number, &pr.head_sha, &comments, event)
@@ -968,7 +967,7 @@ pub async fn list_branches(city: String) -> Result<Vec<String>, ServerFnError> {
         let Some(city) = kingdom.city(&city_id) else {
             return Ok(Vec::new());
         };
-        std::path::Path::new(&kingdom.root).join(&city.path)
+        city.checkout(&kingdom.root)
     };
 
     Ok(crate::worktree::branches(&root).await)
@@ -1178,7 +1177,7 @@ pub async fn refresh_discussion(plan: String) -> Result<(Plan, bool), ServerFnEr
             return Err(ServerFnError::new("That review's project is gone."));
         };
         (
-            std::path::Path::new(&kingdom.root).join(&city.path),
+            city.checkout(&kingdom.root),
             p.workspace.path.clone(),
             pr.clone(),
             p.pr_discussion.clone(),
@@ -2302,7 +2301,7 @@ pub async fn finish_plan(plan: String, how: Disposition) -> Result<Plan, ServerF
 
         (
             existing.workspace.clone(),
-            std::path::Path::new(&kingdom.root).join(&city.path),
+            city.checkout(&kingdom.root),
             std::path::PathBuf::from(&kingdom.root),
             commit_message(existing),
         )
@@ -2543,7 +2542,7 @@ pub async fn mount_offers(
         let kingdom = lock()?;
         city.map(kingdom_core::CityId::new)
             .and_then(|id| kingdom.city(&id).cloned())
-            .map(|c| std::path::Path::new(&kingdom.root).join(&c.path))
+            .map(|c| c.checkout(&kingdom.root))
     };
     Ok(crate::services::mount_candidates(city_root.as_deref()))
 }
@@ -2587,7 +2586,7 @@ pub async fn declare_mount(
                      Pick one, or share it with the whole machine instead.",
                 ));
             };
-            crate::services::Scope::City(std::path::Path::new(&kingdom.root).join(&city.path))
+            crate::services::Scope::City(city.checkout(&kingdom.root))
         }
     };
 
@@ -2640,7 +2639,7 @@ pub async fn withdraw_mount(
                     "A folder that belongs to one project needs a project.",
                 ));
             };
-            crate::services::Scope::City(std::path::Path::new(&kingdom.root).join(&city.path))
+            crate::services::Scope::City(city.checkout(&kingdom.root))
         }
     };
 
@@ -2709,7 +2708,7 @@ pub async fn declare_shared_resource(
                      Pick one, or share it with the whole machine instead.",
                 ));
             };
-            crate::services::Scope::City(std::path::Path::new(&kingdom.root).join(&city.path))
+            crate::services::Scope::City(city.checkout(&kingdom.root))
         }
     };
 
@@ -2859,7 +2858,7 @@ pub async fn plan_briefing(plan: String) -> Result<String, ServerFnError> {
     // belongs to the project, so looking one up under the worktree finds
     // nothing. This viewer must render what `turn::converse` sends, so it
     // resolves the city root the same way.
-    let city_root = root.join(&city.path);
+    let city_root = city.checkout(&root);
 
     Ok(SystemPrompt::assemble(
         &plan_id,

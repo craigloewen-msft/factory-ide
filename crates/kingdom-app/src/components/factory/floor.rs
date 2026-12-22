@@ -418,7 +418,7 @@ fn OrderComposer() -> impl IntoView {
                                         let selected = move || target.get().as_ref() == Some(&id);
                                         view! {
                                             <option value=c.id.to_string() selected=selected>
-                                                {c.name.clone()}
+                                                {k.project_label(c)}
                                             </option>
                                         }
                                     })
@@ -468,7 +468,8 @@ fn order_target(
     cities: &[CityId],
 ) -> Option<CityId> {
     picked
-        .or(filter)
+        .filter(|p| cities.contains(p))
+        .or_else(|| filter.filter(|p| cities.contains(p)))
         .or_else(|| remembered.filter(|r| cities.contains(r)))
         .or_else(|| cities.first().cloned())
 }
@@ -573,6 +574,15 @@ mod tests {
         assert_eq!(
             order_target(None, None, Some(id("gone")), &cities),
             Some(id("a"))
+        );
+        assert_eq!(
+            order_target(
+                Some(id("removed")),
+                Some(id("gone")),
+                Some(id("b")),
+                &cities
+            ),
+            Some(id("b"))
         );
         assert_eq!(order_target(None, None, None, &[]), None);
     }
