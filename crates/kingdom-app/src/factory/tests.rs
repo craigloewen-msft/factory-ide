@@ -599,7 +599,6 @@ fn requests() -> Vec<kingdom_core::Request> {
 }
 
 #[tokio::test]
-<<<<<<< Updated upstream
 async fn dispatch_survives_a_failed_request_write_and_retry() {
     use kingdom_core::Size;
     let _gate = GLOBAL_KINGDOM.lock().await;
@@ -727,7 +726,9 @@ async fn edits_are_applied_once_and_measured_against_the_original_estimate() {
         (stats.risk_changed, stats.size_changed, stats.line_changed),
         (1, 1, 1)
     );
-=======
+}
+
+#[tokio::test]
 async fn a_manual_report_citing_affected_orders_stays_open_despite_a_confident_duplicate_call() {
     let _gate = GLOBAL_KINGDOM.lock().await;
     let floor = floor();
@@ -767,7 +768,6 @@ async fn a_manual_report_citing_affected_orders_stays_open_despite_a_confident_d
     intake::overrule_duplicate(&r.id).unwrap();
     intake::triage(&r.id).await;
     assert_eq!(intake::request(&r.id).unwrap().state, RequestState::Ready);
->>>>>>> Stashed changes
 }
 
 /// A labelled issue from a trusted source is polled, triaged by the model,

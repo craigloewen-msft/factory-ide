@@ -1255,22 +1255,13 @@ async fn assess_request(id: &RequestId) -> Result<(TriageReport, Decision), Stri
     report
         .duplicates
         .retain(|d| candidates.iter().any(|(id, _)| id == d));
-<<<<<<< Updated upstream
     if take(&report.line).is_none() {
         let why = format!("The suggested line '{}' is unavailable for this request. Review the provisional route.", report.line);
         report.line = fallback(&request, &lines).line;
         report.model = "fallback".into();
         return Ok((report, Decision::NeedsYou { why }));
     }
-    let decision = decide(
-        &report,
-        take(&report.line),
-        request.trust,
-        request.confirmed,
-    );
-=======
     let decision = decide_request(&request, &report, take(&report.line));
->>>>>>> Stashed changes
     Ok((report, decision))
 }
 
