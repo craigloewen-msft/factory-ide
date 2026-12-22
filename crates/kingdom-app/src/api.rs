@@ -78,8 +78,6 @@ pub(crate) fn update(
 
 /// One plan as the server currently has it.
 ///
-/// Exists for the watch socket's opening message, which needs a plan without
-/// going through a `#[server]` function -- it is already inside the server.
 /// Returns `None` rather than erroring for an unknown id: a conversation may
 /// connect to a plan that has since been forgotten, and an empty stream is the
 /// honest answer.

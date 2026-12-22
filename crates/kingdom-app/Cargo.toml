@@ -135,6 +135,9 @@ web-sys = { version = "0.3", features = [
 pulldown-cmark.workspace = true
 
 [dev-dependencies]
+# Exercise the plan watch endpoint with a real WebSocket client.
+tokio-tungstenite = "0.29"
+futures-util = "0.3"
 # A throwaway git repository for the worktree tests. Nothing in the product
 # needs it: preparing a workspace is only meaningfully testable against a real
 # repo on a real disk. The review drawer's git reading is tested the same way.

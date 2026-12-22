@@ -17,10 +17,8 @@
 //! conversation that has silently lost a line is worse than one that polls,
 //! because it looks correct.
 //!
-//! Publishing the whole plan dissolves all of that. There is no sequence, so
-//! nothing can be missed; a reconnecting client gets current truth as its first
-//! message and is immediately correct again. Replay is not implemented because
-//! there is nothing to replay.
+//! Each message replaces one plan. On reconnect the client gets the watched
+//! plan and its direct subagents, without replaying the missed updates.
 //!
 //! What that costs is bandwidth: a few kilobytes of JSON per change, over
 //! loopback, for one user. That is not a real cost. Should a plan's transcript
@@ -63,25 +61,13 @@
 //! dedupe is what makes most rounds send nothing at all, because a sixty-deed
 //! turn changes `working_on` a handful of times and what the King is wanted for
 //! twice.
-//!
-//! The dedupe is also what keeps this honest against the design above. A plan
-//! channel is complete on every message and so may be missed freely; a pulse
-//! channel is *also* complete on every message -- a pulse is a whole digest, not
-//! a delta -- so a listener that falls behind has still missed nothing but
-//! intermediate states. Dedupe narrows what is sent, never what a message says.
 
 use kingdom_core::{Plan, PlanId, PlanPulse};
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 use tokio::sync::broadcast;
 
-/// How many proclamations a slow listener may fall behind before it is dropped
-/// from the channel.
-///
-/// Falling behind is survivable precisely because each message is a whole plan:
-/// a listener that misses messages has missed nothing but intermediate states,
-/// and the next one it receives is complete. The watcher treats a lag as a
-/// non-event for that reason.
+/// How many updates can queue before the watcher needs a fresh snapshot.
 const BACKLOG: usize = 16;
 
 /// How far behind a rail may fall on the kingdom-wide channel.
@@ -295,15 +281,31 @@ pub(crate) fn on_the_wire(plan: &Plan, city_root: Option<&std::path::Path>) -> P
     fitted(plan, ports, services)
 }
 
-/// [`on_the_wire`] for a caller outside the publish path that holds no lock --
-/// a snapshot for an opening watch socket, say.
-///
-/// Resolves the plan and its city itself, exactly as [`publish`] does, so a
-/// caller need only name the plan.
-pub(crate) fn for_browser(id: &PlanId) -> Option<Plan> {
-    let plan = crate::api::snapshot(id)?;
-    let city_root = crate::api::city_root_of(id);
-    Some(on_the_wire(&plan, city_root.as_deref()))
+/// Subscribe and take a consistent snapshot of the plans this channel carries.
+/// The same lock guards updates and publication, so nothing can slip between
+/// subscribing and reading, or replay an older state over the snapshot.
+pub(crate) fn watch_snapshot(id: &PlanId) -> (broadcast::Receiver<Plan>, Vec<Plan>) {
+    let state = crate::api::lock().ok();
+    let updates = subscribe(id);
+    let Some(state) = state else {
+        return (updates, Vec::new());
+    };
+    let Some(parent) = state.plan(id) else {
+        return (updates, Vec::new());
+    };
+
+    // Subagents share their parent's project. Send the parent first, then
+    // its direct children in creation order, just as live updates would.
+    let root = crate::api::city_root_in(&state, id);
+    let children = state
+        .plans
+        .iter()
+        .filter(|p| p.spawned_by.as_ref().is_some_and(|s| &s.parent == id));
+    let plans = std::iter::once(parent)
+        .chain(children)
+        .map(|p| on_the_wire(p, root.as_deref()))
+        .collect();
+    (updates, plans)
 }
 
 /// Tells every open rail what this plan is and what it wants, if that changed.

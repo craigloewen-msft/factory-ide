@@ -46,56 +46,34 @@ pub async fn upgrade(ws: WebSocketUpgrade, Path(id): Path<String>) -> Response {
 
 #[cfg(feature = "ssr")]
 async fn watch(mut socket: WebSocket, id: PlanId) {
-    // Subscribed *before* the opening snapshot is read, so a change landing
-    // between the two is queued rather than missed. The other order leaves a
-    // window in which the conversation renders a stale plan and is never told
-    // otherwise -- rare, silent, and exactly the failure a socket is supposed
-    // to remove.
-    let mut proclamations = crate::events::subscribe(&id);
-
-    // The opening snapshot is what makes reconnection free: a conversation that
-    // has been offline is handed current truth as its first message, with
-    // nothing to replay and no sequence to reconcile.
-    //
-    // `events::for_browser`, not a bare `for_wire`: this is also what makes a
-    // *reload* during review show the plan's ports and shared services. The
-    // push path (`events::publish`) attaches them already; this door did not,
-    // and it is the only chance a reconnecting or freshly opened conversation
-    // gets before the next proclamation -- which, for an idle plan awaiting
-    // review, never comes. No kingdom guard is held here: `api::snapshot`
-    // takes and releases it before returning, so the lookup inside
-    // `for_browser` is safe.
-    if let Some(wire) = crate::events::for_browser(&id) {
-        if send(&mut socket, &wire).await.is_err() {
-            crate::events::forget_if_unwatched(&id);
-            return;
+    'connected: loop {
+        let (mut updates, plans) = crate::events::watch_snapshot(&id);
+        for plan in plans {
+            if send(&mut socket, &plan).await.is_err() {
+                break 'connected;
+            }
         }
-    }
 
-    loop {
-        tokio::select! {
-            heard = proclamations.recv() => match heard {
-                Ok(plan) => {
-                    if send(&mut socket, &plan).await.is_err() {
-                        break;
+        loop {
+            tokio::select! {
+                heard = updates.recv() => match heard {
+                    Ok(plan) => {
+                        if send(&mut socket, &plan).await.is_err() {
+                            break 'connected;
+                        }
                     }
-                }
-                // Fell behind. Harmless here, because every message is a whole
-                // plan: what was missed is intermediate states, and the next
-                // proclamation is complete on its own. Nothing to recover.
-                Err(RecvError::Lagged(_)) => continue,
-                Err(RecvError::Closed) => break,
-            },
+                    // A parent update cannot replace a missed subagent. Resume
+                    // from a new snapshot, discarding the stale queue.
+                    Err(RecvError::Lagged(_)) => continue 'connected,
+                    Err(RecvError::Closed) => break 'connected,
+                },
 
-            // Nothing is expected from the browser, but the read half must
-            // still be driven: it is what delivers Close and keeps ping/pong
-            // alive. Without this arm a conversation the user closed would
-            // leave its task parked on `recv()` until the next proclamation
-            // happened to fail on write.
-            from_browser = socket.recv() => match from_browser {
-                Some(Ok(_)) => continue,
-                _ => break,
-            },
+                // Drive the read half for Close and ping/pong even when idle.
+                from_browser = socket.recv() => match from_browser {
+                    Some(Ok(_)) => continue,
+                    _ => break 'connected,
+                },
+            }
         }
     }
 
@@ -161,9 +139,7 @@ async fn watch_kingdom(mut socket: WebSocket) {
                         break;
                     }
                 }
-                // Fell behind. Harmless for the same reason it is on the plan
-                // socket: a pulse is a whole digest, so what was missed is
-                // intermediate states and the next one is complete on its own.
+                // A pulse replaces the complete digest of the plan it names.
                 Err(RecvError::Lagged(_)) => continue,
                 Err(RecvError::Closed) => break,
             },
@@ -187,4 +163,165 @@ async fn send_pulses(socket: &mut WebSocket, pulses: &[kingdom_core::PlanPulse])
         .send(Message::Text(json.into()))
         .await
         .map_err(|_| ())
+}
+
+#[cfg(all(test, feature = "ssr"))]
+mod tests {
+    use super::*;
+    use futures_util::StreamExt;
+    use kingdom_core::{CityId, Entry, Isolation, Kingdom, ModelChoice, Plan, ToolCall, Workspace};
+    use std::time::Duration;
+
+    type Client = tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >;
+
+    fn test_parent(id: &str) -> Plan {
+        Plan::opened(
+            PlanId::new(id),
+            CityId::new("city"),
+            "Check the page",
+            &ModelChoice::new("mock", None),
+            Workspace::in_place("/tmp/city"),
+            Isolation::Shared,
+        )
+    }
+
+    async fn connect(id: &PlanId) -> (tokio::task::JoinHandle<()>, Client) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}/watch/plan/{}", listener.local_addr().unwrap(), id);
+        let app = axum::Router::new().route(ROUTE, axum::routing::get(upgrade));
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let (socket, _) = tokio_tungstenite::connect_async(url).await.unwrap();
+        (server, socket)
+    }
+
+    async fn next_plan(socket: &mut Client) -> Plan {
+        let frame = tokio::time::timeout(Duration::from_secs(5), socket.next())
+            .await
+            .expect("missing plan update")
+            .unwrap()
+            .unwrap();
+        serde_json::from_str(frame.to_text().unwrap()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_slow_watcher_recovers_only_its_own_subagents_and_resumes_live_updates() {
+        let _gate = crate::api::tests::GLOBAL_KINGDOM.lock().await;
+        let mut parent = test_parent("watch-lag-parent");
+        crate::api::lock().unwrap().insert(parent.clone());
+        let (server, mut socket) = connect(&parent.id).await;
+        assert_eq!(next_plan(&mut socket).await.id, parent.id);
+
+        let first = Plan::spawned(PlanId::new("watch-lag-first"), &parent, "browser", "First");
+        let mut second = Plan::spawned(
+            PlanId::new("watch-lag-second"),
+            &parent,
+            "browser",
+            "Second",
+        );
+        let mut helper = Plan::spawned(PlanId::new("watch-lag-helper"), &parent, "helper", "Done");
+        helper.status = kingdom_core::PlanStatus::AwaitingReview;
+        let other = Plan::spawned(
+            PlanId::new("watch-lag-other"),
+            &test_parent("elsewhere"),
+            "browser",
+            "Other",
+        );
+        {
+            // No await on this single-thread runtime until the queue has
+            // overflowed and only parent updates remain in it.
+            let mut state = crate::api::lock().unwrap();
+            for p in [&first, &other, &second, &helper] {
+                state.insert(p.clone());
+                crate::events::publish_within(p, None);
+            }
+            for n in 0..64 {
+                parent.working_on = Some(n.to_string());
+                crate::events::publish_within(&parent, None);
+            }
+            state.insert(parent.clone());
+        }
+        assert_eq!(next_plan(&mut socket).await.working_on, parent.working_on);
+        for p in [&first, &second, &helper] {
+            let got = next_plan(&mut socket).await;
+            assert_eq!(got.id, p.id);
+            assert_eq!(got.status, p.status);
+        }
+        second.working_on = Some("Reading the page".into());
+        crate::events::publish(&second);
+        let live = next_plan(&mut socket).await;
+        assert_eq!(live.id, second.id);
+        assert_eq!(live.working_on, second.working_on);
+        server.abort();
+        crate::api::lock()
+            .unwrap()
+            .plans
+            .retain(|p| !p.id.to_string().starts_with("watch-lag-"));
+    }
+
+    #[tokio::test]
+    async fn reopening_a_plan_links_an_already_running_browser_test() {
+        let _gate = crate::api::tests::GLOBAL_KINGDOM.lock().await;
+        let mut parent = test_parent("watch-browser-parent");
+        let mut client = Kingdom::unopened();
+        client.insert(parent.clone());
+
+        // The test started while the user was looking elsewhere. It won't
+        // publish another update during this test to repair a missing link.
+        let task = "Check the title at http://localhost:3000";
+        parent.begin_tool_call(ToolCall::started(
+            "call-browser",
+            "browser_test",
+            serde_json::json!({"tasks": [{"task": task}]}),
+        ));
+        let child = Plan::spawned(
+            PlanId::new("watch-browser-child"),
+            &parent,
+            "call-browser",
+            task,
+        );
+        {
+            let mut server = crate::api::lock().unwrap();
+            server.insert(parent.clone());
+            server.insert(child.clone());
+        }
+
+        let (server, mut socket) = connect(&parent.id).await;
+
+        // A live parent update sent after the first frame marks the end of
+        // the opening snapshot, without guessing how long to wait for a child.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let mut first = true;
+            loop {
+                let frame = socket.next().await.unwrap().unwrap();
+                let plan: Plan = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+                if first {
+                    assert_eq!(plan.id, parent.id);
+                    assert!(matches!(plan.transcript.last(), Some(Entry::Tool(call)) if call.in_flight()));
+                    parent.working_on = Some("after opening".into());
+                    crate::events::publish(&parent);
+                    first = false;
+                } else if plan.id == parent.id && plan.working_on == parent.working_on {
+                    break;
+                }
+                client.insert(plan);
+            }
+        }).await.expect("the live parent update should arrive");
+        server.abort();
+        crate::api::lock()
+            .unwrap()
+            .plans
+            .retain(|p| p.id != parent.id && p.id != child.id);
+
+        // This is the lookup that chooses a link over the grey “sending…” row.
+        assert_eq!(
+            client
+                .subagents_of(&parent.id, "call-browser")
+                .next()
+                .map(|p| &p.id),
+            Some(&child.id),
+            "the opening snapshot must supply the running browser test's link target"
+        );
+    }
 }
