@@ -48,7 +48,7 @@ crates/
     lease.rs        Who holds a port, a seat or a merge queue, and who
                     queues behind them (LeaseBook). Pure
     plant.rs        What the plant screen shows: machine, slots, leases,
-                    isolation by line. Pure
+                    project defaults, line isolation and active runs. Pure
     gate.rs         What a QC gate shows the user when it stops. Whether it
                     stops is the line's alone: `always` or `never`. Pure
     metrics.rs      Throughput, lead time, first-pass yield and its p-chart,
@@ -247,12 +247,19 @@ flowchart TB
 The first real answer to the product's second question — *what shared resources
 are these agents holding?* — for two of them: **ports** and **the disk**.
 
-`Isolation` is one axis with three rungs, chosen per plan and **off by default**:
+**Plant & resources** sets the default for new work in each project: shared
+files and an isolated network. An explicit project setting overrides ordinary
+line defaults; a sealed line or untrusted build still requires isolated files.
+An order snapshots the choice when created, including for a later review-to-fix
+transition. Direct launches can override it for that launch only. Old plans
+without an isolation field still deserialize as `Shared`.
+
+`Isolation` has three modes:
 
 | Shown as | In code | What it gets |
 |---|---|---|
-| Host network, host machine | `Isolation::Shared` | Nothing of its own. The default. |
-| Its own network | `Isolation::Isolated` | Its own loopback and ports, forwarded back to the King |
+| Host network, host machine | `Isolation::Shared` | Nothing of its own. |
+| Its own network | `Isolation::Isolated` | Its own loopback and ports, forwarded back to the host (default) |
 | Own file system | `Isolation::Sealed` | That, plus its own filesystem and process table |
 
 The King chooses on **two tabs** — Network and Files — because those are the two
@@ -292,7 +299,7 @@ Three unprivileged processes per isolated plan: an `unshare` **holder** that
 owns the namespace and keeps it alive between tool calls, **slirp4netns** giving
 it a way out, and `nsenter` putting everything else in. `bash`, `tmux`, Chrome
 and the King's terminal all prepend `namespaces::enter_prefix`, which is **empty
-for a shared-network plan** — that emptiness is what makes the default path
+for a shared-network plan** — that emptiness is what makes the shared path
 behave exactly as it did before this existed.
 
 Six things learned by running it:
@@ -637,11 +644,12 @@ he opened:
 
 ```
 ~/.factory/
-  settings.json                  durable IDE settings: last kingdom, model, effort, isolation
+  settings.json                  durable IDE settings: last kingdom, model, effort, project filter
   services.toml                  shared resources the King keeps for every project
   sources.toml                   where requests come from, and the triage model
   kingdoms/<key>/
     kingdom.json                 which root this folder is for
+    isolation.json               project isolation overrides keyed by project ID
     plans/<plan-id>.json         one document per plan
     plans/<id>--<slug>.md        the plan itself, filed when its worktree goes
     items/WO-n.json              one document per work item

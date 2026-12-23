@@ -604,6 +604,7 @@ fn reroute(
         ),
     );
     next.line = line.clone();
+    next.line.isolation = line.isolation.for_project(item.project_isolation);
     next.external = None;
     // The base key: a fix of a re-review (`pr:o/r#4@sha`) is for the pull request.
     next.fixes = Some(crate::intake::External {

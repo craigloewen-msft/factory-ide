@@ -44,6 +44,8 @@ fn fixing_a_pull_requests_findings_keeps_the_same_work_order() {
         None,
     );
     item.external = Some(pr.clone());
+    item.project_isolation = Some(kingdom_core::Isolation::Shared);
+    item.line.isolation = kingdom_core::Isolation::Shared;
     enter(&mut item, 0, None);
 
     // 1-3: triage, review, the findings wait at QC.
@@ -64,6 +66,7 @@ fn fixing_a_pull_requests_findings_keeps_the_same_work_order() {
     );
     assert_eq!(i.id, WorkItemId::numbered(7), "a new order was made");
     assert_eq!(i.line.id, Pipeline::bug_fix().id);
+    assert_eq!(i.effective_isolation(), kingdom_core::Isolation::Shared);
     assert_eq!(
         i.fixes.as_ref().map(|f| f.key.as_str()),
         Some(pr.key.as_str())

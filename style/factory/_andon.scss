@@ -41,8 +41,25 @@
 .andon tr.faint td { color: var(--faint); }
 
 .plant {
-  .grid.g3 { margin-bottom: 14px; }
-  .grid.g-main-side { align-items: start; }
+  .grid.g4 { margin-bottom: 14px; }
+  .grid.g2 { align-items: start; }
+  .plant-scroll { overflow-x: auto; }
+  .isolation-defaults {
+    table { min-width: 560px; }
+    td { vertical-align: middle; }
+    td:nth-child(2), td:nth-child(3) { width: 18%; }
+    td:last-child { width: 30%; }
+    select { background: var(--panel-2); color: var(--text); border: 1px solid var(--line); padding: 4px; border-radius: 5px; }
+    summary { cursor: pointer; color: var(--blue); }
+    details { overflow-x: auto; }
+  }
+  td a { color: var(--blue); }
+  .difference { color: var(--amber); }
+  @media (max-width: 1100px) {
+    .grid.g2 { grid-template-columns: minmax(0, 1fr); }
+    .grid.g4 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .page-head { flex-wrap: wrap; }
+  }
   .kpi .bar { margin: 6px 0 4px; }
   .callout { margin-bottom: 14px; }
   table.leases tr.contested td:first-child { color: var(--red); }

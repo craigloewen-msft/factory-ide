@@ -6,11 +6,12 @@
 //! ```text
 //! ~/.factory/
 //!   settings.json               durable settings: the last folder opened, the
-//!                               model, effort, isolation and project filter
+//!                               model, effort and project filter
 //!   services.toml               shared resources the user keeps for every project
 //!   kingdoms/<key>/
 //!     kingdom.json              which root this folder is for
 //!     projects.json             explicit Windows checkout registrations
+//!     isolation.json            overrides for new work by project ID
 //!     plans/<id>.json           (see `store.rs`)
 //!     plans/<id>--<slug>.md     the plan itself, filed when its worktree goes
 //!     archive/<id>.patch
@@ -279,6 +280,41 @@ fn hash(text: &str) -> u32 {
         h = h.wrapping_mul(0x0100_0193);
     }
     h
+}
+
+type Overrides = std::collections::BTreeMap<kingdom_core::CityId, kingdom_core::Isolation>;
+
+/// A missing file means no overrides. A broken one must not silently weaken
+/// isolation or be overwritten on the next edit.
+pub fn project_isolations(root: &Path) -> Result<Overrides, String> {
+    let path = kingdom_dir(root).join("isolation.json");
+    match std::fs::read(&path) {
+        Ok(bytes) => {
+            serde_json::from_slice(&bytes).map_err(|e| format!("Invalid {}: {e}", path.display()))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Overrides::new()),
+        Err(e) => Err(format!("Cannot read {}: {e}", path.display())),
+    }
+}
+
+/// Call with the factory locked so concurrent edits cannot lose another row.
+pub fn save_project_isolation(
+    root: &Path,
+    project: kingdom_core::CityId,
+    mode: Option<kingdom_core::Isolation>,
+) -> Result<(), String> {
+    let mut choices = project_isolations(root)?;
+    if let Some(mode) = mode {
+        choices.insert(project, mode);
+    } else {
+        choices.remove(&project);
+    }
+    let dir = kingdom_dir(root);
+    let bytes = serde_json::to_vec_pretty(&choices).map_err(|e| e.to_string())?;
+    let tmp = dir.join(".isolation.json.tmp");
+    std::fs::write(&tmp, bytes)
+        .and_then(|()| std::fs::rename(tmp, dir.join("isolation.json")))
+        .map_err(|e| format!("Could not save project isolation: {e}"))
 }
 
 /// Durable settings: what the King chose, remembered between runs.
@@ -657,6 +693,32 @@ mod tests {
         std::fs::create_dir_all(&two).unwrap();
 
         assert_ne!(kingdom_dir(&one), kingdom_dir(&two));
+    }
+
+    #[test]
+    fn isolation_is_folder_scoped_and_a_failed_edit_preserves_saved_choices() {
+        use kingdom_core::{CityId, Isolation};
+        let dir = tempfile::tempdir().unwrap();
+        let _profile = testing::Profile::at(dir.path());
+        let first = dir.path().join("a/dev");
+        let second = dir.path().join("b/dev");
+        let project = CityId::new("wsldocs");
+        save_project_isolation(&first, project.clone(), Some(Isolation::Sealed)).unwrap();
+        assert!(project_isolations(&second).unwrap().is_empty());
+        let drawer = kingdom_dir(&first);
+        std::fs::create_dir(drawer.join(".isolation.json.tmp")).unwrap();
+        assert!(save_project_isolation(&first, project.clone(), None).is_err());
+        assert_eq!(
+            project_isolations(&first).unwrap()[&project],
+            Isolation::Sealed
+        );
+        let path = drawer.join("isolation.json");
+        std::fs::write(&path, r#"{"wsldocs":"unsupported"}"#).unwrap();
+        assert!(project_isolations(&first).is_err());
+        assert!(save_project_isolation(&first, project, None).is_err());
+        assert!(std::fs::read_to_string(path)
+            .unwrap()
+            .contains("unsupported"));
     }
 
     #[test]

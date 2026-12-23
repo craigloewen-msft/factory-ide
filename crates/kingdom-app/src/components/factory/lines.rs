@@ -511,9 +511,9 @@ fn Settings(card: LineCard, reload: Callback<String>) -> impl IntoView {
             {number("wip", "Most at once", "no limit")}
             {number("repair_loops", "Repair attempts", "3")}
             <label>
-                <span>"Walled off"</span>
+                <span title="Project settings on Plant override this unless the line requires isolated files.">"Line isolation"</span>
                 <select on:change=move |ev| isolation.set(event_target_value(&ev))>
-                    {[("shared", "On this machine"), ("isolated", "A network of its own"), ("sealed", "A machine of its own")]
+                    {[("shared", "Shared files and network"), ("isolated", "Shared files, isolated network"), ("sealed", "Require isolated files and network")]
                         .into_iter()
                         .map(|(k, label)| view! { <option value=k selected=move || isolation.get() == k>{label}</option> })
                         .collect_view()}

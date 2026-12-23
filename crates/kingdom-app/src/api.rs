@@ -716,23 +716,17 @@ pub async fn begin_plan(
 
     let plan_id = PlanId::new(format!("plan-{}", next_plan_number()));
 
-    let city_root = {
+    let (city_root, isolation) = {
         let kingdom = lock()?;
         let Some(city) = kingdom.city(&city_id) else {
             return Err(ServerFnError::new("No such project in this factory."));
         };
-        city.checkout(&kingdom.root)
+        let isolation = match isolation {
+            Some(mode) => mode,
+            None => crate::factory_api::direct_isolation(&kingdom, &city_id)?,
+        };
+        (city.checkout(&kingdom.root), isolation)
     };
-
-    // The branch is named after the plan, so the name has to be settled before
-    // the workspace is cut. `slug_for_prompt` is the same derivation
-    // `Plan::opened` uses below, so the plan's `slug` and its branch agree.
-    let workspace =
-        crate::worktree::prepare(&city_root, &mode, &kingdom_core::slug_for_prompt(&prompt))
-            .await
-            .map_err(|e| ServerFnError::new(e.to_string()))?;
-
-    let isolation = isolation.unwrap_or_default();
 
     // Refused *before* a plan exists, not when its first command runs. A plan
     // that took the setting and then quietly ran on the shared network would be
@@ -741,6 +735,14 @@ pub async fn begin_plan(
     if isolation.is_isolated() {
         crate::namespaces::availability().map_err(|e| ServerFnError::new(e.to_string()))?;
     }
+
+    // The branch is named after the plan, so the name has to be settled before
+    // the workspace is cut. `slug_for_prompt` is the same derivation
+    // `Plan::opened` uses below, so the plan's `slug` and its branch agree.
+    let workspace =
+        crate::worktree::prepare(&city_root, &mode, &kingdom_core::slug_for_prompt(&prompt))
+            .await
+            .map_err(|e| ServerFnError::new(e.to_string()))?;
 
     let plan = Plan::opened(
         plan_id,

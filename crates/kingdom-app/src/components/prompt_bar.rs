@@ -37,6 +37,57 @@ pub fn PromptBar() -> impl IntoView {
             .with(|k| k.city(&id).map(|c: &City| c.name.clone()))
     });
 
+    // One launch only. Never restore another project's mode or folder grants.
+    let target = Memo::new(move |_| {
+        let id = state.selected.get()?;
+        state
+            .kingdom
+            .with(|k| k.city(&id).map(|_| (k.root.clone(), id)))
+    });
+    let loaded = RwSignal::new(None);
+    let refresh = move || {
+        let Some(key) = target.get_untracked() else {
+            return;
+        };
+        leptos::task::spawn_local(async move {
+            let result = crate::factory_api::project_default(key.1.to_string()).await;
+            if target.try_get_untracked().flatten().as_ref() != Some(&key) {
+                return;
+            }
+            match result {
+                Ok(mode) => {
+                    state.isolation.update(|launch| launch.preview = mode);
+                    loaded.set(Some(key));
+                }
+                Err(e) => state.error.set(Some(e.to_string())),
+            }
+        });
+    };
+    Effect::new(move |_| {
+        target.track();
+        loaded.set(None);
+        state.isolation.set(Default::default());
+        state.mounts.set(None);
+        set_showing_isolation.set(false);
+        refresh();
+    });
+    // Recheck on return from Plant in another tab, and while inspecting
+    // the picker. Refresh only the preview, never an explicit choice.
+    let focus = window_event_listener(leptos::ev::focus, move |_| refresh());
+    on_cleanup(move || focus.remove());
+    #[cfg(feature = "hydrate")]
+    if let Ok(handle) = leptos::leptos_dom::helpers::set_interval_with_handle(
+        move || {
+            if showing_isolation.get_untracked() {
+                refresh();
+            }
+        },
+        std::time::Duration::from_secs(3),
+    ) {
+        on_cleanup(move || handle.clear());
+    }
+    let has_mode = move || loaded.get().is_some() && loaded.get() == target.get();
+
     let choice = resolved_choice(state, catalogue);
 
     let start = Action::new(move |prompt: &String| {
@@ -46,7 +97,7 @@ pub fn PromptBar() -> impl IntoView {
         // exactly when a remembered model has left the catalogue.
         let chosen = choice.get_untracked();
         let workspace = state.workspace.get_untracked();
-        let isolation = state.isolation.get_untracked();
+        let isolation = state.isolation.get_untracked().choice;
         // What the isolation panel holds, sent with the prompt rather than
         // written to a manifest as it was ticked. Only a sealed plan has a
         // fence for it to describe; the server drops it otherwise.
@@ -54,16 +105,7 @@ pub fn PromptBar() -> impl IntoView {
         let navigate = navigate.clone();
 
         async move {
-            match begin_plan(
-                prompt,
-                city,
-                chosen,
-                Some(workspace),
-                Some(isolation),
-                mounts,
-            )
-            .await
-            {
+            match begin_plan(prompt, city, chosen, Some(workspace), isolation, mounts).await {
                 // Opening makes no model call, so the user
                 // lands in the conversation while the model is still thinking.
                 // The conversation itself kicks off the drafting.
@@ -82,7 +124,7 @@ pub fn PromptBar() -> impl IntoView {
         }
     });
 
-    let ready = Memo::new(move |_| target_name.get().is_some() && !start.pending().get());
+    let ready = Memo::new(move |_| has_mode() && !start.pending().get());
 
     // The composer grows with what is typed into it, and shrinks back when the
     // decree is spent. Driven off the draft rather than off `input` so that
@@ -188,17 +230,11 @@ pub fn PromptBar() -> impl IntoView {
                 // prompt is spent, recorded on the plan, and not changeable
                 // afterwards.
                 //
-                // The chip reads a constant "Isolation" rather than the current
-                // network mode, because it now opens a panel that will hold
-                // more than one setting: a chip that named one of them would
-                // stop being true the moment a second tab arrives. What it does
-                // keep is a mark when anything inside is off its default, so
-                // the King can still see he asked for something out of the
-                // ordinary without opening it.
                 <button
                     class="isolation-chip"
-                    class:isolated={move || state.isolation.get().is_isolated()}
-                    title="Choose how far this work order is walled off"
+                    class:isolated={move || state.isolation.get().displayed().is_isolated()}
+                    disabled=move || !has_mode()
+                    title="Override project isolation for this launch only"
                     on:click=move |_| {
                         set_showing_models.set(false);
                         set_showing_workspace.set(false);
@@ -206,7 +242,7 @@ pub fn PromptBar() -> impl IntoView {
                     }
                 >
                     "Isolation"
-                    <Show when=move || state.isolation.get().is_isolated()>
+                    <Show when=move || state.isolation.get().displayed().is_isolated()>
                         <span class="chip-mark">"\u{2022}"</span>
                     </Show>
                     <span class="chip-chevron">"\u{2304}"</span>
@@ -835,9 +871,7 @@ enum IsolationTab {
 ///
 /// # Which city
 ///
-/// `city` is the project whose machine offers the Files tab lists. The decree
-/// bar passes the map's selection; the review composer passes the project
-/// whose pull request is being reviewed, which need not be the same one.
+/// `city` is the project whose machine offers the Files tab lists.
 #[component]
 pub(super) fn IsolationPicker(
     city: Signal<Option<CityId>>,
@@ -898,7 +932,7 @@ pub(super) fn IsolationPicker(
                     >
                         "Network"
                         <span class="iso-tab-value">
-                            {move || match state.isolation.get().is_isolated() {
+                            {move || match state.isolation.get().displayed().is_isolated() {
                                 true => "its own",
                                 false => "host",
                             }}
@@ -911,7 +945,7 @@ pub(super) fn IsolationPicker(
                     >
                         "Files"
                         <span class="iso-tab-value">
-                            {move || match state.isolation.get().is_sealed() {
+                            {move || match state.isolation.get().displayed().is_sealed() {
                                 true => "its own",
                                 false => "host",
                             }}
@@ -957,7 +991,7 @@ pub(super) fn IsolationPicker(
 #[component]
 fn NetworkChoices(refusal: Signal<Option<String>>, barred: Signal<bool>) -> impl IntoView {
     let state = expect_context::<KingdomState>();
-    let current = Memo::new(move |_| state.isolation.get());
+    let current = Memo::new(move |_| state.isolation.get().displayed());
 
     // A filesystem of its own always brings a network of its own with it, so
     // this row is not the King's to press while the Files tab says "its own".
@@ -1037,7 +1071,7 @@ fn FileChoices(
     barred: Signal<bool>,
 ) -> impl IntoView {
     let state = expect_context::<KingdomState>();
-    let current = Memo::new(move |_| state.isolation.get());
+    let current = Memo::new(move |_| state.isolation.get().displayed());
     let sealed = Memo::new(move |_| current.get().is_sealed());
 
     view! {

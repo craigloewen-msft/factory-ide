@@ -139,11 +139,12 @@ setting still reads its older `KINGDOM_*` name (`profile::env`):
 
 ```
 ~/.factory/
-  settings.json                durable settings: last folder, model, effort, isolation, project filter
+  settings.json                durable settings: last folder, model, effort, project filter
   services.toml                shared resources the user keeps for every project
   sources.toml                 where requests come from, and the triage model
   kingdoms/<key>/
     kingdom.json               which root this folder is for
+    isolation.json             project defaults edited on Plant & resources
     plans/<plan-id>.json       one document per plan
     items/WO-n.json            one document per work item
     requests/RQ-n.json         one document per request intake took in
@@ -259,8 +260,8 @@ is invisible until a plan is halfway through a job:
   (`util-linux`); without it a browser still runs, simply unconfined.
 - **`slirp4netns`**, but only for a plan the user opens with a network of its
   own. Without it such a plan has no DNS, no crates.io and no git, so the factory
-  refuses to open one and names the package instead of degrading. Nothing else
-  needs it, and the default plan does not.
+  refuses to open one and names the package instead of degrading. New work
+  defaults to an isolated network and a shared filesystem.
 - **Docker**, but only for a project that declares shared services in
   `<project>/.kingdom/services.toml`, or a user who keeps his own in
   `~/.factory/services.toml`. The factory starts one container per service and

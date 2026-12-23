@@ -654,7 +654,7 @@ fn landed_already(item: &WorkItem) -> Option<Event> {
 /// The single funnel for item changes, as `api::update` is for plans: the
 /// item is saved, the transition is appended to the event log, and the engine
 /// is nudged, in one place.
-pub fn apply(id: &WorkItemId, event: Event) -> Result<WorkItem, String> {
+pub fn apply(id: &WorkItemId, mut event: Event) -> Result<WorkItem, String> {
     let (before, next) = {
         let mut k = lock().map_err(|e| e.to_string())?;
         let root = std::path::PathBuf::from(&k.root);
@@ -664,6 +664,18 @@ pub fn apply(id: &WorkItemId, event: Event) -> Result<WorkItem, String> {
             .position(|i| &i.id == id)
             .ok_or_else(|| format!("There is no {id} in this factory."))?;
         let before = k.items[index].clone();
+        // Only the fix builds the pull request. Apply the same protection as
+        // direct intake when an untrusted review becomes a build.
+        if let Event::Verdict(kingdom_core::Verdict::Reroute { line, .. }) = &mut event {
+            if before
+                .from_request
+                .as_ref()
+                .and_then(|id| k.request(id))
+                .is_some_and(|r| r.trust == kingdom_core::Trust::Untrusted)
+            {
+                line.isolation = kingdom_core::Isolation::Sealed;
+            }
+        }
         let next = flow::advance(&before, event.clone(), Timestamp::now()).map_err(|r| r.0)?;
         k.items[index] = next.clone();
         if let Err(e) = store::save(&root, &next) {
@@ -820,6 +832,10 @@ pub(super) fn create_locked(
         line,
         at,
     );
+    item.project_isolation = crate::profile::project_isolations(&root)?
+        .get(project)
+        .copied();
+    item.line.isolation = item.line.isolation.for_project(item.project_isolation);
     shape(&mut item);
     flow::enter(&mut item, 0, at);
     store::save(&root, &item).map_err(|e| format!("Could not record the order: {e}"))?;

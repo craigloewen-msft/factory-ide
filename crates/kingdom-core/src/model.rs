@@ -722,7 +722,7 @@ impl Default for WorkspaceMode {
 /// existing call site already asks, and it is why a plan cannot ask for its own
 /// filesystem while sharing the King's network -- a combination nothing wants
 /// and every caller would have to think about.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub enum Isolation {
     /// The machine's network and the machine's filesystem, as every plan had
     /// them before any of this existed. Ports are shared, so two plans that
@@ -744,6 +744,18 @@ pub enum Isolation {
 }
 
 impl Isolation {
+    /// New work gets private ports. `Default` stays Shared for legacy plans.
+    pub const PROJECT_DEFAULT: Self = Self::Isolated;
+
+    /// A sealed line is a requirement, not a preference.
+    pub fn for_project(self, choice: Option<Self>) -> Self {
+        if self.is_sealed() {
+            self
+        } else {
+            choice.unwrap_or(self)
+        }
+    }
+
     /// The stronger of the two: a rung up the ladder never comes back down.
     pub fn at_least(self, other: Isolation) -> Isolation {
         let rank = |i: Isolation| match i {

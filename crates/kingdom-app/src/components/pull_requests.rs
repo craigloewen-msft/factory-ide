@@ -14,15 +14,8 @@
 //! which is a separate plan whose finished work is pushed to the pull request.
 //! See `kingdom_app::github` for why reading is the whole of this surface.
 //!
-//! # Which model, which fence
-//!
-//! The review composer carries the decree bar's own model and isolation chips,
-//! opening the very same pickers onto the very same settings. So the King can
-//! choose what drafts a review and how far it is walled off without leaving
-//! this screen -- and there is still only **one** setting, changeable from two
-//! places, rather than a second set of pickers that could disagree with the
-//! first. A choice made here is what the next decree opens with too, exactly as
-//! a choice made in the decree bar is.
+//! Reviews run on a line, so isolation is managed on Plant, not by the
+//! direct-agent launch picker.
 //!
 //! # Several at once
 //!
@@ -37,7 +30,7 @@
 //! There is no workspace picker: a review always works in the pull request's
 //! own checkout, so there is nothing to choose.
 
-use super::prompt_bar::{resolved_choice, IsolationPicker, ModelPicker};
+use super::prompt_bar::{resolved_choice, ModelPicker};
 use crate::api::{list_models, list_pull_requests};
 use crate::app::KingdomState;
 use crate::factory_api::review_pull_request;
@@ -234,32 +227,28 @@ fn PullRow(
     let notes = RwSignal::new(String::new());
     let number = pull.number;
 
-    // Which of the two pickers is open under the composer, if either. One at a
-    // time, as in the decree bar.
     let (showing_models, set_showing_models) = signal(false);
-    let (showing_isolation, set_showing_isolation) = signal(false);
 
     // What the chip shows and what Start sends: the decree bar's own memo, so
     // the two cannot disagree about which model a remembered choice resolves to.
     let choice = resolved_choice(state, catalogue);
 
-    // The project being reviewed, for the isolation panel's Files tab -- which
-    // need not be the one selected.
-    let reviewed = Signal::stored(city.clone());
+    let plant = city
+        .as_ref()
+        .map(|c| format!("/plant?project={c}"))
+        .unwrap_or_else(|| "/plant".into());
 
     let start = Action::new(move |notes: &String| {
         let notes = notes.clone();
         let city = city.clone();
         let choice = choice.get_untracked();
-        let isolation = state.isolation.get_untracked();
-        let mounts = state.mounts.get_untracked();
         let navigate = navigate.clone();
         async move {
             let Some(city) = city else {
                 state.error.set(Some("Choose a project first.".to_string()));
                 return;
             };
-            let _ = (notes, choice, isolation, mounts);
+            let _ = (notes, choice);
             match review_pull_request(city.to_string(), number).await {
                 Ok(item) => {
                     state.error.set(None);
@@ -355,7 +344,6 @@ fn PullRow(
                             class:open=move || showing_models.get()
                             title="Choose the model that reviews this, and how hard it thinks"
                             on:click=move |_| {
-                                set_showing_isolation.set(false);
                                 set_showing_models.update(|s| *s = !*s);
                             }
                         >
@@ -365,21 +353,7 @@ fn PullRow(
                             }}
                             <span class="chip-chevron">"\u{2304}"</span>
                         </button>
-                        <button
-                            class="isolation-chip"
-                            class:isolated=move || state.isolation.get().is_isolated()
-                            title="Choose how far this review is walled off"
-                            on:click=move |_| {
-                                set_showing_models.set(false);
-                                set_showing_isolation.update(|s| *s = !*s);
-                            }
-                        >
-                            "Isolation"
-                            <Show when=move || state.isolation.get().is_isolated()>
-                                <span class="chip-mark">"\u{2022}"</span>
-                            </Show>
-                            <span class="chip-chevron">"\u{2304}"</span>
-                        </button>
+                        <a class="isolation-chip" href=plant.clone()>"Project isolation →"</a>
                         <button
                             class="start-btn"
                             disabled=move || start.pending().get()
@@ -397,12 +371,6 @@ fn PullRow(
                             catalogue=catalogue
                             chosen=Signal::derive(move || choice.get())
                             on_close=move || set_showing_models.set(false)
-                        />
-                    </Show>
-                    <Show when=move || showing_isolation.get()>
-                        <IsolationPicker
-                            city=reviewed
-                            on_close=move || set_showing_isolation.set(false)
                         />
                     </Show>
                     <Show when=move || state.error.get().is_some()>
@@ -432,17 +400,17 @@ fn BatchReview(
     let notes = RwSignal::new(String::new());
     let outcomes = RwSignal::new(Vec::<BatchOutcome>::new());
     let (showing_models, set_showing_models) = signal(false);
-    let (showing_isolation, set_showing_isolation) = signal(false);
     let choice = resolved_choice(state, catalogue);
-    let reviewed = Signal::stored(city.clone());
+    let plant = city
+        .as_ref()
+        .map(|c| format!("/plant?project={c}"))
+        .unwrap_or_else(|| "/plant".into());
 
     let start = Action::new(move |numbers: &Vec<u64>| {
         let numbers = numbers.clone();
         let notes = notes.get_untracked();
         let city = city.clone();
         let choice = choice.get_untracked();
-        let isolation = state.isolation.get_untracked();
-        let mounts = state.mounts.get_untracked();
         async move {
             let Some(city) = city else {
                 state.error.set(Some("Choose a project first.".to_string()));
@@ -451,7 +419,7 @@ fn BatchReview(
             outcomes.set(Vec::new());
             // One after another; see the module doc for why not together.
             for number in numbers {
-                let _ = (&notes, &choice, isolation, &mounts);
+                let _ = (&notes, &choice);
                 let opened = match review_pull_request(city.to_string(), number).await {
                     Ok(item) => {
                         let found = (format!("/order/{}", item.id), item.title.clone());
@@ -486,7 +454,6 @@ fn BatchReview(
                     class:open=move || showing_models.get()
                     title="Choose the model that reviews these, and how hard it thinks"
                     on:click=move |_| {
-                        set_showing_isolation.set(false);
                         set_showing_models.update(|s| *s = !*s);
                     }
                 >
@@ -496,21 +463,7 @@ fn BatchReview(
                     }}
                     <span class="chip-chevron">"\u{2304}"</span>
                 </button>
-                <button
-                    class="isolation-chip"
-                    class:isolated=move || state.isolation.get().is_isolated()
-                    title="Choose how far these reviews are walled off"
-                    on:click=move |_| {
-                        set_showing_models.set(false);
-                        set_showing_isolation.update(|s| *s = !*s);
-                    }
-                >
-                    "Isolation"
-                    <Show when=move || state.isolation.get().is_isolated()>
-                        <span class="chip-mark">"\u{2022}"</span>
-                    </Show>
-                    <span class="chip-chevron">"\u{2304}"</span>
-                </button>
+                <a class="isolation-chip" href=plant.clone()>"Project isolation →"</a>
                 <button
                     class="pulls-batch-clear"
                     on:click=move |_| selected.set(BTreeSet::new())
@@ -538,12 +491,6 @@ fn BatchReview(
                     catalogue=catalogue
                     chosen=Signal::derive(move || choice.get())
                     on_close=move || set_showing_models.set(false)
-                />
-            </Show>
-            <Show when=move || showing_isolation.get()>
-                <IsolationPicker
-                    city=reviewed
-                    on_close=move || set_showing_isolation.set(false)
                 />
             </Show>
             <Show when=move || state.error.get().is_some()>

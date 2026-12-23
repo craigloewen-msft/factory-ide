@@ -288,7 +288,7 @@ fn default_repair_loops() -> u32 {
 }
 
 fn default_isolation() -> Isolation {
-    Isolation::Isolated
+    Isolation::PROJECT_DEFAULT
 }
 
 fn default_auto_dispatch() -> crate::work::Risk {
@@ -301,7 +301,7 @@ impl Pipeline {
             id: id.into(),
             name: name.into(),
             accepts: accepts.iter().map(|s| s.to_string()).collect(),
-            isolation: Isolation::Isolated,
+            isolation: Isolation::PROJECT_DEFAULT,
             ports: Vec::new(),
             budget: Budget::default(),
             repair_loops: default_repair_loops(),
@@ -716,7 +716,7 @@ impl RawLine {
             return Err(bad("name".into(), "a line needs a name".into()));
         }
         let isolation = match self.isolation.as_deref().map(str::to_ascii_lowercase) {
-            None => Isolation::Isolated,
+            None => Isolation::PROJECT_DEFAULT,
             Some(s) if s == "shared" => Isolation::Shared,
             Some(s) if s == "isolated" => Isolation::Isolated,
             Some(s) if s == "sealed" => Isolation::Sealed,

@@ -108,6 +108,154 @@ async fn until(id: &WorkItemId, what: &str, done: impl Fn(&WorkItem) -> bool) ->
 }
 
 #[tokio::test]
+async fn direct_launch_uses_the_latest_default_unless_the_user_overrode_it() {
+    use crate::app::LaunchIsolation;
+    use crate::factory_api::{project_default, set_project_isolation};
+    use crate::llm::catalogue::{tests::option, TEST_CATALOGUE};
+    use kingdom_core::{CredentialState, Isolation::*, ModelCatalogue, WorkspaceMode};
+
+    let _gate = GLOBAL_KINGDOM.lock().await;
+    let floor = floor();
+    // Registered projects use an absolute checkout outside the opened folder.
+    let checkout = floor._dir.path().join("external");
+    std::fs::rename(&floor.project, &checkout).unwrap();
+    let root = {
+        let mut k = lock().unwrap();
+        k.cities[0].path = checkout.to_string_lossy().into_owned();
+        k.root.clone()
+    };
+    let mut inherited = LaunchIsolation {
+        preview: project_default("c1".into()).await.unwrap(),
+        choice: None,
+    };
+    let mut explicit = LaunchIsolation {
+        choice: Some(Shared),
+        ..inherited
+    };
+    assert_eq!(inherited.displayed(), Isolated);
+    set_project_isolation(root, "c1".into(), Some(Sealed))
+        .await
+        .unwrap();
+
+    let launch = |composer: LaunchIsolation| {
+        let catalogue = ModelCatalogue {
+            options: vec![option("mock", false)],
+            default_id: "mock".into(),
+            credential: CredentialState::Ready,
+            detail: String::new(),
+        };
+        TEST_CATALOGUE.scope(
+            catalogue,
+            crate::api::begin_plan(
+                "Direct launch".into(),
+                Some("c1".into()),
+                None,
+                Some(WorkspaceMode::InPlace),
+                composer.choice,
+                None,
+            ),
+        )
+    };
+    // Submit before the next refresh. A stale preview must never grant host files.
+    let plan = launch(inherited).await;
+    match crate::namespaces::availability() {
+        Ok(()) => assert_eq!(plan.unwrap().isolation, Sealed),
+        Err(e) => assert!(plan.unwrap_err().to_string().contains(&e.to_string())),
+    }
+    let latest = project_default("c1".into()).await.unwrap();
+    inherited.preview = latest;
+    explicit.preview = latest;
+    assert_eq!(inherited.displayed(), Sealed);
+    assert_eq!(explicit.displayed(), Shared);
+    let plan = launch(explicit).await.unwrap();
+    assert_eq!(plan.isolation, Shared);
+    assert_eq!(Path::new(&plan.workspace.path), checkout);
+}
+
+#[tokio::test]
+async fn plant_isolation_is_per_project_and_applies_only_to_new_work() {
+    use crate::factory_api::{plant_status, project_default, set_project_isolation};
+    use kingdom_core::Isolation::{Isolated, Sealed, Shared};
+    let _gate = GLOBAL_KINGDOM.lock().await;
+    let floor = floor();
+    let root = {
+        let mut k = lock().unwrap();
+        let mut other = k.cities[0].clone();
+        other.id = CityId::new(".win-testburg");
+        other.path = "/mnt/c/dev/testburg".into();
+        k.windows_projects = Some(vec![kingdom_core::WindowsProject {
+            id: other.id.clone(),
+            path: r"C:\dev\testburg".into(),
+            error: None,
+        }]);
+        k.cities.push(other);
+        k.root.clone()
+    };
+    crate::profile::remember_preferences(&crate::api::Preferences {
+        isolation: Some(Sealed),
+        ..Default::default()
+    })
+    .unwrap();
+    let choose = |mode| set_project_isolation(root.clone(), "c1".into(), mode);
+    let create = |line| engine::create(&CityId::new("c1"), "New order", line).unwrap();
+    assert_eq!(project_default("c1".into()).await.unwrap(), Isolated);
+    let first = create(line());
+    assert_eq!(first.effective_isolation(), Isolated);
+    let mut custom = line();
+    custom.isolation = Shared;
+    assert_eq!(create(custom.clone()).effective_isolation(), Shared);
+    assert!(
+        set_project_isolation(root.clone(), "missing".into(), Some(Shared))
+            .await
+            .is_err()
+    );
+    assert!(
+        set_project_isolation("another root".into(), "c1".into(), Some(Shared))
+            .await
+            .is_err()
+    );
+    for mode in [Sealed, Isolated, Shared] {
+        choose(Some(mode)).await.unwrap();
+        assert_eq!(project_default("c1".into()).await.unwrap(), mode);
+        assert_eq!(
+            project_default(".win-testburg".into()).await.unwrap(),
+            Isolated
+        );
+        assert_eq!(create(custom.clone()).effective_isolation(), mode);
+    }
+    custom.isolation = Sealed;
+    assert_eq!(create(custom).effective_isolation(), Sealed);
+    assert_eq!(
+        engine::item(&first.id).unwrap().effective_isolation(),
+        Isolated
+    );
+    let plan = kingdom_core::Plan::opened(
+        kingdom_core::PlanId::new("plan-1"),
+        CityId::new("c1"),
+        "Earlier launch",
+        &kingdom_core::ModelChoice::new("mock", None),
+        kingdom_core::Workspace::in_place(floor.project.to_string_lossy()),
+        Sealed,
+    );
+    lock().unwrap().plans.push(plan);
+    let plant = plant_status("c1".into()).await.unwrap();
+    assert_eq!(plant.projects.len(), 1);
+    assert_eq!(plant.projects[0].choice, Some(Shared));
+    assert_eq!(plant.runs[0].isolation, Sealed);
+    assert!(plant.runs[0].reason.is_some());
+    let windows = plant_status(".win-testburg".into()).await.unwrap();
+    assert_eq!(windows.projects[0].name, "testburg · Windows");
+    assert_eq!(windows.projects[0].choice, None);
+    assert!(windows.runs.is_empty());
+    choose(None).await.unwrap();
+    assert_eq!(project_default("c1".into()).await.unwrap(), Isolated);
+    assert_eq!(
+        plant_status("c1".into()).await.unwrap().projects[0].choice,
+        None
+    );
+}
+
+#[tokio::test]
 async fn a_later_override_does_not_name_the_run_or_its_other_actions() {
     use crate::llm::catalogue::{tests::option, TEST_CATALOGUE};
     use kingdom_core::{
@@ -889,6 +1037,12 @@ async fn finish(id: &WorkItemId) {
 async fn an_untrusted_issue_waits_for_the_user_and_then_runs_high() {
     let _gate = GLOBAL_KINGDOM.lock().await;
     let floor = floor();
+    crate::profile::save_project_isolation(
+        floor.project.parent().unwrap(),
+        CityId::new("c1"),
+        Some(kingdom_core::Isolation::Shared),
+    )
+    .unwrap();
     let gh = floor._dir.path().join("gh");
     std::fs::create_dir_all(&gh).unwrap();
     let _fake = FakeGh::install(&gh);

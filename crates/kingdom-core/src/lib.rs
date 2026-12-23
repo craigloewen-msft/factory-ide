@@ -65,7 +65,7 @@ pub use permissions::*;
 pub use pipeline::{
     Budget, Executor, GatePolicy, LineError, LineOrigin, Pipeline, Stage, StageKind,
 };
-pub use plant::{LineIsolation, Machine, PlantStatus};
+pub use plant::{LineIsolation, Machine, PlantStatus, ProjectIsolation, RunIsolation};
 pub use pull_request::{
     comments_to_file, PullRequest, PullRequestList, PullRequestRef, PullRequestReview,
     Recommendation, ReviewComment, ReviewDecision, ReviewEvent,

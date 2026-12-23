@@ -378,32 +378,99 @@ pub async fn apply_remedy(
     Ok(item)
 }
 
-/// What the machine is carrying: load, slots, who holds what, and how each
-/// line's work is walled off -- the lines of `project` only, if one is named.
+/// The project default for a direct launch, without a line.
+#[cfg(feature = "ssr")]
+pub(crate) fn direct_isolation(
+    k: &kingdom_core::Kingdom,
+    project: &kingdom_core::CityId,
+) -> Result<kingdom_core::Isolation, ServerFnError> {
+    if k.city(project).is_none() {
+        return Err(fail("No such project in this factory."));
+    }
+    let choices =
+        crate::profile::project_isolations(std::path::Path::new(&k.root)).map_err(fail)?;
+    Ok(kingdom_core::Isolation::PROJECT_DEFAULT.for_project(choices.get(project).copied()))
+}
+
+#[server(ProjectDefault, "/api")]
+pub async fn project_default(project: String) -> Result<kingdom_core::Isolation, ServerFnError> {
+    let k = crate::api::lock()?;
+    direct_isolation(&k, &kingdom_core::CityId::new(project))
+}
+
+#[server(SetProjectIsolation, "/api")]
+pub async fn set_project_isolation(
+    root: String,
+    project: String,
+    mode: Option<kingdom_core::Isolation>,
+) -> Result<(), ServerFnError> {
+    let k = crate::api::lock()?;
+    let project = kingdom_core::CityId::new(project);
+    if k.root != root || k.city(&project).is_none() {
+        return Err(fail(
+            "This project is no longer open. Refresh Plant and try again.",
+        ));
+    }
+    crate::profile::save_project_isolation(std::path::Path::new(&k.root), project, mode)
+        .map_err(fail)
+}
+
+/// Global lines, project choices and actual live runs are distinct: a default
+/// can change without any of the running work changing with it.
 #[server(PlantStatusNow, "/api")]
 pub async fn plant_status(project: String) -> Result<kingdom_core::PlantStatus, ServerFnError> {
-    use kingdom_core::{LineIsolation, PlantStatus};
+    use kingdom_core::{LineIsolation, PlantStatus, ProjectIsolation, RunIsolation};
     let project = kingdom_core::ProjectFilter::from_query(&project);
-    let (root, projects) = {
+    let mut projects = Vec::new();
+    let mut runs = Vec::new();
+    let root = {
         let k = crate::api::lock()?;
-        let projects: Vec<(String, std::path::PathBuf)> = k
-            .cities
-            .iter()
-            .filter(|c| project.includes(&c.id))
-            .map(|c| (c.name.clone(), c.checkout(&k.root)))
-            .collect();
-        (k.root.clone(), projects)
+        let choices =
+            crate::profile::project_isolations(std::path::Path::new(&k.root)).map_err(fail)?;
+        for c in k.cities.iter().filter(|c| project.includes(&c.id)) {
+            let choice = choices.get(&c.id).copied();
+            projects.push(ProjectIsolation {
+                id: c.id.clone(),
+                name: k.project_label(c),
+                choice,
+            });
+            for p in k.plans_in(&c.id).filter(|p| p.is_live()) {
+                let item = p.managed_by.as_ref().and_then(|id| k.item(id));
+                if item.is_some_and(|i| i.state.is_settled() || i.run.as_ref() != Some(&p.id)) {
+                    continue;
+                }
+                let reason =
+                    if p.isolation == choice.unwrap_or(kingdom_core::Isolation::PROJECT_DEFAULT) {
+                        None
+                    } else if let Some(i) = item {
+                        Some(if i.isolation == Some(p.isolation) {
+                            "Order requires stronger isolation".into()
+                        } else {
+                            format!("{} · saved settings", i.line.name)
+                        })
+                    } else {
+                        Some("Launch settings".into())
+                    };
+                runs.push(RunIsolation {
+                    project: k.project_label(c),
+                    plan: p.id.clone(),
+                    order: p.managed_by.clone(),
+                    isolation: p.isolation,
+                    reason,
+                });
+            }
+        }
+        k.root.clone()
     };
-    let mut lines = Vec::new();
-    for (name, _path) in projects {
-        let (found, _) = crate::factory::lines::all();
-        lines.extend(found.into_iter().map(|l| LineIsolation {
-            project: name.clone(),
+    let (found, _) = crate::factory::lines::all();
+    let lines = found
+        .into_iter()
+        .map(|l| LineIsolation {
             line: l.name,
             isolation: l.isolation,
             ports: l.ports,
-        }));
-    }
+        })
+        .collect();
     Ok(PlantStatus {
         machine: machine(),
         slots_used: crate::factory::engine::busy(&root, kingdom_core::work::SlotKind::Agent),
@@ -419,6 +486,9 @@ pub async fn plant_status(project: String) -> Result<kingdom_core::PlantStatus, 
             .err()
             .map(|e| e.to_string()),
         holding: crate::factory::engine::holding(&root),
+        root,
+        projects,
+        runs,
     })
 }
 

@@ -54,15 +54,6 @@ const EFFORT_KEY: &str = "kingdom.effort";
 const WORKSPACE_KEY: &str = "kingdom.workspace";
 #[cfg(feature = "hydrate")]
 const BRANCH_KEY: &str = "kingdom.branch";
-/// Where the last-used isolation is remembered.
-///
-/// Its own key rather than a field of the workspace's, because it is its own
-/// axis -- see [`kingdom_core::Isolation`]. The key still reads `network`
-/// because that is what is already in every King's browser storage, and the two
-/// values it can hold are unchanged: renaming it would silently reset
-/// everyone's remembered choice for no gain the King can see.
-#[cfg(feature = "hydrate")]
-const ISOLATION_KEY: &str = "kingdom.network";
 /// Where the project the last work order was filed in is remembered, so the
 /// next one targets it without being picked again.
 #[cfg(feature = "hydrate")]
@@ -100,6 +91,20 @@ fn remember_target(state: KingdomState) {
     let _ = state;
 }
 
+/// The preview may lag behind an edit in another tab. Only a deliberate
+/// choice should override the server's current project setting at launch.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct LaunchIsolation {
+    pub preview: Isolation,
+    pub choice: Option<Isolation>,
+}
+
+impl LaunchIsolation {
+    pub fn displayed(self) -> Isolation {
+        self.choice.unwrap_or(self.preview)
+    }
+}
+
 /// Shared UI state, provided via context so the three regions stay in sync
 /// without threading props through every layer.
 #[derive(Clone, Copy)]
@@ -128,9 +133,8 @@ pub struct KingdomState {
     pub choice: RwSignal<Option<ModelChoice>>,
     /// How the next new plan will be isolated on disk.
     pub workspace: RwSignal<WorkspaceMode>,
-    /// Whether the next plan gets a network of its own. A separate axis from
-    /// `workspace`; see [`kingdom_core::Isolation`].
-    pub isolation: RwSignal<Isolation>,
+    /// Project preview and optional override for the next direct plan.
+    pub(crate) isolation: RwSignal<LaunchIsolation>,
     /// Which folders the next sealed plan will be given.
     ///
     /// `None` until the isolation panel has seeded it from the machine's
@@ -211,7 +215,7 @@ impl KingdomState {
             error: RwSignal::new(None),
             choice: RwSignal::new(None),
             workspace: RwSignal::new(WorkspaceMode::default()),
-            isolation: RwSignal::new(Isolation::default()),
+            isolation: RwSignal::new(LaunchIsolation::default()),
             mounts: RwSignal::new(None),
             items: RwSignal::new(Vec::new()),
             requests: RwSignal::new(Vec::new()),
@@ -308,12 +312,10 @@ impl KingdomState {
 
     /// Records whether the next plan gets a network of its own.
     pub fn choose_isolation(&self, mode: Isolation) {
-        store_isolation(&mode);
-        self.isolation.set(mode);
-        self.save_preferences();
+        self.isolation.update(|launch| launch.choice = Some(mode));
     }
 
-    /// Sends the standing model and isolation to the King's profile, so the
+    /// Sends the standing model and project filter to the King's profile, so the
     /// next browser or port he opens Kingdom on starts from them too.
     fn save_preferences(&self) {
         let choice = self.choice.get_untracked();
@@ -323,7 +325,7 @@ impl KingdomState {
                 .as_ref()
                 .and_then(|c| c.effort)
                 .map(|e| e.wire_name().to_string()),
-            isolation: Some(self.isolation.get_untracked()),
+            isolation: None,
             project: Some(self.project_query()),
         };
         send_preferences(preferences);
@@ -451,33 +453,6 @@ fn restore_workspace(mode: RwSignal<WorkspaceMode>) {
     let _ = mode;
 }
 
-/// Restores the remembered isolation, in the same place and for the same
-/// reason as [`restore_workspace`].
-fn restore_isolation(mode: RwSignal<Isolation>) {
-    #[cfg(feature = "hydrate")]
-    Effect::new(move |_| {
-        let Some(storage) = local_storage() else {
-            return;
-        };
-        let Some(stored) = storage.get_item(ISOLATION_KEY).ok().flatten() else {
-            return;
-        };
-        // Anything unrecognised means shared. The default is deliberately the
-        // *un*isolated one here, the opposite of the workspace's: every
-        // isolated mode needs slirp4netns, and a machine that has since lost it
-        // should open on the mode that always works rather than on one the
-        // server would refuse.
-        mode.set(match stored.as_str() {
-            "isolated" => Isolation::Isolated,
-            "sealed" => Isolation::Sealed,
-            _ => Isolation::Shared,
-        });
-    });
-
-    #[cfg(not(feature = "hydrate"))]
-    let _ = mode;
-}
-
 /// How the preferences say "every project".
 pub(crate) const ALL_PROJECTS: &str = "*";
 
@@ -513,43 +488,34 @@ fn send_preferences(preferences: crate::api::Preferences) {
     let _ = preferences;
 }
 
-/// Restores the model and isolation from the King's profile, which outlives
+/// Restores the model and project filter from the King's profile, which outlives
 /// any one browser's storage. Runs after the `localStorage` restores, so the
 /// profile wins when it has something; when it has nothing yet, what this
 /// browser remembered is sent up once so an existing choice carries over.
 fn restore_preferences(state: KingdomState) {
     let choice = state.choice;
-    let isolation = state.isolation;
     #[cfg(feature = "hydrate")]
     Effect::new(move |_| {
         leptos::task::spawn_local(async move {
             let Ok(stored) = crate::api::load_preferences().await else {
                 return;
             };
-            if stored.is_empty() {
+            if stored.is_empty() && stored.project.is_none() {
                 let local = choice.get_untracked();
-                let has_local = local.is_some()
-                    || local_storage()
-                        .and_then(|s| s.get_item(ISOLATION_KEY).ok().flatten())
-                        .is_some();
-                if has_local {
+                if local.is_some() {
                     send_preferences(crate::api::Preferences {
                         model: local.as_ref().map(|c| c.model.clone()),
                         effort: local
                             .as_ref()
                             .and_then(|c| c.effort)
                             .map(|e| e.wire_name().to_string()),
-                        isolation: Some(isolation.get_untracked()),
+                        isolation: None,
                         project: None,
                     });
                 }
                 return;
             }
             state.sync_model(&stored);
-            if let Some(mode) = stored.isolation {
-                store_isolation(&mode);
-                isolation.set(mode);
-            }
             // Only when the URL has not already chosen: a deep link wins.
             if let Some(project) = stored
                 .project
@@ -570,24 +536,7 @@ fn restore_preferences(state: KingdomState) {
     });
 
     #[cfg(not(feature = "hydrate"))]
-    let _ = (choice, isolation, state);
-}
-
-fn store_isolation(mode: &Isolation) {
-    #[cfg(feature = "hydrate")]
-    if let Some(storage) = local_storage() {
-        let _ = storage.set_item(
-            ISOLATION_KEY,
-            match mode {
-                Isolation::Shared => "shared",
-                Isolation::Isolated => "isolated",
-                Isolation::Sealed => "sealed",
-            },
-        );
-    }
-
-    #[cfg(not(feature = "hydrate"))]
-    let _ = mode;
+    let _ = (choice, state);
 }
 
 fn store_workspace(mode: &WorkspaceMode) {
@@ -625,7 +574,6 @@ pub fn App() -> impl IntoView {
     provide_context(state);
     restore_choice(state.choice);
     restore_workspace(state.workspace);
-    restore_isolation(state.isolation);
     restore_preferences(state);
     remember_target(state);
 

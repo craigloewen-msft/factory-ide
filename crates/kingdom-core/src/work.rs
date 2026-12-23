@@ -721,6 +721,9 @@ pub struct WorkItem {
     /// Rules the user let this item past, by [`crate::stop::StopKind::waiver`].
     #[serde(default)]
     pub waived: Vec<String>,
+    /// Saved for a review that later changes lines without changing orders.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_isolation: Option<crate::Isolation>,
     /// Stronger isolation than its line's, when the item needs it: untrusted
     /// text, or a port it could not share.
     #[serde(default)]
@@ -855,6 +858,7 @@ impl WorkItem {
             repro: None,
             repro_red: None,
             waived: Vec::new(),
+            project_isolation: None,
             isolation: None,
             waiting_on: None,
             doing: None,

@@ -3,7 +3,7 @@
 //! The server fills this in; the plant page draws it.
 
 use crate::lease::Leased;
-use crate::Isolation;
+use crate::{CityId, Isolation, PlanId, WorkItemId};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -33,10 +33,26 @@ impl Machine {
     }
 }
 
+/// Defaults for future work, separate from the settings on existing plans.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ProjectIsolation {
+    pub id: CityId,
+    pub name: String,
+    pub choice: Option<Isolation>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunIsolation {
+    pub project: String,
+    pub plan: PlanId,
+    pub order: Option<WorkItemId>,
+    pub isolation: Isolation,
+    pub reason: Option<String>,
+}
+
 /// How far a line's work is walled off, and the ports it needs.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LineIsolation {
-    pub project: String,
     pub line: String,
     pub isolation: Isolation,
     pub ports: Vec<u16>,
@@ -51,6 +67,9 @@ pub struct PlantStatus {
     pub general_slots_used: usize,
     pub general_slots_total: usize,
     pub leases: Vec<Leased>,
+    pub root: String,
+    pub projects: Vec<ProjectIsolation>,
+    pub runs: Vec<RunIsolation>,
     pub lines: Vec<LineIsolation>,
     /// Why a network or machine of its own cannot be had here, if it cannot.
     pub namespaces_problem: Option<String>,
