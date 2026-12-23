@@ -892,6 +892,38 @@ pub fn running_in(plan: &PlanId, city_root: &Path) -> Vec<RunningService> {
     out
 }
 
+/// How a plan gets inside a running service by hand: the command that runs
+/// the image's own client in its container, and the login it uses.
+///
+/// `None` for an image the factory does not know -- it may well have a client,
+/// but naming one that is not there would send a plan after a command that
+/// fails -- and for anything that is not a container.
+pub fn client_for(service: &RunningService) -> Option<ServiceClient> {
+    if service.kind != "docker" {
+        return None;
+    }
+    // `what` is the image, for a container; see `DockerSpec::what`.
+    let known = kingdom_core::services::known_image(&service.what)?;
+    Some(ServiceClient {
+        command: docker::exec_hint(&service.handle, known.client),
+        login: known.login,
+    })
+}
+
+/// What [`client_for`] answers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServiceClient {
+    /// The whole command, runtime first.
+    pub command: String,
+    /// The user and password, when the image needs one.
+    pub login: Option<(&'static str, &'static str)>,
+}
+
+/// The name of the container runtime the factory is using: `wslc` or `docker`.
+pub fn runtime_name() -> &'static str {
+    docker::runtime_name()
+}
+
 /// How many plans are using a given service right now.
 pub fn users_of(plan: &PlanId, city_root: &Path, service: &str) -> usize {
     let key = (plan_key(city_root, plan), service.to_string());

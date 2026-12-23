@@ -108,7 +108,24 @@ pub struct KnownImage {
     /// typed `postgres:16` and nothing else would otherwise get a resource that
     /// never comes up.
     pub boot: &'static [(&'static str, &'static str)],
+    /// The image's own client, as run *inside* its container, already logged
+    /// in.
+    ///
+    /// Agent-facing, unlike `boot`: a plan that wants to look at its database
+    /// by hand otherwise goes looking for a `psql` the machine does not have.
+    /// WO-350 spent ninety seconds compiling a scratch sqlx crate for a query
+    /// this would have run in one. Every image here ships its client.
+    pub client: &'static str,
+    /// The user and password a client outside the container logs in with, when
+    /// the image needs one -- taken from the same values as `boot`, so the two
+    /// cannot drift.
+    pub login: Option<(&'static str, &'static str)>,
 }
+
+/// The password a Postgres is booted with, and so the one a plan logs in with.
+const POSTGRES_PASSWORD: &str = "postgres";
+/// The root password a MySQL or MariaDB is booted with.
+const MYSQL_ROOT_PASSWORD: &str = "root";
 
 /// What is known about an image, by its name with any tag and registry
 /// stripped.
@@ -119,15 +136,17 @@ pub struct KnownImage {
 pub fn known_image(image: &str) -> Option<KnownImage> {
     let name = image.split(':').next().unwrap_or(image);
     let name = name.rsplit('/').next().unwrap_or(name);
-    let known = |port, data_dir, boot| {
+    let known = |port, data_dir, boot, client, login| {
         Some(KnownImage {
             port,
             data_dir,
             boot,
+            client,
+            login,
         })
     };
     match name {
-        "mongo" => known(27017, "/data/db", &[]),
+        "mongo" => known(27017, "/data/db", &[], "mongosh --quiet", None),
         // Without this it exits 1 on first boot with a message about
         // POSTGRES_PASSWORD, and the King sees only "never answered on port
         // 5432". A fixed password is right here: nothing is published on his
@@ -136,10 +155,27 @@ pub fn known_image(image: &str) -> Option<KnownImage> {
         "postgres" => known(
             5432,
             "/var/lib/postgresql/data",
-            &[("POSTGRES_PASSWORD", "postgres")],
+            &[("POSTGRES_PASSWORD", POSTGRES_PASSWORD)],
+            "psql -U postgres",
+            Some(("postgres", POSTGRES_PASSWORD)),
         ),
-        "mysql" | "mariadb" => known(3306, "/var/lib/mysql", &[("MYSQL_ROOT_PASSWORD", "root")]),
-        "redis" => known(6379, "/data", &[]),
+        // `mariadb:11` no longer ships a `mysql` binary, so each is named for
+        // the client its own image has.
+        "mysql" => known(
+            3306,
+            "/var/lib/mysql",
+            &[("MYSQL_ROOT_PASSWORD", MYSQL_ROOT_PASSWORD)],
+            "mysql -uroot -proot",
+            Some(("root", MYSQL_ROOT_PASSWORD)),
+        ),
+        "mariadb" => known(
+            3306,
+            "/var/lib/mysql",
+            &[("MYSQL_ROOT_PASSWORD", MYSQL_ROOT_PASSWORD)],
+            "mariadb -uroot -proot",
+            Some(("root", MYSQL_ROOT_PASSWORD)),
+        ),
+        "redis" => known(6379, "/data", &[], "redis-cli", None),
         _ => None,
     }
 }
@@ -176,6 +212,35 @@ mod tests {
 
         assert_eq!(known_image("redis:7-alpine").map(|k| k.port), Some(6379));
         assert_eq!(known_image("mysql:8").map(|k| k.port), Some(3306));
+    }
+
+    /// Each known image names the client it ships, and the login a plan uses
+    /// is the very password the container was booted with.
+    #[test]
+    fn a_well_known_image_names_its_own_client_and_login() {
+        let postgres = known_image("postgres:16").expect("postgres is known");
+        assert_eq!(postgres.client, "psql -U postgres");
+        let (user, password) = postgres.login.expect("postgres needs a login");
+        assert_eq!(user, "postgres");
+        assert!(
+            postgres.boot.contains(&("POSTGRES_PASSWORD", password)),
+            "the password a plan is told must be the one the container booted with"
+        );
+
+        let mysql = known_image("mysql:8").expect("mysql is known");
+        assert_eq!(mysql.client, "mysql -uroot -proot");
+        let (_, password) = mysql.login.expect("mysql needs a login");
+        assert!(mysql.boot.contains(&("MYSQL_ROOT_PASSWORD", password)));
+        assert!(mysql.client.ends_with(&format!("-p{password}")));
+        assert!(known_image("mariadb:11")
+            .unwrap()
+            .client
+            .starts_with("mariadb "));
+
+        let mongo = known_image("mongo:7").expect("mongo is known");
+        assert!(mongo.client.starts_with("mongosh"));
+        assert_eq!(mongo.login, None);
+        assert_eq!(known_image("redis:7").map(|k| k.client), Some("redis-cli"));
     }
 
     /// A tag and a registry are not part of the image's identity here.

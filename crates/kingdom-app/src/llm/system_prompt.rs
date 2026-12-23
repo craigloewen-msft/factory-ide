@@ -109,7 +109,7 @@ impl SystemPrompt {
     ///
     /// The `plan` is here for one reason: two plans on one project are not
     /// necessarily told the same address for its database. See
-    /// [`services_block`].
+    /// [`services_block_in`].
     ///
     /// `city_root` is separate from `city.path` and must be: a
     /// [`CityBrief`]'s path is the **plan's workspace**, which for an isolated
@@ -140,7 +140,7 @@ impl SystemPrompt {
             guidance: discover_guidance(root, kingdom_root),
             skills: crate::skills::discover(root),
             shared_machine: shared_machine_block(isolation),
-            services: services_block(plan, city_root),
+            services: services_block_in(plan, city_root, isolation),
             notes: notes_block(&city.name),
         }
     }
@@ -542,8 +542,45 @@ fn workspace_block(
 /// it. A prompt that offered `$MONGODB_URI` as an alternative would send a model
 /// looking for a variable that does not exist, and reading an empty one is a
 /// failure that reads as a broken database.
-fn services_block(plan: &kingdom_core::PlanId, city_root: &Path) -> String {
+///
+/// # Why it also says how to get inside one
+///
+/// An address is enough for the project's code, and not for a plan that wants
+/// to look at the data by hand. WO-350 reached its Postgres at once, then
+/// wanted to run SQL: it found no `psql`, no `pip`, and a `docker` on PATH that
+/// talks to a Docker Desktop that is not running, and compiled a scratch sqlx
+/// crate for ninety seconds. The image's own client was one `exec` away. So
+/// each service the factory knows the image of comes with that command, under
+/// the runtime that really holds it, and its login.
+///
+/// Not for a sealed plan: its filesystem is the workspace and `/usr`, and the
+/// runtime's client is not in it. A command it cannot run is a false sentence.
+///
+/// # Who else is writing to it
+///
+/// A project's service is this work order's own copy, and a host service is
+/// shared with every project. Only the second is somebody else's data, so the
+/// warning about other agents is said only when one is in the list -- saying
+/// it of a private copy contradicts the line above it.
+fn services_block_in(
+    plan: &kingdom_core::PlanId,
+    city_root: &Path,
+    isolation: kingdom_core::Isolation,
+) -> String {
     let running = crate::services::running_in(plan, city_root);
+    render_services(plan, &running, isolation)
+}
+
+/// The block for a given list of running services.
+///
+/// Apart from [`services_block_in`] so a test can hand it a machine's service
+/// without filing one in the process-global registry, where every other test's
+/// plan would find it too.
+fn render_services(
+    plan: &kingdom_core::PlanId,
+    running: &[crate::services::RunningService],
+    isolation: kingdom_core::Isolation,
+) -> String {
     if running.is_empty() {
         return String::new();
     }
@@ -560,20 +597,37 @@ fn services_block(plan: &kingdom_core::PlanId, city_root: &Path) -> String {
         .map(|service| crate::services::address_for(plan, service))
         .collect();
 
+    let offer_clients = !isolation.is_sealed();
+    let mut offered_a_client = false;
     for (service, address) in running.iter().zip(&addresses) {
-        // The scope is named because it changes what "shared" means. A city's
-        // well is shared with the other agents on this project; the King's is
-        // shared with every agent on every project he has open, and an agent
-        // about to drop a collection should know which of those it is holding.
+        // The scope is named because it changes what "shared" means. A
+        // project's well is this work order's own; the King's is shared with
+        // every agent on every project he has open, and an agent about to drop
+        // a collection should know which of those it is holding.
         let shared_with = match service.scope {
             kingdom_core::ServiceScope::Host => "shared across every project on this machine",
             kingdom_core::ServiceScope::City => "this work order's own copy",
         };
+        let client = crate::services::client_for(service);
+        let login = match client.as_ref().and_then(|c| c.login) {
+            Some((user, password)) => format!(" (user `{user}`, password `{password}`)"),
+            None => String::new(),
+        };
         let _ = writeln!(
             out,
-            "\n- **{}** ({}) at `{address}` -- {shared_with}",
-            service.name, service.what,
+            "\n- **{}** ({}) at `{address}`{login} -- {shared_with}, \
+             in the container `{}`",
+            service.name, service.what, service.handle,
         );
+        if let Some(client) = client.filter(|_| offer_clients) {
+            offered_a_client = true;
+            let _ = writeln!(
+                out,
+                "  To query it by hand, run the image's own client inside the \
+                 container -- nothing to install: `{}`, with the query on stdin.",
+                client.command,
+            );
+        }
     }
 
     let everything_local = addresses
@@ -600,14 +654,47 @@ fn services_block(plan: &kingdom_core::PlanId, city_root: &Path) -> String {
         );
     }
 
-    // Said in both cases, and it matters more in the first: an address that is
-    // easy to reach is easy to reach carelessly, and the data behind it still
-    // belongs to everyone.
-    out.push_str(
-        "\n\nThey are shared, so treat the data in them as someone else's too: \
-         other agents are reading and writing it at the same time.",
-    );
+    // Named because the runtime is not always the one a model reaches for: under
+    // wslc, the `docker` on PATH is a different daemon -- often one not running
+    // -- and will not find these containers.
+    if offered_a_client {
+        let runtime = crate::services::runtime_name();
+        let _ = write!(
+            out,
+            "\n\nThe factory runs these containers with `{runtime}`; use it, not \
+             another container tool, to reach them.",
+        );
+        if runtime != "docker" {
+            out.push_str(
+                " A `docker` on PATH is not the runtime holding them and will not find them.",
+            );
+        }
+    }
+
+    // Only a machine's service is anybody else's, and an address that is easy
+    // to reach is easy to reach carelessly.
+    if running
+        .iter()
+        .any(|service| service.scope == kingdom_core::ServiceScope::Host)
+    {
+        out.push_str(
+            "\n\nThe machine's are shared, so treat the data in them as someone \
+             else's too: other agents are reading and writing it at the same time.",
+        );
+    } else {
+        out.push_str(
+            "\n\nNo other agent can see your copy, so you may change, reset or \
+             reseed its data as the work needs.",
+        );
+    }
     out
+}
+
+/// [`services_block_in`] for a plan that is not sealed, which is every plan a
+/// test here needs.
+#[cfg(test)]
+fn services_block(plan: &kingdom_core::PlanId, city_root: &Path) -> String {
+    services_block_in(plan, city_root, kingdom_core::Isolation::Isolated)
 }
 
 /// What the model may do, in the words it is told it.
@@ -1414,6 +1501,172 @@ mod tests {
         assert!(!permissions_block(Permissions::Full, false).contains("plan the user approved"));
     }
 
+    /// A plan is told how to get *inside* its database, not only where it is.
+    ///
+    /// WO-350: the plan reached `localhost:5432`, wanted to run SQL by hand,
+    /// found no `psql`, no `pip` and a `docker` on PATH that talks to a Docker
+    /// Desktop that is not running -- and spent ninety seconds compiling a
+    /// scratch sqlx crate. The image's own client was one `exec` away the whole
+    /// time; the prompt never named the container or the command.
+    #[test]
+    fn services_block_tells_the_plan_how_to_query_its_database() {
+        let city = temp().join("clinic");
+        let plan = kingdom_core::PlanId::new("plan-told-how-to-query");
+        let service = crate::services::pretend_a_well_is_running(&plan, &city, 27017);
+        crate::namespaces::net::pretend_wells_are_open(&plan, &["172.31.4.10:27017"]);
+
+        let block = services_block(&plan, &city);
+
+        assert!(
+            block.contains(&service.handle),
+            "the plan must be told which container holds its database: {block}"
+        );
+        assert!(
+            block.contains(&format!("exec -i {} mongosh", service.handle)),
+            "the plan must be handed the command that runs the image's own \
+             client, so it need not install one: {block}"
+        );
+
+        crate::namespaces::net::forget_namespace(&plan);
+    }
+
+    /// A project's service is this work order's own copy, so the prompt must
+    /// not also say other agents are writing to it. Saying both is a
+    /// contradiction the model has to resolve by guessing.
+    #[test]
+    fn services_block_tells_the_plan_its_own_copy_is_not_shared() {
+        let city = temp().join("clinic-own");
+        let plan = kingdom_core::PlanId::new("plan-own-copy");
+        crate::services::pretend_a_well_is_running(&plan, &city, 27017);
+        crate::namespaces::net::pretend_wells_are_open(&plan, &["172.31.4.10:27017"]);
+
+        let block = services_block(&plan, &city);
+
+        assert!(
+            block.contains("this work order's own copy"),
+            "the copy is the plan's own: {block}"
+        );
+        assert!(
+            !block.contains("other agents are reading and writing"),
+            "a copy no other agent can reach must not be called shared with \
+             them: {block}"
+        );
+
+        crate::namespaces::net::forget_namespace(&plan);
+    }
+
+    /// A machine's service *is* shared, so the warning stays for it -- and only
+    /// it is named as someone else's.
+    #[test]
+    fn a_machines_service_is_still_called_shared() {
+        let plan = kingdom_core::PlanId::new("plan-beside-a-host-cache");
+        let cache = crate::services::RunningService {
+            name: "cache".into(),
+            what: "redis:7".into(),
+            host: "172.31.9.10".into(),
+            port: 6379,
+            endpoint: None,
+            handle: "kingdom-host-cache".into(),
+            kind: "docker",
+            scope: kingdom_core::ServiceScope::Host,
+            key: "host".into(),
+            ours: true,
+        };
+
+        let block = render_services(&plan, &[cache], kingdom_core::Isolation::Isolated);
+
+        assert!(
+            block.contains("other agents are reading and writing"),
+            "the machine's cache is shared with every project: {block}"
+        );
+        assert!(
+            block.contains("docker exec -i kingdom-host-cache redis-cli"),
+            "{block}"
+        );
+    }
+
+    /// Postgres comes with its login, because a client outside the container
+    /// cannot connect without one and the password is the factory's choice.
+    #[test]
+    fn a_postgres_well_names_its_login_and_client() {
+        let plan = kingdom_core::PlanId::new("plan-beside-postgres");
+        let db = crate::services::RunningService {
+            name: "db".into(),
+            what: "postgres:16".into(),
+            host: "172.31.4.10".into(),
+            port: 5432,
+            endpoint: None,
+            handle: "kingdom-clinic-db".into(),
+            kind: "docker",
+            scope: kingdom_core::ServiceScope::City,
+            key: "clinic".into(),
+            ours: true,
+        };
+
+        let block = render_services(&plan, &[db], kingdom_core::Isolation::Isolated);
+
+        assert!(
+            block.contains("user `postgres`, password `postgres`"),
+            "{block}"
+        );
+        assert!(
+            block.contains("exec -i kingdom-clinic-db psql -U postgres"),
+            "{block}"
+        );
+    }
+
+    /// An image the factory does not know still gets its address and its
+    /// container, but no client it might not have.
+    #[test]
+    fn an_unknown_image_gets_an_address_and_no_client_line() {
+        let plan = kingdom_core::PlanId::new("plan-beside-something-odd");
+        let odd = crate::services::RunningService {
+            name: "search".into(),
+            what: "example/search:1".into(),
+            host: "172.31.4.11".into(),
+            port: 9200,
+            endpoint: None,
+            handle: "kingdom-clinic-search".into(),
+            kind: "docker",
+            scope: kingdom_core::ServiceScope::City,
+            key: "clinic".into(),
+            ours: true,
+        };
+
+        let block = render_services(&plan, &[odd], kingdom_core::Isolation::Isolated);
+
+        assert!(block.contains("kingdom-clinic-search"), "{block}");
+        assert!(!block.contains("exec -i"), "{block}");
+        assert!(
+            !block.contains("runs these containers"),
+            "no command offered, so no runtime to explain: {block}"
+        );
+    }
+
+    /// A sealed plan's filesystem has no runtime client in it, so it is not
+    /// handed a command it cannot run.
+    #[test]
+    fn a_sealed_plan_is_not_offered_an_exec_it_cannot_run() {
+        let plan = kingdom_core::PlanId::new("plan-sealed-beside-mongo");
+        let db = crate::services::RunningService {
+            name: "db".into(),
+            what: "mongo:7".into(),
+            host: "172.31.4.10".into(),
+            port: 27017,
+            endpoint: None,
+            handle: "kingdom-clinic-db".into(),
+            kind: "docker",
+            scope: kingdom_core::ServiceScope::City,
+            key: "clinic".into(),
+            ours: true,
+        };
+
+        let block = render_services(&plan, &[db], kingdom_core::Isolation::Sealed);
+
+        assert!(block.contains("27017"), "it still has a database: {block}");
+        assert!(!block.contains("exec -i"), "{block}");
+    }
+
     /// An isolated plan is told the ordinary address works, rather than warned
     /// away from it.
     ///
@@ -1458,10 +1711,12 @@ mod tests {
             !block.contains("MONGODB_URI") && !block.contains('$'),
             "nothing sets a variable now, so the prompt must not mention one: {block}"
         );
-        // Easier to reach is easier to clobber, so this must survive.
+        // A project's copy is this plan's alone, so it is told it may reset
+        // it rather than warned about other agents. See
+        // `services_block_tells_the_plan_its_own_copy_is_not_shared`.
         assert!(
-            block.contains("someone else's"),
-            "a shared database is still shared: {block}"
+            block.contains("No other agent can see your copy"),
+            "a private copy is the plan's to change: {block}"
         );
 
         crate::namespaces::net::forget_namespace(&plan);

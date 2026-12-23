@@ -404,8 +404,17 @@ Like the network namespace, this is coordination rather than containment.
 
 **Not arbitration.** Kingdom starts one thing and hands out its address. It does
 not detect two agents writing to the same collection, and it does not queue
-them. The system prompt tells an agent the data is shared and that others are
-reading and writing it at the same time; that is all.
+them. The system prompt tells an agent that a machine-wide resource is shared
+and that others are reading and writing it at the same time, and that a
+project's copy is its own to reset; that is all.
+
+**How an agent gets inside one.** Beside each address the system prompt names
+the container and, for an image Kingdom knows (`known_image`), the command that
+runs the image's own client in it under the runtime really holding it -- for
+example `wslc exec -i kingdom-<key>-db psql -U postgres` -- with the login.
+Without it an agent looks for a `psql` the machine lacks, or a `docker` on PATH
+that is not the runtime (WO-350). A sealed plan is not offered the command,
+because its filesystem has no runtime client to run it.
 
 **Docker is required only if you use this.** A project that declares nothing
 needs no daemon, and almost every project declares nothing.

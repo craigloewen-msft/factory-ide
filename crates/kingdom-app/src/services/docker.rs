@@ -310,6 +310,29 @@ pub(super) fn log_hint(container: &str) -> String {
     format!("{} logs {container}", command_prefix())
 }
 
+/// How a plan runs an image's own client inside its container.
+///
+/// Beside [`log_hint`] and built the same way, so the runtime named here is the
+/// one the factory actually started the container under: a `docker` on PATH may
+/// be a Docker Desktop that is not running, and WO-350 found exactly that.
+pub(super) fn exec_hint(container: &str, client: &str) -> String {
+    exec_line(command_prefix(), container, client)
+}
+
+/// The command itself, with the runtime given, so it can be tested under
+/// either.
+///
+/// `-i` and no `-t`: a plan's shell has no terminal, and with `-i` the client
+/// reads a query from stdin as readily as from `-c`.
+fn exec_line(runtime: &str, container: &str, client: &str) -> String {
+    format!("{runtime} exec -i {container} {client}")
+}
+
+/// The runtime's own name, for a sentence that has to say which one it is.
+pub(super) fn runtime_name() -> &'static str {
+    command_prefix()
+}
+
 fn check_runtime() -> Result<(), ServiceError> {
     let remote = wslc::selected().map_err(ServiceError::Unavailable)?;
     let executable = if remote { "wslc" } else { "docker" };
@@ -1445,6 +1468,21 @@ mod tests {
         assert!(run.ends_with(" postgres:16"), "image comes last: {run}");
         // The same promise the raise makes: nothing on the King's loopback.
         assert!(!run.contains("-p "), "{run}");
+    }
+
+    /// The command a plan is handed to query its database names the runtime
+    /// that holds the container, then the container, then the client.
+    #[test]
+    fn exec_line_names_the_runtime_and_the_container() {
+        assert_eq!(
+            exec_line("wslc", "kingdom-x-db", "psql -U postgres"),
+            "wslc exec -i kingdom-x-db psql -U postgres"
+        );
+        // Tests run under the local-Docker runtime; see `wslc::selected`.
+        assert_eq!(
+            exec_hint("kingdom-x-db", "redis-cli"),
+            "docker exec -i kingdom-x-db redis-cli"
+        );
     }
 
     /// The printed command and the run command are one list, not two.
