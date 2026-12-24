@@ -64,7 +64,22 @@ fn source_icon(kind: SourceKind) -> &'static str {
         SourceKind::Manual => "\u{270e}",
         SourceKind::GithubIssues => "\u{25c9}",
         SourceKind::ReviewRequests | SourceKind::PullRequests => "\u{21c4}",
+        SourceKind::AgentReport => "\u{2691}",
     }
+}
+
+/// A link to the work order whose agent filed `request`, if one did.
+fn filed_by(request: &Request) -> Option<impl IntoView> {
+    let project = expect_context::<KingdomState>().project;
+    request.filed_by.as_ref().map(|item| {
+        let href = project_href(&format!("/order/{item}"), &project.get_untracked());
+        view! {
+            " \u{b7} filed by "
+            // The click must reach `window`, where the router listens, or the
+            // browser reloads the whole app.
+            <a href=href>{item.to_string()}</a>
+        }
+    })
 }
 
 /// Why `url` cannot be a pull request's address, checked before asking the
@@ -327,6 +342,7 @@ pub fn IntakePage() -> impl IntoView {
                                     <a href=e.url.clone() target="_blank" rel="noopener"
                                         on:click=|ev| ev.stop_propagation()>{e.label()}</a>
                                 })}
+                                {filed_by(&r)}
                                 {(r.trust == Trust::Untrusted).then_some(" \u{b7} untrusted")}
                                 " \u{b7} "
                                 {move || since(clock.get(), received)}
@@ -715,6 +731,7 @@ fn RequestDetail(request: Request, draft: RwSignal<Option<Estimate>>) -> impl In
             <div class="tiny muted">
                 {format!("{} \u{b7} {}", request.id.as_str(), request.source)}
                 {request.author.clone().map(|a| format!(" \u{b7} by {a}"))}
+                {filed_by(&request)}
                 {request
                     .external
                     .clone()
@@ -1114,6 +1131,7 @@ mod tests {
             line_hint: None,
             fixes: None,
             since: None,
+            filed_by: None,
             state,
             triage: None,
             decisions: Vec::new(),

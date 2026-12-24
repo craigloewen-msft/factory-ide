@@ -396,6 +396,7 @@ pub async fn run_stage(id: &WorkItemId, stage: usize, attempt: u32) -> Result<()
     let charter = super::engine::project_root(&item.project).and_then(|root| {
         std::fs::read_to_string(root.join(factory_core::charter::CHARTER_FILE)).ok()
     });
+    let may_file = super::intake::factory_project_for(&run).is_some();
     let (brief, workspace, city_name, choice) = {
         let mut kingdom = lock().map_err(|e| e.to_string())?;
         let plan = kingdom
@@ -411,7 +412,14 @@ pub async fn run_stage(id: &WorkItemId, stage: usize, attempt: u32) -> Result<()
             .transcript
             .iter()
             .any(|e| matches!(e, Entry::Message(m) if m.speaker == Speaker::User));
-        let prompt = stage_prompt(&item, stage, attempt, charter.as_deref(), request_told);
+        let mut prompt = stage_prompt(&item, stage, attempt, charter.as_deref(), request_told);
+        if may_file {
+            prompt.push_str(
+                "\n\nIf the factory itself gets in your way -- a fault or a missing feature in \
+                 its tools, workspace, networking or stages, not in this project -- file it with \
+                 file_factory_request, then carry on.",
+            );
+        }
         update(&mut kingdom, &run, |p| {
             p.permissions = spec.permissions;
             p.hear_queued();

@@ -63,6 +63,9 @@ pub enum SourceKind {
     ReviewRequests,
     /// Every open pull request, whoever's review it asks for, through `gh`.
     PullRequests,
+    /// Filed by an agent working on another project, about the factory
+    /// itself, with the `file_factory_request` tool.
+    AgentReport,
 }
 
 impl SourceKind {
@@ -72,6 +75,7 @@ impl SourceKind {
             SourceKind::GithubIssues => "github-issues",
             SourceKind::ReviewRequests => "review-requests",
             SourceKind::PullRequests => "pull-requests",
+            SourceKind::AgentReport => "agent-report",
         }
     }
 
@@ -81,17 +85,20 @@ impl SourceKind {
             SourceKind::GithubIssues => "GitHub issues",
             SourceKind::ReviewRequests => "Review requests",
             SourceKind::PullRequests => "Pull requests",
+            SourceKind::AgentReport => "Filed by projects",
         }
     }
 
     /// What anyone can write into a request from this source. Only the user's
-    /// own orders are trusted by default.
+    /// own orders are trusted by default. An agent's report is judged when it is
+    /// filed, by whose text the agent was working from.
     pub fn default_trust(&self) -> Trust {
         match self {
             SourceKind::Manual => Trust::Trusted,
-            SourceKind::GithubIssues | SourceKind::ReviewRequests | SourceKind::PullRequests => {
-                Trust::Untrusted
-            }
+            SourceKind::GithubIssues
+            | SourceKind::ReviewRequests
+            | SourceKind::PullRequests
+            | SourceKind::AgentReport => Trust::Untrusted,
         }
     }
 
@@ -222,9 +229,10 @@ impl SourcesFile {
             if s.name.trim().is_empty() {
                 return Err("every [[source]] needs a name".into());
             }
-            if s.kind == SourceKind::Manual {
+            if matches!(s.kind, SourceKind::Manual | SourceKind::AgentReport) {
                 return Err(format!(
-                    "\"{}\": work orders are always on; only GitHub sources are configured here",
+                    "\"{}\": work orders and requests filed by projects are always on; only \
+                     GitHub sources are configured here",
                     s.name
                 ));
             }
@@ -533,6 +541,9 @@ pub struct Request {
     /// For a pull request reviewed before: the head it was reviewed at.
     #[serde(default)]
     pub since: Option<String>,
+    /// The work order whose agent filed this about the factory itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filed_by: Option<WorkItemId>,
     pub state: RequestState,
     #[serde(default)]
     pub triage: Option<TriageReport>,
@@ -615,6 +626,12 @@ impl Request {
         }
         if let Some(a) = &self.author {
             out.push_str(&format!("Reported by: {a}\n"));
+        }
+        if let Some(item) = &self.filed_by {
+            out.push_str(&format!(
+                "Filed by: the agent on {item}, which ran into it while working on another \
+                 project\n"
+            ));
         }
         if !self.labels.is_empty() {
             out.push_str(&format!("Labels: {}\n", self.labels.join(", ")));
@@ -913,6 +930,12 @@ mod tests {
     }
 
     #[test]
+    fn requests_filed_by_projects_are_not_a_source_to_configure() {
+        let text = "[[source]]\nname = \"x\"\nkind = \"agent-report\"\n";
+        assert!(SourcesFile::parse(text).is_err());
+    }
+
+    #[test]
     fn untrusted_text_is_fenced_and_cannot_close_its_own_fence() {
         let r = Request {
             id: RequestId::numbered(1),
@@ -928,6 +951,7 @@ mod tests {
             line_hint: None,
             fixes: None,
             since: None,
+            filed_by: None,
             state: RequestState::Triaging,
             triage: None,
             decisions: Vec::new(),
@@ -938,6 +962,13 @@ mod tests {
             received_at: None,
             updated_at: None,
         };
+        let kept = serde_json::to_value(&r).unwrap();
+        assert!(kept.get("filed_by").is_none());
+        assert_eq!(
+            serde_json::from_value::<Request>(kept).unwrap(),
+            r,
+            "a record from before `filed_by` still loads"
+        );
         let brief = r.as_brief();
         assert!(brief.contains("<<<untrusted"));
         assert_eq!(brief.matches("untrusted>>>").count(), 1);
@@ -982,6 +1013,7 @@ mod tests {
             line_hint: None,
             fixes: None,
             since: None,
+            filed_by: None,
             state,
             triage: None,
             decisions: Vec::new(),

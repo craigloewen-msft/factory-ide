@@ -87,6 +87,7 @@ the factory adds):
 | the metrics screen | `insights::compute`, `MetricsPage` |
 | the charter | `.factory/charter.md`, `charter.rs` |
 | a proving ground (fixture) | `FixtureSpec`, `fixtures.rs` |
+| a request filed by a project, about the factory | `SourceKind::AgentReport`, `file_factory_request`, `intake::file_from_run` |
 | a language | `Language` |
 
 The crates are `factory-*` as of 1.0 (DEV-PLAN M0.7). `Kingdom` and `City` are

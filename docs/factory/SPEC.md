@@ -115,6 +115,7 @@ every signal into a `Request` and keeps the raw payload.
 | Manual "+ Work order" | P1 | trusted | chosen by triage |
 | GitHub issues (label filter) | P2 | untrusted body, trusted metadata | Bug / Feature |
 | PR review requested from you | P2 | untrusted | PR review (today's flow) |
+| Filed by a project's agent, about the factory | built | trusted; untrusted when the agent was working from a stranger's text | chosen by triage |
 | CI failure on main | P5 | trusted | Bug fix, held for the integrator's bisect |
 | Sentry new issue ≥ N events/h | P5 | trusted | Incident |
 | Slack channel or mention | P5 | untrusted; the user confirms dispatch | triage decides |

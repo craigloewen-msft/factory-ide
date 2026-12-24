@@ -16,6 +16,7 @@
 use super::{
     Act, Acts, Answer, Brief, Draft, Model, ModelError, Provider, ProviderCatalogue, Reply,
 };
+use crate::tools::file_factory_request;
 use factory_core::{CredentialState, ModelChoice, ModelOption, Speaker, Turn};
 
 /// The namespaced id, which for a single-model provider is just its namespace.
@@ -701,6 +702,8 @@ impl MockModel {
 /// - `[[scenario:repro-green]]` -- Reproduce's repro passes before the fix.
 /// - `[[scenario:weaken-tests]]` -- Build also adds a test marked to be skipped.
 /// - `[[scenario:loop]]` -- makes the same call over and over, never reporting.
+/// - `[[scenario:factory-request]]` -- files a request about the factory first,
+///   where the run is offered the tool.
 ///
 /// Otherwise Reproduce leaves `.factory-demo/<item>.repro.sh`, which fails
 /// until Build has written `.factory-demo/<item>.md`: red, then green.
@@ -796,6 +799,24 @@ fn managed_reply(brief: &Brief, prompt: &str) -> Reply {
                     "op": "run",
                     "cmd": cmd,
                     "wait_seconds": 30,
+                }),
+            }]));
+        }
+        "factory-request"
+            if brief
+                .tools
+                .iter()
+                .any(|t| t.name == file_factory_request::NAME)
+                && !since.iter().any(|d| d.tool == file_factory_request::NAME) =>
+        {
+            return Reply::Acts(Acts::plain(vec![Act {
+                id: "mock-factory-request".to_string(),
+                tool: file_factory_request::NAME.to_string(),
+                input: serde_json::json!({
+                    "title": "Waiting on a long command fails when the server restarts",
+                    "what_happened": "I waited on a background command and its handle was gone.",
+                    "needed": "The handle should survive a restart, or the call should say why not.",
+                    "evidence": "bash op=wait: no such handle",
                 }),
             }]));
         }
@@ -954,7 +975,7 @@ fn managed_review(city: &str) -> Reply {
 /// Triage, rehearsed: a deterministic reading of a `[TRIAGE …]` prompt.
 ///
 /// Words like "bug", "crash", "broken" or "fix" read as a bug for the bug-fix
-/// line, anything else as a feature. An exact title match against the open
+/// line, anything else as a feature. An exact title match against the
 /// work listed is a duplicate. Markers steer it: `[[triage:unsure]]` (low
 /// confidence), `[[triage:large]]` (XL), `[[triage:risky]]` (HIGH) and
 /// `[[triage:out-of-scope]]`.
@@ -978,7 +999,7 @@ fn triage_reply(prompt: &str) -> Reply {
         .filter_map(|l| l[2..].split(':').next())
         .collect();
     let duplicates: Vec<String> = prompt
-        .split_once("\nOpen work it might repeat:\n")
+        .split_once("\nWork it might repeat:\n")
         .map(|(_, rest)| rest)
         .unwrap_or_default()
         .lines()

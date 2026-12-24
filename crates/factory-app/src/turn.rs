@@ -251,7 +251,12 @@ pub(crate) async fn converse(
         // other plan never sees `report_stage`.
         // The exception is a review stage: its findings are what QC posts, so
         // it hands them back with `submit_review` and then reports.
+        let may_file =
+            managed.is_some() && crate::factory::intake::factory_project_for(&plan_id).is_some();
         tools.retain(|t| {
+            if t.name == crate::tools::file_factory_request::NAME {
+                return may_file;
+            }
             if managed.is_some() {
                 match t.name.as_str() {
                     "propose_plan" | "ask_user_question" => false,

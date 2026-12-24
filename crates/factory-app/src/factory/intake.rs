@@ -16,12 +16,13 @@ use super::{engine, lines};
 use crate::api::lock;
 use crate::github;
 use crate::llm::{Brief, Budget, CityBrief, Reply, SystemPrompt};
+use crate::tools::runs_the_factory;
 use factory_core::intake::{decide, Decision, DispatchReceipt, Estimate, IntakeAction};
 use factory_core::risk::{assess, RiskSignals};
 use factory_core::{
-    CityId, External, IntakeOverview, ModelChoice, Pipeline, Request, RequestId, RequestState,
-    Size, SourceCard, SourceKind, SourceSpec, SourcesFile, Speaker, Timestamp, TriageReport, Trust,
-    Turn, WorkItem,
+    CityId, External, IntakeOverview, ModelChoice, Pipeline, PlanId, Request, RequestId,
+    RequestState, Size, SourceCard, SourceKind, SourceSpec, SourcesFile, Speaker, Timestamp,
+    TriageReport, Trust, Turn, WorkItem, WorkItemId,
 };
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -288,64 +289,238 @@ pub struct Arrival {
     pub fixes: Option<External>,
     /// The head a pull request was last reviewed at, for a re-review.
     pub since: Option<String>,
+    /// The work order whose agent filed it, for a request about the factory.
+    pub filed_by: Option<WorkItemId>,
 }
 
 /// Records a new request for triage. `None` when it is already recorded --
 /// the same issue or pull request seen on an earlier poll.
 pub fn receive(arrival: Arrival) -> Result<Option<Request>, String> {
+    let mut k = lock().map_err(|e| e.to_string())?;
+    let request = receive_locked(&mut k, arrival)?;
+    drop(k);
+    if request.is_some() {
+        engine::nudge();
+    }
+    Ok(request)
+}
+
+/// [`receive`] for a caller already holding the lock, who nudges the engine.
+fn receive_locked(
+    k: &mut factory_core::Kingdom,
+    arrival: Arrival,
+) -> Result<Option<Request>, String> {
     let title = arrival.title.trim().to_string();
     if title.is_empty() && arrival.body.trim().is_empty() {
         return Err("A request cannot be empty.".into());
     }
-    let request = {
-        let mut k = lock().map_err(|e| e.to_string())?;
-        if k.city(&arrival.project).is_none() {
-            return Err("No such project in this factory.".into());
+    if k.city(&arrival.project).is_none() {
+        return Err("No such project in this factory.".into());
+    }
+    if let Some(ext) = &arrival.external {
+        if k.requests.iter().any(|r| {
+            r.project == arrival.project && r.external.as_ref().is_some_and(|e| e.key == ext.key)
+        }) {
+            return Ok(None);
         }
-        if let Some(ext) = &arrival.external {
-            if k.requests.iter().any(|r| {
-                r.project == arrival.project
-                    && r.external.as_ref().is_some_and(|e| e.key == ext.key)
-            }) {
-                return Ok(None);
-            }
-        }
-        let root = PathBuf::from(&k.root);
-        let at = Timestamp::now();
-        let request = Request {
-            id: RequestId::numbered(next_number(&k.requests)),
-            project: arrival.project,
-            source: arrival.source,
-            kind: arrival.kind,
-            external: arrival.external,
-            title: if title.is_empty() {
-                factory_core::title_from_prompt(&arrival.body)
-            } else {
-                title
-            },
-            body: arrival.body,
-            author: arrival.author,
-            labels: arrival.labels,
-            trust: arrival.trust,
-            line_hint: arrival.line_hint,
-            fixes: arrival.fixes,
-            since: arrival.since,
-            state: RequestState::Triaging,
-            triage: None,
-            decisions: Vec::new(),
-            confirmed: false,
-            not_duplicate_of: Vec::new(),
-            unread: false,
-            trouble: None,
-            received_at: at,
-            updated_at: at,
-        };
-        save(&root, &request).map_err(|e| format!("Could not record the request: {e}"))?;
-        k.requests.push(request.clone());
-        request
+    }
+    let root = PathBuf::from(&k.root);
+    let at = Timestamp::now();
+    let request = Request {
+        id: RequestId::numbered(next_number(&k.requests)),
+        project: arrival.project,
+        source: arrival.source,
+        kind: arrival.kind,
+        external: arrival.external,
+        title: if title.is_empty() {
+            factory_core::title_from_prompt(&arrival.body)
+        } else {
+            title
+        },
+        body: arrival.body,
+        author: arrival.author,
+        labels: arrival.labels,
+        trust: arrival.trust,
+        line_hint: arrival.line_hint,
+        fixes: arrival.fixes,
+        since: arrival.since,
+        filed_by: arrival.filed_by,
+        state: RequestState::Triaging,
+        triage: None,
+        decisions: Vec::new(),
+        confirmed: false,
+        not_duplicate_of: Vec::new(),
+        unread: false,
+        trouble: None,
+        received_at: at,
+        updated_at: at,
     };
-    engine::nudge();
+    save(&root, &request).map_err(|e| format!("Could not record the request: {e}"))?;
+    k.requests.push(request.clone());
     Ok(Some(request))
+}
+
+/// How many requests about the factory one work order may file.
+const MOST_FILED: usize = 3;
+
+/// The project a run may file requests about the factory on: the first one on
+/// the floor that is a checkout of the factory. `None` when there is none, when
+/// the run is not a work order's own, or when it already works on the factory --
+/// there, each filed order could file more without end.
+pub fn factory_project_for(run: &PlanId) -> Option<CityId> {
+    let (own, projects) = {
+        let k = lock().ok()?;
+        let item = k.plan(run)?.managed_by.clone()?;
+        let projects: Vec<(CityId, PathBuf)> = k
+            .cities
+            .iter()
+            .map(|c| (c.id.clone(), c.checkout(&k.root)))
+            .collect();
+        (k.item(&item)?.project.clone(), projects)
+    };
+    if projects
+        .iter()
+        .any(|(id, p)| *id == own && runs_the_factory(p))
+    {
+        return None;
+    }
+    projects
+        .into_iter()
+        .find(|(_, p)| runs_the_factory(p))
+        .map(|(id, _)| id)
+}
+
+/// Takes in a request about the factory from the agent on `run`. The same
+/// title filed twice by one work order is the same request.
+pub fn file_from_run(run: &PlanId, title: &str, body: &str) -> Result<RequestId, String> {
+    let project = factory_project_for(run).ok_or(
+        "Requests about the factory cannot be filed from here. Say what you found in your \
+         report instead.",
+    )?;
+    let (item, name, id) = {
+        let mut k = lock().map_err(|e| e.to_string())?;
+        let item = k
+            .plan(run)
+            .and_then(|p| p.managed_by.as_ref())
+            .and_then(|id| k.item(id))
+            .cloned()
+            .ok_or("This work order is no longer in the factory.")?;
+        let filed: Vec<&Request> = k
+            .requests
+            .iter()
+            .filter(|r| r.filed_by.as_ref() == Some(&item.id))
+            .collect();
+        if let Some(same) = filed
+            .iter()
+            .find(|r| r.title.to_lowercase() == title.to_lowercase())
+        {
+            return Ok(same.id.clone());
+        }
+        if filed.len() >= MOST_FILED {
+            return Err(format!(
+                "{} has already filed {MOST_FILED} requests about the factory, the most one \
+                 work order may. Put anything else in your report.",
+                item.id
+            ));
+        }
+        let trust = if reads_a_strangers_text(&item, &k.requests) {
+            Trust::Untrusted
+        } else {
+            Trust::Trusted
+        };
+        let name = k.city(&project).map(|c| c.name.clone()).unwrap_or_default();
+        let request = receive_locked(
+            &mut k,
+            Arrival {
+                project,
+                source: SourceKind::AgentReport.label().into(),
+                kind: SourceKind::AgentReport,
+                trust,
+                line_hint: None,
+                title: title.to_string(),
+                body: body.to_string(),
+                author: None,
+                labels: Vec::new(),
+                external: None,
+                fixes: None,
+                since: None,
+                filed_by: Some(item.id.clone()),
+            },
+        )?
+        .ok_or("That request is already recorded.")?;
+        (item.id, name, request.id)
+    };
+    // The request is recorded either way; a lost log line is not worth telling
+    // the agent it failed, which would only have it file again.
+    let noted = engine::amend(&item, |i| {
+        let mut next = i.clone();
+        next.log(
+            Timestamp::now(),
+            factory_core::TrailKind::Note,
+            format!("Filed {} on {name}: {title}", id.as_str()),
+        );
+        Some(next)
+    });
+    if let Err(e) = noted {
+        leptos::logging::warn!("{} was filed, but {item}'s log was not: {e}", id.as_str());
+    }
+    engine::nudge();
+    Ok(id)
+}
+
+/// Whether the agent on `item` works from words the user did not write or
+/// vouch for: a pull request, or a request from an untrusted source. Such text
+/// could talk it into filing something, so what it files waits for the user --
+/// even when he let the work itself go ahead.
+fn reads_a_strangers_text(item: &WorkItem, requests: &[Request]) -> bool {
+    let about_a_pull = item
+        .external
+        .as_ref()
+        .is_some_and(|e| e.key.starts_with("pr:"));
+    let source = item
+        .from_request
+        .as_ref()
+        .and_then(|id| requests.iter().find(|r| &r.id == id));
+    let untrusted_source = match source {
+        Some(r) => r.trust == Trust::Untrusted,
+        None => item.external.is_some() || item.from_request.is_some(),
+    };
+    about_a_pull || item.fixes.is_some() || item.feedback.is_some() || untrusted_source
+}
+
+/// When this server started looking after the factory: what shipped since is
+/// not in the running binary.
+fn running_since() -> Option<Timestamp> {
+    static SINCE: OnceLock<Option<Timestamp>> = OnceLock::new();
+    *SINCE.get_or_init(Timestamp::now)
+}
+
+/// Whether `item` is work a new request might repeat: open work, or -- for a
+/// request about the factory -- a fix that shipped but is not running yet, or
+/// work the user scrapped. Agents keep hitting a problem he has turned down,
+/// and each would otherwise start it again.
+///
+/// Never the request's own order: restarting a request scraps that one.
+fn may_be_repeated(item: &WorkItem, request: &Request, since: Option<Timestamp>) -> bool {
+    use factory_core::ItemState;
+    if item.from_request.as_ref() == Some(&request.id) {
+        return false;
+    }
+    !item.state.is_settled()
+        || (request.kind == SourceKind::AgentReport
+            && match item.state {
+                ItemState::Shipped { .. } => since.is_some() && item.finished_at >= since,
+                ItemState::Scrapped { .. } => true,
+                _ => false,
+            })
+}
+
+/// The same for an `earlier` request: one still open, or -- for a request about
+/// the factory -- one the user declined.
+fn request_may_be_repeated(earlier: &Request, request: &Request) -> bool {
+    earlier.state.is_open()
+        || (request.kind == SourceKind::AgentReport
+            && matches!(earlier.state, RequestState::Declined { .. }))
 }
 
 /// An order typed into the factory with no line chosen: triage picks one.
@@ -364,6 +539,7 @@ pub fn order(project: &CityId, text: &str) -> Result<Request, String> {
         external: None,
         fixes: None,
         since: None,
+        filed_by: None,
     })?
     .ok_or_else(|| "That order is already recorded.".to_string())
 }
@@ -438,6 +614,7 @@ pub async fn review_pull_request(project: &CityId, number: u64) -> Result<WorkIt
         }),
         fixes: None,
         since,
+        filed_by: None,
     })?
     .ok_or("That pull request is already taken in; see Intake.")?;
     dispatch(&received.id, Dispatch::DirectReview)
@@ -604,6 +781,7 @@ pub async fn fix_line(project: &CityId, pr: &External, title: &str, findings: &s
         not_duplicate_of: Vec::new(),
         unread: false,
         since: None,
+        filed_by: None,
         state: RequestState::Triaging,
         triage: None,
         decisions: Vec::new(),
@@ -632,6 +810,7 @@ pub(crate) fn pick_fix_line(lines: &[Pipeline], chosen: Option<&str>) -> Pipelin
 /// One pass: poll if it is time, triage what is waiting, dispatch what is
 /// cleared. Called from the engine's tick; the slow parts are spawned.
 pub fn tick() {
+    running_since();
     let Ok(runtime) = tokio::runtime::Handle::try_current() else {
         return;
     };
@@ -798,7 +977,7 @@ async fn poll_source(
         SourceKind::GithubIssues => (github::issues(path, &source.labels).await?, "issue"),
         SourceKind::ReviewRequests => (github::review_requests(path, true).await?, "pr"),
         SourceKind::PullRequests => (github::review_requests(path, false).await?, "pr"),
-        SourceKind::Manual => return Ok((0, 0)),
+        SourceKind::Manual | SourceKind::AgentReport => return Ok((0, 0)),
     };
     let (repository, mut listed) = listed;
     // Oldest first, so a backlog held at the limit drains in order.
@@ -978,7 +1157,7 @@ fn apply_sync(
     base: &str,
     l: github::Listed,
     remote: &factory_core::sync::Remote,
-    local: Option<(factory_core::WorkItemId, factory_core::sync::Local)>,
+    local: Option<(WorkItemId, factory_core::sync::Local)>,
     action: factory_core::sync::Sync,
 ) -> Result<bool, String> {
     use factory_core::sync::Sync;
@@ -1007,6 +1186,7 @@ fn apply_sync(
             }),
             fixes: None,
             since,
+            filed_by: None,
         })
         .map(|r| r.is_some())
     };
@@ -1227,13 +1407,18 @@ async fn assess_request(id: &RequestId) -> Result<(TriageReport, Decision), Stri
             // Only older requests: two arriving together must not each
             // name the other.
             .filter(|r| {
-                r.project == request.project && r.number() < request.number() && r.state.is_open()
+                r.project == request.project
+                    && r.number() < request.number()
+                    && request_may_be_repeated(r, &request)
             })
             .map(|r| (r.id.as_str().to_string(), r.title.clone()))
             .chain(
                 k.items
                     .iter()
-                    .filter(|i| i.project == request.project && !i.state.is_settled())
+                    .filter(|i| {
+                        i.project == request.project
+                            && may_be_repeated(i, &request, running_since())
+                    })
                     .map(|i| (i.id.to_string(), i.title.clone())),
             )
             // The user has said it is not these.
@@ -1342,7 +1527,7 @@ pub fn triage_prompt(
             l.accepts.join(", ")
         ));
     }
-    out.push_str("\nOpen work it might repeat:\n");
+    out.push_str("\nWork it might repeat:\n");
     if candidates.is_empty() {
         out.push_str("- none\n");
     }

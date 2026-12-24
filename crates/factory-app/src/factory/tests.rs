@@ -2561,3 +2561,338 @@ async fn designs_report_on_an_issue_needs_a_recommendation() {
     let still = engine::item(&item.id).unwrap();
     assert!(still.report.is_none(), "nothing recorded");
 }
+
+// --------------------------------------------- requests about the factory --
+
+/// `floor`, with a second project that is a checkout of the factory, and lines
+/// that run on the mock. Files and network are shared, so runs start quickly.
+fn floor_with_the_factory() -> Floor {
+    let floor = floor();
+    sources(&floor, "");
+    let root = floor.project.parent().unwrap().to_path_buf();
+    let source = root.join("factory");
+    std::fs::create_dir_all(source.join("crates/factory-app")).unwrap();
+    std::fs::write(source.join("crates/factory-app/Cargo.toml"), "[package]\n").unwrap();
+    git(&source, &["init", "-q", "-b", "main"]);
+    git(&source, &["config", "user.email", "factory@test"]);
+    git(&source, &["config", "user.name", "Factory"]);
+    git(&source, &["add", "."]);
+    git(&source, &["commit", "-qm", "first"]);
+    lock().unwrap().cities.push(City {
+        id: CityId::new("c2"),
+        name: "factory".into(),
+        path: "factory".into(),
+        kind: CityKind::Unknown,
+        has_git: true,
+        dirty_files: 0,
+    });
+    for id in ["c1", "c2"] {
+        crate::profile::save_project_isolation(
+            &root,
+            CityId::new(id),
+            Some(factory_core::Isolation::Shared),
+        )
+        .unwrap();
+    }
+    floor
+}
+
+/// An item on `project` with a run open for it, not working on anything: what
+/// the tool sees of the agent that calls it.
+fn with_a_run(
+    project: &str,
+    shape: impl FnOnce(&mut WorkItem),
+) -> (WorkItemId, factory_core::PlanId) {
+    let id = engine::create_with(&CityId::new(project), "Do it", line(), shape)
+        .unwrap()
+        .id;
+    let run = factory_core::PlanId::new(format!("run-{id}"));
+    let mut plan = factory_core::Plan::opened(
+        run.clone(),
+        CityId::new(project),
+        "Do it",
+        &factory_core::ModelChoice::new("mock", None),
+        factory_core::Workspace::in_place("/tmp"),
+        factory_core::Isolation::Shared,
+    );
+    plan.managed_by = Some(id.clone());
+    lock().unwrap().plans.push(plan);
+    (id, run)
+}
+
+/// The whole path: an agent on one project files a request, which is triaged
+/// and becomes a work order on the factory's own project, each naming the other.
+#[tokio::test]
+async fn an_agents_request_about_the_factory_becomes_work_on_the_factory() {
+    let _gate = GLOBAL_KINGDOM.lock().await;
+    let _floor = floor_with_the_factory();
+    let order = engine::create(
+        &CityId::new("c1"),
+        "Add a page [[scenario:factory-request]]",
+        line(),
+    )
+    .unwrap()
+    .id;
+    let order = until(&order, "QC", |i| matches!(i.state, ItemState::Waiting(_))).await;
+
+    let all = requests();
+    assert_eq!(all.len(), 1, "{all:#?}");
+    let filed = settled(&all[0].id).await;
+    assert_eq!(filed.project, CityId::new("c2"));
+    assert_eq!(filed.kind, factory_core::SourceKind::AgentReport);
+    assert_eq!(filed.filed_by.as_ref(), Some(&order.id));
+    let RequestState::Dispatched { item } = &filed.state else {
+        panic!("a clear, small request from trusted work starts by itself: {filed:#?}");
+    };
+    assert_eq!(engine::item(item).unwrap().project, CityId::new("c2"));
+    let id = filed.id.as_str();
+    assert!(
+        order.trail.iter().any(|t| t.note.contains(id)),
+        "the filing order's log names the request: {:#?}",
+        order.trail
+    );
+    let run = lock().unwrap().plan(&order.run.unwrap()).cloned().unwrap();
+    assert!(
+        run.turns().any(|t| matches!(t,
+            factory_core::Turn::Message(m) if m.body.contains("file_factory_request"))),
+        "the stage says the tool is there"
+    );
+    finish(&order.id).await;
+    finish(item).await;
+}
+
+#[tokio::test]
+async fn a_request_shaped_by_a_strangers_text_waits_for_the_user() {
+    let _gate = GLOBAL_KINGDOM.lock().await;
+    let _floor = floor_with_the_factory();
+    let external = |key: &str| {
+        Some(factory_core::External {
+            key: key.into(),
+            number: 7,
+            url: "u".into(),
+        })
+    };
+    let (_, issue) = with_a_run("c1", |i| i.external = external("issue:acme/testburg#7"));
+    let (_, review) = with_a_run("c1", |i| i.external = external("pr:acme/testburg#7"));
+    let (_, fix) = with_a_run("c1", |i| i.fixes = external("pr:acme/testburg#8"));
+    for (n, run) in [issue, review, fix].iter().enumerate() {
+        let id = intake::file_from_run(run, &format!("Tool {n} is broken"), "It fails.").unwrap();
+        intake::triage(&id).await;
+        let r = intake::request(&id).unwrap();
+        assert!(
+            matches!(&r.state, RequestState::NeedsYou { why } if why.contains("untrusted")),
+            "{r:#?}"
+        );
+    }
+
+    let (_, own) = with_a_run("c1", |_| ());
+    let id = intake::file_from_run(&own, "Ports are broken", "It fails.").unwrap();
+    intake::triage(&id).await;
+    assert_eq!(intake::request(&id).unwrap().state, RequestState::Ready);
+
+    intake::switch(false).unwrap();
+    engine::tick();
+    assert_eq!(
+        intake::request(&id).unwrap().state,
+        RequestState::Ready,
+        "with intake off it is triaged and held"
+    );
+    intake::switch(true).unwrap();
+}
+
+#[tokio::test]
+async fn one_order_files_a_few_requests_and_each_only_once() {
+    let _gate = GLOBAL_KINGDOM.lock().await;
+    let _floor = floor_with_the_factory();
+    let (_, run) = with_a_run("c1", |_| ());
+    let file = |title: &str| intake::file_from_run(&run, title, "It fails.");
+    let first = file("One is broken").unwrap();
+    assert_eq!(file("one is BROKEN"), Ok(first.clone()));
+    file("Two is broken").unwrap();
+    file("Three is broken").unwrap();
+    assert!(file("Four is broken")
+        .unwrap_err()
+        .contains("already filed"));
+    assert_eq!(file("One is broken"), Ok(first), "a repeat is not a fourth");
+    assert_eq!(requests().len(), 3);
+}
+
+/// The running factory does not have a fix that shipped after it started, so
+/// the next agent to hit the problem is repeating it.
+#[tokio::test]
+async fn a_request_already_fixed_but_not_yet_running_is_a_repeat() {
+    let _gate = GLOBAL_KINGDOM.lock().await;
+    let _floor = floor_with_the_factory();
+    engine::tick();
+    let fixed = engine::create(&CityId::new("c2"), "Ports are broken", line())
+        .unwrap()
+        .id;
+    let shipped_at = |at: Option<factory_core::Timestamp>| {
+        engine::amend(&fixed, |i| {
+            let mut next = i.clone();
+            next.state = ItemState::Shipped {
+                commit: "abc".into(),
+                into: "main".into(),
+            };
+            next.finished_at = at;
+            Some(next)
+        })
+        .unwrap();
+    };
+    shipped_at(factory_core::Timestamp::now());
+    let state = |title: &'static str, run: factory_core::PlanId| async move {
+        let id = intake::file_from_run(&run, title, "It fails.").unwrap();
+        intake::triage(&id).await;
+        intake::request(&id).unwrap().state
+    };
+    let (_, a) = with_a_run("c1", |_| ());
+    let (_, b) = with_a_run("c1", |_| ());
+    let repeat = RequestState::Duplicate {
+        of: fixed.to_string(),
+    };
+    assert_eq!(state("Ports are broken", a).await, repeat);
+
+    shipped_at(Some(factory_core::Timestamp(1)));
+    assert_eq!(
+        state("Ports are broken", b).await,
+        RequestState::Ready,
+        "a fix from before the server started is already running, so this is a new problem"
+    );
+}
+
+/// The user's no holds for the next agent to hit the same problem, whether he
+/// scrapped the order or declined the request, until he says it is not a repeat.
+#[tokio::test]
+async fn a_request_the_user_already_rejected_does_not_start_again() {
+    let _gate = GLOBAL_KINGDOM.lock().await;
+    let _floor = floor_with_the_factory();
+    let file = |title: &'static str| async move {
+        let (_, run) = with_a_run("c1", |_| ());
+        let id = intake::file_from_run(&run, title, "It fails.").unwrap();
+        intake::triage(&id).await;
+        intake::request(&id).unwrap()
+    };
+
+    let scrapped = engine::create(&CityId::new("c2"), "Ports are broken", line())
+        .unwrap()
+        .id;
+    engine::apply(
+        &scrapped,
+        Event::Verdict(factory_core::Verdict::Scrap {
+            reason: "Not a factory problem.".into(),
+        }),
+    )
+    .unwrap();
+    let declined = file("Search is broken").await;
+    intake::decline(&declined.id, "Works as intended.").unwrap();
+
+    for (title, of) in [
+        ("Ports are broken", scrapped.to_string()),
+        ("Search is broken", declined.id.to_string()),
+    ] {
+        let again = file(title).await;
+        assert_eq!(again.state, RequestState::Duplicate { of });
+        intake::overrule_duplicate(&again.id).unwrap();
+        intake::triage(&again.id).await;
+        assert_eq!(
+            intake::request(&again.id).unwrap().state,
+            RequestState::Ready,
+            "the user said {title} is not a repeat"
+        );
+    }
+
+    // Only for requests about the factory: the user's own are his to repeat.
+    let own = intake::order(&CityId::new("c2"), "Ports are broken").unwrap();
+    intake::triage(&own.id).await;
+    assert!(
+        !matches!(
+            intake::request(&own.id).unwrap().state,
+            RequestState::Duplicate { ref of } if *of == scrapped.to_string()
+        ),
+        "typed by the user"
+    );
+}
+
+/// Restarting a request scraps the order it became, which is not then a reason
+/// to hold the request back.
+#[tokio::test]
+async fn a_restarted_request_does_not_repeat_its_own_order() {
+    let _gate = GLOBAL_KINGDOM.lock().await;
+    let _floor = floor_with_the_factory();
+    let (_, run) = with_a_run("c1", |_| ());
+    let id = intake::file_from_run(&run, "Ports are broken", "It fails.").unwrap();
+    let first = settled(&id).await;
+    let RequestState::Dispatched { item } = first.state else {
+        panic!("{first:#?}");
+    };
+    intake::restart(&id).await.unwrap();
+    assert!(matches!(
+        engine::item(&item).unwrap().state,
+        ItemState::Scrapped { .. }
+    ));
+    let again = settled(&id).await;
+    let RequestState::Dispatched { item: second } = again.state else {
+        panic!("{again:#?}");
+    };
+    assert_ne!(second, item);
+    finish(&second).await;
+}
+
+/// Offered to a work order's own run on another project, and to nothing else.
+#[tokio::test]
+async fn only_an_order_on_another_project_may_file_about_the_factory() {
+    use crate::tools::{file_factory_request::NAME, invoke, Permissions, Sandbox};
+    let _gate = GLOBAL_KINGDOM.lock().await;
+    let _floor = floor_with_the_factory();
+    let (_, run) = with_a_run("c1", |_| ());
+    let (_, inside) = with_a_run("c2", |_| ());
+    let conversation = factory_core::PlanId::new("conversation");
+    {
+        let mut k = lock().unwrap();
+        let mut plan = k.plan(&run).cloned().unwrap();
+        plan.id = conversation.clone();
+        plan.managed_by = None;
+        k.plans.push(plan);
+    }
+    assert_eq!(intake::factory_project_for(&run), Some(CityId::new("c2")));
+    for other in [&inside, &conversation] {
+        assert_eq!(intake::factory_project_for(other), None);
+        let outcome = invoke(
+            NAME,
+            serde_json::json!({
+                "title": "t", "what_happened": "a", "needed": "b", "evidence": "c",
+            }),
+            &Sandbox::new(factory_core::Workspace::in_place("/tmp"))
+                .for_plan(other.clone())
+                .under(Permissions::Full),
+        )
+        .await;
+        assert!(
+            matches!(outcome, factory_core::ToolOutcome::Refused { .. }),
+            "{outcome:?}"
+        );
+    }
+    lock().unwrap().cities.pop();
+    assert_eq!(
+        intake::factory_project_for(&run),
+        None,
+        "nowhere to file without the factory's source on the floor"
+    );
+    assert!(requests().is_empty());
+
+    for (permissions, held) in [
+        (Permissions::ReadOnly, false),
+        (Permissions::Browse, false),
+        (Permissions::Propose, true),
+        (Permissions::Review, true),
+        (Permissions::Full, true),
+    ] {
+        assert_eq!(
+            crate::tools::all(permissions)
+                .iter()
+                .any(|t| t.name() == NAME),
+            held,
+            "{permissions:?}"
+        );
+    }
+}
