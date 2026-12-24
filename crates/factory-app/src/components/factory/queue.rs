@@ -117,9 +117,9 @@ fn PoolCard(
     resize: Action<(SlotKind, usize), ()>,
 ) -> impl IntoView {
     let draft = RwSignal::new(String::new());
-    let (lo, hi) = match kind {
-        SlotKind::Agent => (1, 32),
-        SlotKind::General => (1, 64),
+    let (lo, hi, field_id) = match kind {
+        SlotKind::Agent => (1, 32, "agent-slots-max"),
+        SlotKind::General => (1, 64, "general-slots-max"),
     };
     let save = move || {
         if let Ok(n) = draft.get_untracked().trim().parse::<usize>() {
@@ -138,8 +138,8 @@ fn PoolCard(
             </div>
             <div class="small muted">{move || format!("{} waiting", waiting.get())}</div>
             <div class="pool-size">
-                <label class="small">"Slots"</label>
-                <input type="number" min=lo max=hi
+                <label class="small muted" for=field_id>"Max slots"</label>
+                <input id=field_id class="input" type="number" min=lo max=hi
                     placeholder=move || pool.get().map(|(_, t)| t.to_string()).unwrap_or_default()
                     prop:value=move || draft.get()
                     on:input=move |ev| draft.set(event_target_value(&ev))
@@ -230,5 +230,43 @@ fn QueueRow(
                 {button(Move::Bottom, "\u{2913}", "Send to the back of the queue")}
             </td>
         </tr>
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The opening tag of the size field in a rendered pool card.
+    fn size_field(kind: SlotKind) -> String {
+        let html = Owner::new().with(|| {
+            let resize = Action::new(|_: &(SlotKind, usize)| async {});
+            view! {
+                <PoolCard kind=kind title="Slots"
+                    pool=Signal::derive(|| Some((2, 8)))
+                    waiting=Signal::derive(|| 3)
+                    resize=resize/>
+            }
+            .to_html()
+        });
+        let field = html.split_once("<input").expect("a size field").1;
+        field.split_once('>').unwrap().0.to_string()
+    }
+
+    /// Without the shared field class the browser draws its own white box on
+    /// the dark card.
+    #[test]
+    fn pool_size_fields_use_the_shared_field_style() {
+        for kind in [SlotKind::Agent, SlotKind::General] {
+            let field = size_field(kind);
+            let classes = field
+                .split_once("class=\"")
+                .and_then(|(_, rest)| rest.split_once('"'))
+                .map_or("", |(classes, _)| classes);
+            assert!(
+                classes.split_whitespace().any(|c| c == "input"),
+                "the {kind:?} size field is left as a browser default: <input{field}>"
+            );
+        }
     }
 }
