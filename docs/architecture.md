@@ -525,6 +525,78 @@ second shape to keep in step. Four things this pays for:
 It applies only to sealed plans: `Shared` and `Isolated` have no filesystem of
 their own to enter, so there is nothing to gain and a subprocess to lose.
 
+## Windows projects: one server, not two
+
+A project on a Windows drive can be registered beside the Linux ones
+(`projects.rs`), but its plans still run in WSL against `/mnt/c`, which is slow:
+in WO-305's trial a search took 7.6 s that way and 1.2 s through a native helper.
+The obvious fix is a second copy of the server, compiled for Windows, with the
+browser choosing between them. It was considered in WO-363 and turned down.
+**None of the routing described below is built yet.**
+
+**The compiler is not the obstacle.** A type check of the server for
+`x86_64-pc-windows-gnu` finds 23 errors in seven files, in three rounds as each
+set is stubbed out:
+
+| File | Errors |
+|---|---|
+| `tools/bash.rs` | 7 |
+| `main.rs` | 7 |
+| `factory-browser/src/session.rs` | 4 |
+| `namespaces/` (`mod.rs`, `net.rs`, `mount.rs`) | 4 |
+| `tools/tmux.rs` | 1 |
+
+With all of them stubbed out in a throwaway copy, the library and every binary
+type-check. That shows only that the types line up: nothing was linked or run,
+and `ring`'s C code was skipped. Code that starts `tmux`, `nsenter` or
+`slirp4netns`, or reads `/proc`, compiles for Windows and then fails there.
+
+**The state is the obstacle.** The server holds the plans, the records in the
+profile and the `LeaseBook`, which includes each project's merge queue and the
+seats that limit how many test suites run at once. Two servers mean two of each.
+The user gets two floors to watch, and each server fills its check seats as if
+it had the machine to itself.
+
+Ports are a smaller problem. `leases::acquire` tries to bind a port before
+granting it, and with WSL's `networkingMode=Consomme` a port bound on
+`127.0.0.1` in WSL is refused to a Windows process, and the other way round. So
+a second server would normally notice a port in use. What is left is the gap
+between the grant and the dev server binding, and only for items on the shared
+network whose line declares ports.
+
+**So the choice belongs below the server, once per project.** One server in WSL
+keeps the state. A small Windows executable, built from the same Rust source,
+does the work that touches a Windows project's files and processes.
+`tools::invoke` already makes this kind of choice for a sealed plan, sending a
+`Request` to another process and reading back a `ToolOutcome` (`tools::inside`).
+That covers only `read_file`, `patch`, `search` and `read_image`
+(`inside::runs_inside`); `bash` and long-running processes need new routing.
+`native-ops` holds the portable search, and its `interop` example is the trial
+of such a helper.
+
+Code outside `tools::invoke` needs the same choice. The places found so far:
+
+- **Checks.** `factory/executors.rs` starts `bash -lc` for a line's checks and
+  the repro, and `factory/ship.rs` starts `cargo check` after the rebase. If
+  these stay in WSL, agents build with the Windows toolchain and QC verifies
+  with the Linux one.
+- **Git.** `worktree.rs` and `review.rs` run it directly, nearly always through
+  one private `git` function in each. Both must use the Windows Git for a
+  Windows project, or two installations write one worktree's index.
+  `factory/watch.rs`, `github.rs` and `projects.rs` also start `git` themselves.
+- **Direct file access** in `worktree.rs`, `review.rs`, `scan.rs`, `skills.rs`
+  and `artifact.rs`, and the charter read in `factory/runs.rs`.
+
+A Windows project gives up some things, and the screen should say so:
+
+- **No network or machine of its own.** Namespaces are a Linux kernel feature.
+- **No browser from an isolated plan, as things stand.** A Windows server on
+  `127.0.0.1` answered `curl` from WSL's own network. From an isolated plan,
+  `127.0.0.1` and `10.0.2.2` both failed; `slirp4netns` runs with
+  `--disable-host-loopback`. The Windows machine's LAN address and a relay on
+  the host are untested, so until one is shown to work, use the shared network.
+- **No `tmux`.** The helper has to supervise long-running processes itself.
+
 ## A database of the city's own
 
 The other half of the second question. Network isolation stops agents colliding
