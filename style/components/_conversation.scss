@@ -1,16 +1,16 @@
-// The plan's chamber: the conversation view at `/plan/:id`.
+// The plan's conversation: the conversation view at `/plan/:id`.
 //
 // Header, then a scrolling log, then the composer. The log is the only part
-// that scrolls, so the plan's identity and the King's input are always in
+// that scrolls, so the plan's identity and the user's input are always in
 // reach however long the conversation runs.
 //
-// That column is now one of two: the spyglass sits beside it when open. The
+// That column is now one of two: the browser view sits beside it when open. The
 // column below is unchanged by that — it simply no longer owns the full width.
 
 @use "../abstracts/tokens" as t;
 @use "../abstracts/mixins" as m;
 
-.chamber {
+.convo {
   // Positioned so it paints above the idle map, which is absolutely positioned
   // in the same region and would otherwise sit on top of this in-flow content.
   // `.map-region.hidden` already makes it invisible; this is the belt to that
@@ -23,9 +23,9 @@
   background: t.$deep;
 }
 
-// The two columns: everything the chamber always had, and the panel beside it.
+// The two columns: everything the conversation always had, and the panel beside it.
 // Three children now -- the city's files stand left of both.
-.chamber-frame {
+.convo-frame {
   display: flex;
   flex: 1;
   min-height: 0;
@@ -35,17 +35,17 @@
 // The transcript and the focused panel, grouped. The group exists so the files
 // rail is not part of it: the rail is a full-height column down the left, and
 // the panel is always to the *right* of the conversation rather than above it.
-.chamber-body {
+.convo-body {
   display: flex;
   flex: 1;
   min-height: 0;
   min-width: 0;
 }
 
-// The conversation proper. Takes what the spyglass does not, and `min-width: 0`
+// The conversation proper. Takes what the browser view does not, and `min-width: 0`
 // so a long unbroken line in the transcript pushes the panel off screen rather
 // than being allowed to.
-.chamber-column {
+.convo-column {
   display: flex;
   flex-direction: column;
   flex: 1;
@@ -55,7 +55,7 @@
 
 // --- Focus -----------------------------------------------------------------
 //
-// The King reviewing several files is not reading the panel *against* the
+// The user reviewing several files is not reading the panel *against* the
 // transcript, which is the assumption the row above is built on. So the row
 // becomes a column: the panel takes the width the conversation had and most of
 // the height, and the conversation keeps the strip it needs to answer from.
@@ -67,43 +67,43 @@
 // this box entirely, and it is how reviewing several files happens at all.
 //
 // The header and the log go. The log is `display: none` rather than collapsed,
-// which keeps its scroll position: leaving focus puts the King back where he
-// was in a long chamber rather than at the top of it.
-.chamber-body.focused {
+// which keeps its scroll position: leaving focus puts the user back where he
+// was in a long conversation rather than at the top of it.
+.convo-body.focused {
   flex-direction: column;
 
   // Above the conversation, not below: the panel is what he is here for, and
   // the composer belongs at the foot of the screen where it always is.
-  .chamber-aside {
+  .convo-aside {
     order: -1;
     flex: 1 1 auto;
     min-height: 0;
     // The width is gone from the markup as well (the panel stops setting it
     // inline), so this is the belt to that pair of braces. `max-width` undoes
     // the narrow-screen cap in `_spyglass.scss`, which would otherwise hold a
-    // focused panel to half the chamber -- the opposite of what was asked for.
+    // focused panel to half the conversation -- the opposite of what was asked for.
     width: auto;
     max-width: none;
     border-left: none;
     border-bottom: 1px solid t.$edge;
   }
 
-  .chamber-column {
+  .convo-column {
     flex: 0 0 auto;
     max-height: 45%;
   }
 
-  .chamber-header,
-  .chamber-log { display: none; }
+  .convo-header,
+  .convo-log { display: none; }
 
   // Nothing left to drag: the panel's width is not what decides the split any
   // more, and a handle that moved a number nothing reads is worse than none.
-  .spyglass-resizer { display: none; }
+  .browser-resizer { display: none; }
 }
 
 // --- Header ----------------------------------------------------------------
 
-.chamber-header {
+.convo-header {
   display: flex;
   align-items: center;
   gap: 14px;
@@ -125,9 +125,9 @@
   &:hover { background: t.$panel-2; color: t.$ink; }
 }
 
-.chamber-id { flex: 1; min-width: 0; }
+.convo-id { flex: 1; min-width: 0; }
 
-.chamber-title {
+.convo-title {
   @include m.truncate;
   margin: 0;
   font-size: 16px;
@@ -135,7 +135,7 @@
   color: t.$ink;
 }
 
-.chamber-meta {
+.convo-meta {
   display: flex;
   align-items: baseline;
   gap: 10px;
@@ -143,24 +143,24 @@
   min-width: 0;
 }
 
-.chamber-city {
+.convo-city {
   @include m.truncate;
   font-size: 12px;
   color: t.$gold-dim;
 }
 
 // Provenance, not a verdict — kept as quiet here as it is in the rail.
-.chamber-model {
+.convo-model {
   flex-shrink: 0;
   font-family: t.$font-mono;
   font-size: 11px;
   color: t.$ink-faint;
 }
 
-// Where this plan works. Isolation the King cannot see is isolation he cannot
+// Where this plan works. Isolation the user cannot see is isolation he cannot
 // trust, so an isolated plan is tinted; a plan editing the folder itself is
 // deliberately left plain rather than reassuringly gilded.
-.chamber-workspace {
+.convo-workspace {
   flex-shrink: 0;
   font-family: t.$font-mono;
   font-size: 11px;
@@ -171,10 +171,10 @@
 
 // How full the model's context window this conversation is. Deliberately as
 // quiet as its neighbours: it is provenance, not an alarm. A header that
-// changed colour on its own would pull the King's eye away from the log, which
+// changed colour on its own would pull the user's eye away from the log, which
 // is where the work actually is — so the fill stays one tone the whole way
 // across and the number is left to say how close the limit is.
-.chamber-context {
+.convo-context {
   display: flex;
   align-items: center;
   gap: 6px;
@@ -210,9 +210,9 @@
 //
 // The log is the conversation and nothing but the conversation, oldest at the
 // top. Plan state belongs to the header and the rail: rendering it here put
-// blocks derived from the newest reply above the decree that opened the plan.
+// blocks derived from the newest reply above the request that opened the plan.
 
-.chamber-log {
+.convo-log {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
@@ -222,12 +222,12 @@
   gap: 14px;
 }
 
-// The way further back through a long chamber. Sits at the top of the log,
-// where the older lines would have been, so a King scrolling up to read meets
+// The way further back through a long conversation. Sits at the top of the log,
+// where the older lines would have been, so a user scrolling up to read meets
 // it exactly where he stops.
 //
 // Quiet, like `.chat-note`: nobody said this, it is the log describing itself.
-.chamber-earlier {
+.convo-earlier {
   display: flex;
   justify-content: center;
   gap: 8px;
@@ -253,15 +253,15 @@
 // it is removed from the flow. Left in the DOM rather than unmounted so the
 // scroll position, and everything already rendered, is still there when he
 // asks for it back.
-.chamber-column:has(.chat-proposal.full) .chamber-log { display: none; }
+.convo-column:has(.chat-proposal.full) .convo-log { display: none; }
 
-// The way back to the newest line, when something landed while the King was
+// The way back to the newest line, when something landed while the user was
 // reading further up. Sticky at the foot of its own scroll container, so it
 // rides over the log wherever he is in it.
 //
 // Shaped like `.chat-note` — a small pill, centred — because it belongs to the
 // log rather than to the chrome around it. Quiet, and deliberately not gold:
-// gold in this chamber means "this is yours to decide", and this decides
+// gold in this conversation means "this is yours to decide", and this decides
 // nothing. It brightens on hover like every other control that sits in the log.
 .log-jump {
   position: sticky;
@@ -295,7 +295,7 @@
 // --- Transcript ------------------------------------------------------------
 //
 // Shared with nothing else now, but the class names are kept as they were so
-// the King/Court distinction reads the same everywhere it ever appeared.
+// the user/Agent distinction reads the same everywhere it ever appeared.
 
 .chat-msg {
   display: flex;
@@ -303,8 +303,8 @@
   font-size: 13px;
   line-height: 1.6;
 
-  // The King's own words read brighter than the court's reply.
-  &.royal {
+  // The user's own words read brighter than the agent's reply.
+  &.is_user {
     .msg-who { color: t.$gold; }
     .msg-body { color: t.$ink; }
   }
@@ -314,7 +314,7 @@
   &.drafting .msg-body { color: t.$ink-faint; font-style: italic; }
   &.failed .msg-body { color: t.$blocked; }
 
-  // Words the King has said that the court has not heard yet. Ghosted like a
+  // Words the user has said that the agent has not heard yet. Ghosted like a
   // draft in flight, because both are provisional -- but this one is his, so it
   // carries the row he will recognise as his own and adds the mark that says
   // why it is dimmed.
@@ -337,7 +337,7 @@
 }
 
 // Taking the words back. Quiet until reached for: it sits in the log, where
-// nothing else is a control, so it must not read as one until the King's cursor
+// nothing else is a control, so it must not read as one until the user's cursor
 // is on it.
 .queued-drop {
   flex-shrink: 0;
@@ -375,7 +375,7 @@
 
 // The deed and its delete button share a row so the cross sits beside the
 // call rather than under it -- the deed itself may open a wide detail pane,
-// and the button must stay where the King's cursor already is.
+// and the button must stay where the user's cursor already is.
 .chat-deed-row {
   display: flex;
   align-items: flex-start;
@@ -385,7 +385,7 @@
 }
 
 // When the line landed. Deliberately the quietest thing in the row: it exists
-// to confirm the order the King is already reading, not to be read itself.
+// to confirm the order the user is already reading, not to be read itself.
 // Tabular figures so the column cannot jitter between rows.
 .msg-at {
   flex-shrink: 0;
@@ -421,13 +421,13 @@
   text-align: center;
 
   &.note-failed { color: t.$failed; border-color: rgba(t.$failed, 0.4); }
-  // A halt the King called is not a failure and must not wear the colour of
+  // A halt the user called is not a failure and must not wear the colour of
   // one: he did this on purpose, and the note is a receipt rather than an
   // alarm. Quieter than a failed call for exactly that reason.
   &.note-stopped { color: t.$ink-dim; border-color: t.$edge-bright; }
   // Where the work is fenced in is reassurance, not an alarm.
   &.note-workspace { font-family: t.$font-mono; }
-  // A conflict is the King's to resolve, so it is louder than a workspace note
+  // A conflict is the user's to resolve, so it is louder than a workspace note
   // and a different colour from a failed model call -- which is nobody's fault
   // and needs only a retry. This one needs a decision.
   &.note-merge {
@@ -455,8 +455,8 @@
   min-width: 0;
   flex: 1;
   color: t.$ink-dim;
-  // The King's own words arrive as he typed them, with real line breaks;
-  // collapsing them would run every paragraph together. The court's reply is
+  // The user's own words arrive as he typed them, with real line breaks;
+  // collapsing them would run every paragraph together. The agent's reply is
   // rendered markdown instead (`.prose` below), where the blocks carry the
   // structure and `pre-wrap` would double every gap.
   white-space: pre-wrap;
@@ -464,16 +464,16 @@
   &.prose { white-space: normal; }
 }
 
-// --- What the court said as it worked ----------------------------------------
+// --- What the agent said as it worked ----------------------------------------
 //
-// The prose that arrived in the same reply as the deeds below it — the court's
+// The prose that arrived in the same reply as the deeds below it — the agent's
 // statement of intent, and usually the most useful line in the round.
 //
 // Not a bubble: nobody was addressed. It is the preamble of an action, so it is
 // drawn as the header of the block it belongs to. Flush left and full width so
 // it reads as belonging *downwards*, with the gap beneath it much smaller than
 // the gap above — which is the whole of what says "this explains what follows"
-// rather than "this is a separate thing the court said".
+// rather than "this is a separate thing the agent said".
 .chat-remark {
   align-self: stretch;
   flex-shrink: 0;
@@ -490,11 +490,11 @@
   line-height: 1.6;
 }
 
-// What the court was thinking on the way to those deeds — folded away until the
-// King asks for it.
+// What the agent was thinking on the way to those deeds — folded away until the
+// user asks for it.
 //
 // Quieter than the remark above it, because it is a lesser thing: a remark is
-// what the court chose to say, and this is what it happened to think. Sharing
+// what the agent chose to say, and this is what it happened to think. Sharing
 // the remark's left rule keeps the whole reply reading as one block; the smaller
 // type and the fainter ink are what rank the two within it.
 .chat-thought {
@@ -536,14 +536,14 @@
   word-break: break-word;
 }
 
-// --- What the court did ------------------------------------------------------
+// --- What the agent did ------------------------------------------------------
 //
-// A tool call is neither counsel nor a notice: it is the court *working*, which
-// is the thing the King most wants to watch. So it gets its own shape — full
+// A tool call is neither counsel nor a notice: it is the agent *working*, which
+// is the thing the user most wants to watch. So it gets its own shape — full
 // width, monospaced, left-aligned like a terminal line rather than centred like
 // a note.
 //
-// Open by default. The King is here to watch the court work, and the output is
+// Open by default. The user is here to watch the agent work, and the output is
 // the work — a column of closed lines makes him click through every one of them
 // to learn what happened. What used to keep them shut was a thousand lines of
 // build log burying the conversation, and that is answered below by capping
@@ -595,7 +595,7 @@
   color: t.$ink-dim;
 }
 
-// The argument, not the tool name, is what tells the King what is happening —
+// The argument, not the tool name, is what tells the user what is happening —
 // so it takes the room and truncates rather than wrapping, keeping every deed
 // one scannable line.
 .deed-gist {
@@ -615,7 +615,7 @@
 // How long the deed took, or has been taking. Tabular numerals so a column of
 // running deeds does not jitter sideways once a second as the digits change —
 // the pulse is the movement worth noticing, and a twitching line beside it is
-// noise the King has to learn to ignore.
+// noise the user has to learn to ignore.
 .deed-took {
   flex-shrink: 0;
   font-variant-numeric: tabular-nums;
@@ -649,7 +649,7 @@
 }
 
 // A call still running is the live one, so it is the only deed that draws the
-// eye. A refusal is the King's to notice; a completed call is history and stays
+// eye. A refusal is the user's to notice; a completed call is history and stays
 // quiet, however much output it produced.
 .chat-deed.deed-running { border-color: rgba(t.$working, 0.45); }
 .chat-deed.deed-refused {
@@ -670,7 +670,7 @@
   pre {
     margin: 0;
     // A row tighter than the 8px it was: every open deed pays this twice, so
-    // the pixels come back across a chamber of them.
+    // the pixels come back across a conversation of them.
     padding: 6px 10px;
     overflow: auto;
     color: t.$ink-faint;
@@ -694,7 +694,7 @@
   color: t.$ink-dim;
 }
 
-// --- What the court saw ------------------------------------------------------
+// --- What the agent saw ------------------------------------------------------
 //
 // A screenshot, rendered under the deed that took it. Not behind the chevron:
 // that governs the text detail, which is usually a wall of output worth hiding.
@@ -717,11 +717,11 @@
   display: block;
   max-width: 100%;
   // Enough that a page capture is still legible, little enough that thirty of
-  // them do not turn the chamber into a scroll marathon. Full size is one
+  // them do not turn the conversation into a scroll marathon. Full size is one
   // click away.
   max-height: 260px;
   // Tall captures are cropped from the top rather than squashed: a page's
-  // header is where the King is looking, and a distorted screenshot is worse
+  // header is where the user is looking, and a distorted screenshot is worse
   // evidence than a cropped one.
   object-fit: cover;
   object-position: top;
@@ -737,15 +737,15 @@
   font-size: 11px;
 }
 
-// --- Errands the court sent --------------------------------------------------
+// --- Subagents the agent sent --------------------------------------------------
 //
-// Rendered as a small roster rather than as a deed line, because the King's
+// Rendered as a small roster rather than as a deed line, because the user's
 // question here is not "what command ran" but "who is out there, and how are
 // they getting on". Each row is a way into that agent's own conversation.
 //
-// Sits between a deed and a question in weight: it is the court working, like a
+// Sits between a deed and a question in weight: it is the agent working, like a
 // deed, but it is also several live things at once and needs the room to say so.
-.chat-errands {
+.chat-subagents {
   align-self: stretch;
   flex-shrink: 0;
   padding: 10px;
@@ -753,12 +753,12 @@
   border-radius: t.$radius;
   background: t.$panel;
 
-  // Errands still out are the live thing in the chamber, so the box draws the
+  // Subagents still out are the live thing in the conversation, so the box draws the
   // eye exactly while that is true — the same rule a running deed follows.
   &.running { border-color: rgba(t.$working, 0.4); }
 }
 
-.errands-head {
+.subagents-head {
   display: flex;
   align-items: center;
   gap: 8px;
@@ -767,18 +767,18 @@
   font-size: 11px;
 }
 
-.errands-mark { opacity: 0.75; }
+.subagents-mark { opacity: 0.75; }
 
-.errand-list {
+.subagent-list {
   margin: 0;
   padding: 0;
   list-style: none;
 }
 
-.errand-row + .errand-row { margin-top: 2px; }
+.subagent-row + .subagent-row { margin-top: 2px; }
 
-.errand-link,
-.errand-row.pending {
+.subagent-link,
+.subagent-row.pending {
   display: flex;
   align-items: center;
   gap: 8px;
@@ -789,15 +789,15 @@
   text-decoration: none;
 }
 
-.errand-link:hover {
+.subagent-link:hover {
   background: rgba(255, 255, 255, 0.04);
 
-  .errand-task { color: t.$ink; }
+  .subagent-task { color: t.$ink; }
 }
 
-.errand-row.pending { opacity: 0.55; }
+.subagent-row.pending { opacity: 0.55; }
 
-.errand-dot {
+.subagent-dot {
   flex-shrink: 0;
   width: 6px;
   height: 6px;
@@ -805,14 +805,14 @@
   background: t.$ink-faint;
 }
 
-// A working errand pulses, for the same reason a running deed does: it is the
+// A working subagent pulses, for the same reason a running deed does: it is the
 // difference between "an agent is out there" and "an agent was out there".
-.errand-dot.status-drafting { animation: deed-pulse 1.4s ease-in-out infinite; }
+.subagent-dot.status-drafting { animation: deed-pulse 1.4s ease-in-out infinite; }
 
-// The task is what identifies an errand — its title is derived from the same
+// The task is what identifies a subagent — its title is derived from the same
 // text — so it takes the room and truncates rather than wrapping, keeping the
 // roster scannable however many were sent.
-.errand-task {
+.subagent-task {
   flex: 1;
   min-width: 0;
   overflow: hidden;
@@ -821,7 +821,7 @@
   color: t.$ink-dim;
 }
 
-.errand-state {
+.subagent-state {
   flex-shrink: 0;
   max-width: 40%;
   overflow: hidden;
@@ -831,24 +831,24 @@
   font-family: t.$font-mono;
 }
 
-// --- Standing inside an errand -----------------------------------------------
+// --- Standing inside a subagent -----------------------------------------------
 //
-// An errand's chamber is the plan chamber, with one thing added: a breadcrumb
+// A subagent's conversation is the plan conversation, with one thing added: a breadcrumb
 // naming the plan that sent it. It goes *in* the header rather than in a strip
 // above it, because "where am I" is the same question the title answers and
-// splitting it across two bands makes the King read two places to get one fact.
+// splitting it across two bands makes the user read two places to get one fact.
 //
 // The header is otherwise untouched — same city, model and workspace beneath
-// the same title. An errand is a conversation like any other; the only thing
+// the same title. A subagent is a conversation like any other; the only thing
 // that differs is whose it is.
-.chamber-header.errand {
-  // A hairline rather than a filled band. The King needs to know he is in an
-  // errand, not to be stopped by it — and a chamber he has deliberately opened
+.convo-header.subagent {
+  // A hairline rather than a filled band. The user needs to know he is in a
+  // subagent, not to be stopped by it — and a conversation he has deliberately opened
   // is not a warning.
   border-bottom-color: rgba(t.$gold, 0.28);
 }
 
-.chamber-crumb {
+.convo-crumb {
   display: flex;
   align-items: baseline;
   gap: 5px;
@@ -864,7 +864,7 @@
 }
 
 // The parent's title is the way back, so it looks like the link it is — and
-// truncates rather than pushing the errand's own title off the row.
+// truncates rather than pushing the subagent's own title off the row.
 .crumb-parent {
   @include m.truncate;
   color: t.$gold-dim;
@@ -875,17 +875,17 @@
 }
 
 // Where the composer would be. Saying it here rather than in the header is
-// deliberate: this is the spot the King looks at when he goes to type, so it is
+// deliberate: this is the spot the user looks at when he goes to type, so it is
 // the spot where "not here, and here is where instead" actually lands.
-.chamber-outcome.errand-outcome {
+.convo-outcome.subagent-outcome {
   color: t.$ink-faint;
   font-size: 11px;
 }
 
-// --- A question the court has stopped to ask ---------------------------------
+// --- A question the agent has stopped to ask ---------------------------------
 //
 // Not a deed line, though it is recorded as one. A deed is something to watch;
-// an unanswered question is something to *do*, and the King's attention is the
+// an unanswered question is something to *do*, and the user's attention is the
 // scarce resource this whole product is about spending well. So it is the one
 // thing in the log that is allowed to be loud.
 //
@@ -896,7 +896,7 @@
   align-self: stretch;
   // This card sits in `.chat-deed-row`, which is a flex *row* — so shrinking is
   // horizontal here, not vertical. It was written as `flex-shrink: 0` back when
-  // the card hung directly off `.chamber-log`, a column, where that meant "keep
+  // the card hung directly off `.convo-log`, a column, where that meant "keep
   // my height". The row inverted the axis without changing the spelling, and
   // the declaration quietly started meaning "be as wide as my longest line" —
   // so one long question sized the card to its own text and dragged the whole
@@ -904,7 +904,7 @@
   //
   // `flex-shrink: 1` rather than `flex: 1` on purpose: both stop the blow-out,
   // but growing as well would push every short question out to the full column
-  // width, and a two-line question does not want a chamber-wide card. This lets
+  // width, and a two-line question does not want a conversation-wide card. This lets
   // a card that fits stay the size it is and only the oversized one come back.
   // `min-width: 0` is what lets it shrink past its content at all.
   flex-shrink: 1;
@@ -934,7 +934,7 @@
 
 .question-mark { opacity: 0.8; }
 
-// "2 of 3". Pushed to the far end of the head, away from the court's name: it
+// "2 of 3". Pushed to the far end of the head, away from the agent's name: it
 // is where he is, not who is speaking.
 .question-step {
   margin-left: auto;
@@ -978,7 +978,7 @@
 }
 
 // Stacked and full width rather than side by side: an option carries a line of
-// explanation, and the King is choosing between meanings, not clicking Yes/No.
+// explanation, and the user is choosing between meanings, not clicking Yes/No.
 .question-option {
   display: flex;
   flex-direction: column;
@@ -997,7 +997,7 @@
   }
 
   // Chosen, and not yet sent. Clicking an option now *selects* rather than
-  // answering, so this state has to be unmistakable — without it the King has
+  // answering, so this state has to be unmistakable — without it the user has
   // no way to tell what he has picked before he presses Submit.
   &.chosen {
     border-color: t.$gold;
@@ -1024,17 +1024,17 @@
   overflow-wrap: anywhere;
 }
 
-// The options are the court's guesses. The King is the one deciding, so he must
+// The options are the agent's guesses. The user is the one deciding, so he must
 // be able to say something that was not on the list — and, now that choosing is
 // separate from sending, to say it *beside* an option rather than instead of it.
 .question-own-words {
   margin-top: 12px;
 
-  .decree-input { width: 100%; }
+  .prompt-input { width: 100%; }
 }
 
 // Back on the left, Submit on the right, and nothing in between — the shape of
-// every wizard the King has ever used. Submit is where Next was, deliberately:
+// every wizard the user has ever used. Submit is where Next was, deliberately:
 // on the last question the same place under his cursor becomes the thing that
 // sends, and the word is the only difference.
 .question-nav {
@@ -1064,7 +1064,7 @@
     color: t.$ink;
   }
 
-  // Nothing chosen yet. Dimmed rather than hidden: the King should be able to
+  // Nothing chosen yet. Dimmed rather than hidden: the user should be able to
   // see what he is working towards, and the title says what is missing.
   &:disabled {
     opacity: 0.4;
@@ -1090,7 +1090,7 @@
 // Outside the log on purpose. An error is not something anybody said, and a
 // drafting failure is already recorded as a note in its proper place in time;
 // this strip is for the request that failed a moment ago.
-.chamber-error {
+.convo-error {
   flex: 0 0 auto;
   padding: 8px 20px;
   background: rgba(t.$failed, 0.08);
@@ -1102,9 +1102,9 @@
 
 // --- Composer --------------------------------------------------------------
 
-.chamber-composer {
+.convo-composer {
   display: flex;
-  // As in the decree bar: the composer grows downward, so its neighbours sit at
+  // As in the prompt bar: the composer grows downward, so its neighbours sit at
   // its base.
   align-items: flex-end;
   gap: 10px;
@@ -1117,13 +1117,13 @@
 // --- Finishing -------------------------------------------------------------
 
 // Closing the plan sits beside sending to it, but reads quieter: it is the
-// rarer act, and the composer is what the King reaches for most.
+// rarer act, and the composer is what the user reaches for most.
 .done-btn {
   display: flex;
   align-items: center;
   gap: 6px;
   flex: 0 0 auto;
-  // Matches .start-btn beside it. That one is royal-button(11px 22px) over a
+  // Matches .start-btn beside it. That one is primary-button(11px 22px) over a
   // borderless gradient; this one carries a 1px border, so it takes 1px less
   // padding on each side to land on the same height.
   padding: 10px 14px;
@@ -1205,19 +1205,19 @@
   line-height: 1.45;
 }
 
-// --- The decree he did not have to type -------------------------------------
+// --- The request he did not have to type -------------------------------------
 //
 // Between the error strip and the composer. Outside the log for the error
 // strip's reason — the log is what was said and done, and this is a decision
 // still to make — and outside the composer row because that row is Send, Stop
 // and Done: a fourth control appearing there would shift the others under the
-// King's cursor.
+// user's cursor.
 //
-// Deliberately not gold. Gold in this chamber means "this is yours to decide",
+// Deliberately not gold. Gold in this conversation means "this is yours to decide",
 // and these decide nothing: they send words he could have typed himself. Same
-// reasoning as `.log-jump`, which is the other control in this chamber that
+// reasoning as `.log-jump`, which is the other control in this conversation that
 // only saves him an action.
-.chamber-nudges {
+.convo-nudges {
   display: flex;
   flex-wrap: wrap;
   gap: 8px;
@@ -1249,8 +1249,8 @@
 }
 
 // A settled plan is a record, not a place to type: this stands where the
-// composer was, so the chamber stops inviting work that can no longer land.
-.chamber-outcome {
+// composer was, so the conversation stops inviting work that can no longer land.
+.convo-outcome {
   display: flex;
   align-items: center;
   gap: 10px;
@@ -1271,7 +1271,7 @@
 
 // --- Nothing there ---------------------------------------------------------
 
-.empty-chamber {
+.empty-convo {
   display: flex;
   flex-direction: column;
   align-items: center;

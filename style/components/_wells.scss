@@ -1,10 +1,10 @@
 // The wells: containers a project or the whole machine shares.
 //
 // Two surfaces, one file, because they draw the same thing at two sizes: the
-// popover behind the ports badge in a chamber (`.wells-list`, a glance), and
+// popover behind the ports badge in a conversation (`.wells-list`, a glance), and
 // the ledger at `/resources` (`.wells-view`, a reading and writing screen).
 // Splitting them would let the same resource look like two different kinds of
-// object depending on where the King happened to see it.
+// object depending on where the user happened to see it.
 
 @use "../abstracts/tokens" as t;
 @use "../abstracts/mixins" as m;
@@ -19,7 +19,7 @@
 
 // Two lines rather than one row: an address is long, an image name is long,
 // and squeezing both onto the same line as the ports would make the one thing
-// the King came here to copy the hardest thing to select.
+// the user came here to copy the hardest thing to select.
 .wells-row {
   display: grid;
   grid-template-columns: auto 1fr;
@@ -37,7 +37,7 @@
   font-weight: 600;
 }
 
-// The one thing worth copying, so it is the one thing in the King's colour.
+// The one thing worth copying, so it is the one thing in the user's colour.
 .wells-address {
   grid-column: 2;
   justify-self: start;
@@ -55,7 +55,7 @@
 .wells-image { grid-column: 1 / -1; }
 
 // Who else is drawing. Marked when it is more than this plan -- that is the
-// fact that changes what the King does next in a shared database.
+// fact that changes what the user does next in a shared database.
 .wells-drawers {
   grid-column: 1 / -1;
   color: t.$working;
@@ -90,31 +90,6 @@
 
   &:hover { color: t.$gold; }
 }
-
-// --- In the rail -------------------------------------------------------------
-
-.rail-resources {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex: 0 0 auto;
-  padding: 7px 10px;
-  border-bottom: 1px solid t.$edge;
-  color: t.$ink-dim;
-  font-size: 12px;
-  text-decoration: none;
-
-  &:hover { background: t.$panel-2; color: t.$ink; }
-
-  // Where you are, not somewhere to go.
-  &.current {
-    background: t.$panel-2;
-    color: t.$gold;
-    box-shadow: inset 2px 0 0 t.$gold;
-  }
-}
-
-.rail-resources-mark { font-size: 13px; }
 
 // --- The ledger --------------------------------------------------------------
 
@@ -224,7 +199,7 @@
   word-break: break-word;
 }
 
-// The path, everywhere it appears. Selectable in one press, because the King's
+// The path, everywhere it appears. Selectable in one press, because the user's
 // next move is to paste it into an editor.
 .wells-path {
   display: inline-block;
@@ -236,7 +211,7 @@
 }
 
 // The two panes: the ledger, and whatever is selected in it. Fixed left and
-// `1fr` right, for `.throne-room`'s reason -- the list supports the detail and
+// `1fr` right, for `.seat-room`'s reason -- the list supports the detail and
 // must not grow into an equal column.
 .wells-panes {
   display: grid;
@@ -302,7 +277,7 @@
 }
 
 // The address an agent uses. Monospace and in the ink the rest of the row is
-// not: it is the one thing on the row the King is scanning for, and the reason
+// not: it is the one thing on the row the user is scanning for, and the reason
 // the screen exists.
 .wells-entry-address {
   grid-column: 1 / -1;
@@ -453,7 +428,7 @@
   }
 }
 
-// Commands the King raises a well with himself, when Kingdom cannot reach the
+// Commands the user raises a well with himself, when Kingdom cannot reach the
 // daemon. Numbered because the order is load-bearing -- the network has to
 // exist before a container can be given an address inside it -- and
 // `user-select: all` because every one of them is here to be copied.
@@ -482,7 +457,7 @@
   }
 }
 
-// What the King will get, said while he is still typing. The counterpart of
+// What the user will get, said while he is still typing. The counterpart of
 // `.well-reach` on the form side, and deliberately the same gold: the thing
 // promised here is the thing printed there.
 .well-outcome {
@@ -552,7 +527,7 @@
 
 .well-narrow { min-width: 0; }
 
-// The one decision the King cannot take back by editing a value: it decides
+// The one decision the user cannot take back by editing a value: it decides
 // which file this is written to, and how far it is shared. So it is two
 // explained cards rather than a dropdown of two words.
 .scope-toggle {
@@ -592,7 +567,7 @@
   line-height: 1.45;
 }
 
-// Exactly what is about to be appended to the file. The King owns that file,
+// Exactly what is about to be appended to the file. The user owns that file,
 // so he sees the text before it goes in rather than after.
 .well-preview {
   margin: 0;

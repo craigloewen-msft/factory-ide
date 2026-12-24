@@ -1,0 +1,509 @@
+// The prompt bar: the composer pinned beneath the map, plus the provider badge
+// and its setup panel.
+//
+// A plan's conversation is no longer here — it has its own conversation — so this is
+// one row and nothing more.
+
+@use "../abstracts/tokens" as t;
+@use "../abstracts/mixins" as m;
+
+.prompt-bar {
+  flex: 0 0 auto;
+  background: t.$panel;
+  border-top: 1px solid t.$edge;
+}
+
+.prompt-row {
+  display: flex;
+  // Bottom, not centre: the composer grows downward as lines are added, and the
+  // buttons should stay level with its last line rather than drift.
+  align-items: flex-end;
+  gap: 10px;
+  padding: 12px 16px;
+}
+
+// Which city the request will be addressed to. Gold while a city is chosen,
+// because that is the one thing that has to be true before Start does anything.
+.prompt-target {
+  @include m.truncate;
+  flex: 0 0 auto;
+  max-width: 180px;
+  font-size: 12px;
+  color: t.$gold-dim;
+
+  &.none { color: t.$ink-faint; }
+}
+
+.prompt-input {
+  @include m.field(11px 14px, 13px);
+  background: t.$deep;
+  // A textarea, not an input: it must sit on the same baseline as the buttons
+  // beside it, take the page's font rather than the UA's monospace default,
+  // and never grow a drag handle -- its height is set from its own contents.
+  font-family: inherit;
+  line-height: 1.4;
+  resize: none;
+  overflow-y: hidden;
+
+  // Sizing the box to its own contents, without JavaScript measuring it.
+  //
+  // The JS path (`autogrow`, `prompt_bar.rs`) has to write `height:auto` and
+  // then read `scroll_height`, and that read forces a synchronous reflow of the
+  // whole document. In a conversation with a long transcript that means laying out
+  // hundreds of entries on *every keystroke* — measured at ~50ms per key on a
+  // 426-entry log, against 0.5ms with the log detached. Where the browser can
+  // size the field itself, no measurement happens and the cost is gone.
+  //
+  // `field-sizing` is not yet everywhere, so `autogrow` remains the fallback and
+  // these two must agree: MAX_PX there is this `max-height`. Past the cap the
+  // box scrolls, which is what `overflow-y: auto` restores after the `hidden`
+  // above — it wins only when this rule applies at all.
+  @supports (field-sizing: content) {
+    field-sizing: content;
+    max-height: 160px;
+    overflow-y: auto;
+  }
+
+  // The composer sits against a darker fill than the opening screen's, where
+  // the UA default placeholder is too dim to read.
+  &::placeholder { color: t.$ink-faint; }
+  &:disabled { opacity: 0.6; }
+}
+
+.start-btn {
+  @include m.primary-button(11px 22px);
+  flex: 0 0 auto;
+
+  &:disabled { opacity: 0.45; }
+}
+
+.prompt-error {
+  margin: 0;
+  padding: 0 16px 12px;
+  color: t.$blocked;
+  font-size: 12px;
+}
+
+// The chip: what the next plan will be drawn with, and the way in to changing
+// it. Reads as information first, control second — the user should be able to
+// see the model without being invited to fiddle with it.
+.model-chip {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 9px 12px;
+  background: transparent;
+  border: none;
+  border-left: 1px solid t.$edge;
+  color: t.$ink-dim;
+  font-size: 11px;
+  font-family: t.$font-mono;
+  white-space: nowrap;
+  cursor: pointer;
+
+  &:hover { background: t.$panel-2; color: t.$ink; }
+}
+
+.chip-chevron { color: t.$ink-faint; }
+
+.model-picker {
+  padding: 12px 16px;
+  border-top: 1px solid t.$edge;
+  background: t.$panel-2;
+}
+
+.picker-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 6px;
+}
+
+.picker-title { font-size: 12px; font-weight: 600; color: t.$ink; }
+
+.picker-close {
+  background: none;
+  border: none;
+  color: t.$ink-faint;
+  cursor: pointer;
+
+  &:hover { color: t.$ink; }
+}
+
+.model-list {
+  list-style: none;
+  margin: 10px 0 0;
+  padding: 0;
+  // The full catalogue runs to dozens; cap the height rather than pushing the
+  // input off the bottom of the bar.
+  max-height: 220px;
+  overflow-y: auto;
+}
+
+.model-row {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  width: 100%;
+  padding: 6px 10px;
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: t.$radius;
+  color: t.$ink-dim;
+  text-align: left;
+  cursor: pointer;
+
+  &:hover { background: t.$deep; color: t.$ink; }
+  &.chosen { border-color: t.$gold-dim; color: t.$ink; }
+}
+
+.model-name { font-size: 12px; }
+.model-api-name {
+  flex: 1;
+  font-size: 11px;
+  font-family: t.$font-mono;
+  color: t.$ink-faint;
+}
+.model-vendor { font-size: 11px; color: t.$ink-faint; }
+.model-window { font-size: 11px; font-family: t.$font-mono; color: t.$ink-faint; }
+
+.picker-more {
+  margin-top: 8px;
+  padding: 0;
+  background: none;
+  border: none;
+  color: t.$gold-dim;
+  font-size: 11px;
+  cursor: pointer;
+
+  &:hover { color: t.$gold; }
+}
+
+.effort-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 12px;
+  padding-top: 10px;
+  border-top: 1px solid t.$edge;
+}
+
+.effort-label { font-size: 11px; color: t.$ink-faint; margin-right: 4px; }
+
+.effort-btn {
+  padding: 3px 9px;
+  background: transparent;
+  border: 1px solid t.$edge;
+  border-radius: t.$radius;
+  color: t.$ink-dim;
+  font-size: 11px;
+  font-family: t.$font-mono;
+  cursor: pointer;
+
+  &:hover { background: t.$deep; color: t.$ink; }
+  &.chosen { border-color: t.$gold-dim; color: t.$gold; }
+}
+
+// Where the next plan will work. Same shape as the model chip — both answer a
+// "what will happen when I press Start?" question — but tinted when isolated,
+// so working directly in a folder is the state that looks different.
+.workspace-chip {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 9px 12px;
+  background: transparent;
+  border: none;
+  border-left: 1px solid t.$edge;
+  color: t.$ink-dim;
+  font-size: 11px;
+  font-family: t.$font-mono;
+  white-space: nowrap;
+  cursor: pointer;
+
+  &:hover { background: t.$panel-2; color: t.$ink; }
+  &.isolated { color: t.$gold-dim; }
+}
+
+.workspace-picker {
+  padding: 12px 16px;
+  border-top: 1px solid t.$edge;
+  background: t.$panel-2;
+}
+
+.workspace-list {
+  list-style: none;
+  margin: 10px 0 0;
+  padding: 0;
+}
+
+// Two lines per option, because the difference between them is a *bargain*
+// (isolation vs. immediacy) and a bare label cannot carry that.
+.workspace-row {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  width: 100%;
+  padding: 8px 10px;
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: t.$radius;
+  color: t.$ink-dim;
+  text-align: left;
+  cursor: pointer;
+
+  &:hover { background: t.$deep; color: t.$ink; }
+  &.chosen { border-color: t.$gold-dim; color: t.$ink; }
+
+  // Refused, with the reason printed under the list: greyed rather than
+  // removed, because an option the user never sees is one he cannot decide he
+  // wants.
+  &:disabled {
+    cursor: default;
+    opacity: 0.45;
+
+    &:hover { background: transparent; color: t.$ink-dim; }
+  }
+}
+
+.workspace-name { font-size: 12px; }
+.workspace-detail { font-size: 11px; color: t.$ink-faint; }
+
+// Quick-add: the folders a sealed plan may see.
+//
+// A checkbox per offer rather than a button, because sharing a folder is a
+// decision worth changing your mind about -- and because a row that could only
+// ever be pressed once left the user with no way to see, let alone clear, what
+// he had already lent out.
+.quick-add {
+  margin: 4px 10px 2px;
+  padding: 8px 10px;
+  border: 1px solid t.$edge;
+  border-radius: t.$radius;
+  background: t.$deep;
+}
+
+.quick-add-head {
+  margin: 0 0 6px;
+  font-size: 11px;
+  line-height: 1.5;
+  color: t.$ink-faint;
+}
+
+.quick-add-empty {
+  margin: 0;
+  font-size: 11px;
+  color: t.$ink-faint;
+}
+
+.quick-add-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+// One offer, and its box. A label rather than a row of controls, so the whole
+// line is the hit area -- these are small targets on a panel the user is
+// passing through, not settling into.
+.mount-row {
+  display: grid;
+  grid-template-columns: auto 1fr auto;
+  gap: 1px 8px;
+  padding: 5px 7px;
+  border: 1px solid transparent;
+  border-radius: t.$radius;
+  color: t.$ink-dim;
+  cursor: pointer;
+
+  &:hover { background: t.$panel-2; color: t.$ink; }
+
+  // Declared by the project rather than by him: shown, because it is part of
+  // what the plan will see, and not this panel's to undo.
+  &.fixed { cursor: default; opacity: 0.6; }
+
+  &:has(.mount-box:disabled) { cursor: default; }
+}
+
+.mount-box {
+  grid-row: 1 / span 2;
+  align-self: center;
+  margin: 0;
+  accent-color: t.$gold;
+  cursor: inherit;
+}
+
+.quick-add-why { grid-column: 2; font-size: 11px; }
+
+.quick-add-paths {
+  grid-column: 2;
+  font-family: t.$font-mono;
+  font-size: 10px;
+  color: t.$ink-faint;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.quick-add-mark {
+  grid-row: 1 / span 2;
+  grid-column: 3;
+  align-self: center;
+  font-size: 10px;
+  font-family: t.$font-mono;
+  color: t.$gold-dim;
+  white-space: nowrap;
+}
+
+// What a sealed plan gets before any box is ticked.
+//
+// Drawn because its absence was read as a lack: the offers below are built from
+// PATH and deliberately skip everything under /usr, so the panel never
+// mentioned /usr/bin and a plan looked as though it had no tools at all.
+// Dimmer than a real row, and with a tick rather than a checkbox, because
+// nothing here is a decision.
+.always-list {
+  margin-bottom: 8px;
+}
+
+.always-row {
+  cursor: default;
+  opacity: 0.55;
+}
+
+.always-mark {
+  grid-row: 1 / span 2;
+  align-self: center;
+  font-size: 10px;
+  color: t.$gold-dim;
+}
+
+// A folder of the user's own naming. Everything above is discovered; this is
+// the one that covers what discovery cannot know about -- a data directory, a
+// sibling checkout, a folder of fixtures.
+.custom-mount {
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px solid t.$edge;
+}
+
+.custom-mount-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.custom-mount-path {
+  flex: 1;
+  min-width: 0;
+  padding: 4px 6px;
+  border: 1px solid t.$edge;
+  border-radius: t.$radius;
+  background: t.$panel-2;
+  color: t.$ink;
+  font-family: t.$font-mono;
+  font-size: 11px;
+
+  &::placeholder { color: t.$ink-faint; }
+  &:focus { outline: none; border-color: t.$gold-dim; }
+}
+
+.custom-mount-rw {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  font-family: t.$font-mono;
+  font-size: 10px;
+  color: t.$ink-faint;
+  cursor: pointer;
+
+  input { accent-color: t.$gold; margin: 0; cursor: pointer; }
+}
+
+.custom-mount-add {
+  padding: 4px 9px;
+  border: 1px solid t.$edge;
+  border-radius: t.$radius;
+  background: t.$panel-2;
+  color: t.$ink-dim;
+  font-size: 11px;
+  cursor: pointer;
+
+  &:hover { background: t.$deep; color: t.$ink; border-color: t.$gold-dim; }
+}
+
+// Sits where a checkbox sits on the rows above, so the two lists line up.
+.custom-mount-drop {
+  grid-row: 1 / span 2;
+  align-self: center;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: t.$ink-faint;
+  font-size: 10px;
+  line-height: 1;
+  cursor: pointer;
+
+  &:hover { color: t.$ink; }
+}
+
+.branch-list {
+  list-style: none;
+  margin: 4px 0 4px 14px;
+  padding: 0 0 0 10px;
+  border-left: 1px solid t.$edge;
+  max-height: 180px;
+  overflow-y: auto;
+}
+
+.branch-row {
+  width: 100%;
+  padding: 4px 8px;
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: t.$radius;
+  color: t.$ink-dim;
+  font-family: t.$font-mono;
+  font-size: 11px;
+  text-align: left;
+  cursor: pointer;
+
+  &:hover { background: t.$deep; color: t.$ink; }
+  &.chosen { border-color: t.$gold-dim; color: t.$gold; }
+}
+
+.branch-empty {
+  padding: 4px 8px;
+  color: t.$ink-faint;
+  font-size: 11px;
+}
+
+// The picker's own explanation of itself: where the catalogue came from, and
+// — when a credential is missing — exactly what to set to lengthen the list.
+.setup-detail { margin: 0; font-size: 12px; color: t.$ink-dim; line-height: 1.5; }
+
+.setup-code {
+  margin: 10px 0 0;
+  padding: 10px 12px;
+  background: t.$deep;
+  border: 1px solid t.$edge;
+  border-radius: t.$radius;
+  color: t.$ink-dim;
+  font-family: t.$font-mono;
+  font-size: 11px;
+  line-height: 1.6;
+  white-space: pre;
+  overflow-x: auto;
+}
+
+.tester-select {
+  flex: 1;
+  padding: 3px 6px;
+  background: t.$deep;
+  border: 1px solid t.$edge;
+  border-radius: t.$radius;
+  color: t.$ink-dim;
+  font-size: 11px;
+  font-family: t.$font-mono;
+}

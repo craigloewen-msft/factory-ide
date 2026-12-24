@@ -1,7 +1,7 @@
 // The diff panel: one changed file, old beside new.
 //
-// Occupies the same column as the spyglass and never at the same time — see
-// `Aside` in `conversation.rs`. It shares `.chamber-aside` with it, which is
+// Occupies the same column as the browser view and never at the same time — see
+// `Aside` in `conversation.rs`. It shares `.convo-aside` with it, which is
 // where the flex sizing and the narrow-screen behaviour live, so the two panels
 // behave identically as *panels* and differ only in what they draw.
 //
@@ -21,8 +21,8 @@
 
 // --- The bar -----------------------------------------------------------------
 //
-// Deliberately the spyglass's bar, in shape and in height: two panels that take
-// the same slot should not present two different chromes for the King to
+// Deliberately the browser view's bar, in shape and in height: two panels that take
+// the same slot should not present two different chromes for the user to
 // re-learn each time he switches.
 
 .diff-bar {
@@ -43,7 +43,7 @@
   color: t.$ink-dim;
   font-family: t.$font-mono;
   // Truncates at the front, so a deep path keeps the file name that identifies
-  // it rather than the `crates/kingdom-app/src/` every file here shares.
+  // it rather than the `crates/factory-app/src/` every file here shares.
   direction: rtl;
   text-align: left;
 }
@@ -69,8 +69,8 @@
 }
 
 // A switch in the bar: wrapping, and focus. The `on` state is gilded because
-// gold in this chamber means "this is yours" — these are the King's own reading
-// preferences rather than anything the court decided.
+// gold in this conversation means "this is yours" — these are the user's own reading
+// preferences rather than anything the agent decided.
 //
 // Shared by all three panels that take this slot, which is the point: the bar
 // is deliberately identical between them, so a control does not move when he
@@ -152,7 +152,7 @@
   // long line the grid grows past the panel and the *new* column starts off
   // screen. Measured at the panel's 640px default on one real line of this
   // repository, the columns resolve to 856.8px each — so the right-hand side
-  // begins at x=857 in a box 640 wide and the King sees only the left. See the
+  // begins at x=857 in a box 640 wide and the user sees only the left. See the
   // module note in `diff_view.rs`.
   display: grid;
   grid-template-columns: repeat(2, minmax(50%, 1fr));
@@ -214,7 +214,7 @@
 // Sticky and `100cqi` for `.diff-composer`'s reason: unwrapped, the grid is as
 // wide as the longest line in the file, so a strip that scrolled with it would
 // carry its own buttons off the right-hand edge exactly when a long line has
-// scrolled the King sideways.
+// scrolled the user sideways.
 .diff-gap-strip {
   position: sticky;
   left: 0;
@@ -238,7 +238,7 @@
   min-width: 0;
   font-size: 10.5px;
   // Never selected with the code, as the line numbers are not: copying a diff
-  // should give the King the lines, not a sentence about the ones it omitted.
+  // should give the user the lines, not a sentence about the ones it omitted.
   user-select: none;
 }
 
@@ -249,7 +249,7 @@
 }
 
 // Shaped like `.diff-chip` in the bar above, because it is the same kind of
-// thing: a quiet control over how much the King is being shown. Gilded on
+// thing: a quiet control over how much the user is being shown. Gilded on
 // hover rather than when "on" — there is no on state, only a press.
 .diff-gap-act {
   padding: 1px 7px;
@@ -335,12 +335,12 @@
   font-family: inherit;
   font-size: 10px;
   text-align: right;
-  // Never selected with the code: copying a diff should give the King the
+  // Never selected with the code: copying a diff should give the user the
   // lines, not the line numbers interleaved through them.
   user-select: none;
   // A button now, because every line takes a note. The pointer is what says so
   // — the *text* deliberately stays unpressable, since selecting a line to copy
-  // it is what the King does most while reading a diff.
+  // it is what the user does most while reading a diff.
   cursor: pointer;
 
   &:hover { color: t.$gold; }
@@ -369,7 +369,7 @@
   padding: 4px 12px 8px 56px;
   background: t.$panel;
   // Prose, not code: the diff's monospace must not be inherited into a textarea
-  // the King writes English in.
+  // the user writes English in.
   font-family: t.$font-sans;
   font-size: 13px;
   // Sticks to the panel's left edge when a long line has scrolled the grid
@@ -394,7 +394,7 @@
 }
 
 // The words that actually differ within a changed line. This is the part a
-// side-by-side view is *for*: a whole line tinted green tells the King the line
+// side-by-side view is *for*: a whole line tinted green tells the user the line
 // changed, and this tells him what changed in it.
 .diff-span.emphasis {
   border-radius: 2px;

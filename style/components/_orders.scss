@@ -1,16 +1,16 @@
-// The standing orders: the assembled system prompt, read from the chamber
+// The standing orders: the assembled system prompt, read from the conversation
 // header.
 //
-// An overlay over the chamber rather than a third column. The spyglass already
+// An overlay over the conversation rather than a third column. The browser view already
 // owns the space beside the transcript, and this is read once and dismissed
 // rather than watched alongside the work — two panels competing for one gap
 // would be a layout problem in service of a glance.
 
 @use "../abstracts/tokens" as t;
 
-// --- The toggle, in the chamber header ---------------------------------------
+// --- The toggle, in the conversation header ---------------------------------------
 //
-// Deliberately identical to `.spyglass-toggle`: they sit next to each other and
+// Deliberately identical to `.browser-toggle`: they sit next to each other and
 // do the same kind of thing — reveal something about this plan that the
 // transcript does not show.
 
@@ -37,7 +37,7 @@
 
 // --- The overlay -------------------------------------------------------------
 //
-// The backdrop covers the conversation column and nothing else, so the spyglass
+// The backdrop covers the conversation column and nothing else, so the browser view
 // beside it keeps painting while the orders are read -- the panel dims the
 // transcript it is about, not the whole screen. That needs the column to be the
 // containing block, which is the one rule here that reaches outside this
@@ -48,7 +48,7 @@
 // backdrop and dismisses the panel, which is what pressing the toggle again
 // would have done anyway.
 
-.chamber-column { position: relative; }
+.convo-column { position: relative; }
 
 .orders-backdrop {
   position: absolute;

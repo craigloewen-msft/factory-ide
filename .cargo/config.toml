@@ -1,7 +1,7 @@
 # One command for the whole native suite.
 #
-# `--no-default-features` is what stops `kingdom-app`'s default `ssr` and the
+# `--no-default-features` is what stops `factory-app`'s default `ssr` and the
 # wasm-only `hydrate` from being resolved together; workspace feature
 # unification then gives every crate the features its tests need.
 [alias]
-test-all = "test --workspace --no-default-features --features kingdom-app/ssr"
+test-all = "test --workspace --no-default-features --features factory-app/ssr"

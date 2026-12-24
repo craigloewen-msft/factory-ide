@@ -6,7 +6,7 @@ IDE). Read this before writing code here. The references behind it live in
 [`docs/factory/`](docs/factory).
 
 > Keep this file well under **64 KB**. `MOST_GUIDANCE` in
-> `crates/kingdom-app/src/llm/system_prompt.rs` discards a guidance file that
+> `crates/factory-app/src/llm/system_prompt.rs` discards a guidance file that
 > does not fit, so an over-long AGENTS.md reaches no model at all.
 
 ## 1. What this product is
@@ -89,9 +89,13 @@ the factory adds):
 | a proving ground (fixture) | `FixtureSpec`, `fixtures.rs` |
 | a language | `Language` |
 
-`Kingdom`, `City` and the `kingdom-*` crate names are historical code names and
-stay until the crate rename (DEV-PLAN M0.7). Do not add new code named for the
-kingdom; do not show the user the words king, court, decree, chamber or realm.
+The crates are `factory-*` as of 1.0 (DEV-PLAN M0.7). `Kingdom` and `City` are
+historical type names that stay: they are in every signature and in the JSON
+the profile keeps, and renaming them buys a reader nothing the table above does
+not. The same goes for the on-disk names (`~/.factory/kingdoms/`, a project's
+`.kingdom/`, the `KINGDOM_*` fallbacks) and for "realm", which is the proving
+grounds' name in code and on disk. Do not add new code named for the kingdom;
+do not show the user the words king, court, decree, chamber, errand or realm.
 
 When you add a concept, name the type for what it is and let the view call it
 what the user calls it. If you find yourself writing a glossary comment to
@@ -102,12 +106,12 @@ explain an identifier, that is the signal you named it for the UI.
 Rust end to end. Axum server, Leptos (WASM) browser UI, one shared domain crate.
 
 ```
-crates/kingdom-core     Domain model. No I/O, no framework deps.
+crates/factory-core     Domain model. No I/O, no framework deps.
                         Compiles to BOTH native and wasm32.
-crates/kingdom-app      Axum server + Leptos UI in one crate, split by
+crates/factory-app      Axum server + Leptos UI in one crate, split by
                         feature flag. Server functions, the agent loop,
                         tools, LLM providers, components.
-crates/kingdom-browser  Headless Chrome over CDP (native only).
+crates/factory-browser  Headless Chrome over CDP (native only).
 style/main.scss         All styling. `style/factory/` holds the shell and
                         the primitives the factory screens share.
 ```
@@ -119,7 +123,7 @@ plan can be given a network or a machine of its own
 project or the user can declare shared resources it reaches
 ([`shared-resources.md`](docs/shared-resources.md)).
 
-**Why one crate builds two targets.** `kingdom-app` compiles twice: natively
+**Why one crate builds two targets.** `factory-app` compiles twice: natively
 with `--features ssr` into the Axum server, and to `wasm32` with
 `--features hydrate` into the browser bundle. A `#[server]` function is a real
 HTTP call on the client and a direct call on the server, from **one** signature
@@ -127,9 +131,9 @@ HTTP call on the client and a direct call on the server, from **one** signature
 field on `City` and both sides fail to compile together, rather than one side
 failing at runtime in front of a user.
 
-**Consequence to respect:** anything in `kingdom-core` must compile to wasm. No
+**Consequence to respect:** anything in `factory-core` must compile to wasm. No
 `tokio`, no `std::fs`, no native-only crates. Server-only code goes in
-`kingdom-app` behind `#[cfg(feature = "ssr")]`.
+`factory-app` behind `#[cfg(feature = "ssr")]`.
 
 **Where state lives.** Everything the factory records about itself is in the
 user's own profile — `~/.factory/`, or wherever `FACTORY_HOME` points — not
@@ -187,11 +191,11 @@ server enforces: any folder outside the sandbox root is refused. Both belong in
 `KINGDOM_*` names and `.kingdom.env` still work.
 
 ```bash
-cargo run -p kingdom-app --bin kingdom-seed -- --list
-cargo run -p kingdom-app --bin kingdom-seed -- kingdom-mirror [--force]
+cargo run -p factory-app --bin factory-seed -- --list
+cargo run -p factory-app --bin factory-seed -- kingdom-mirror [--force]
 ```
 
-To change the fake data, edit `crates/kingdom-core/src/mockdata/fixtures.rs` and
+To change the fake data, edit `crates/factory-core/src/mockdata/fixtures.rs` and
 re-seed with `--force` — an already-standing proving ground is deliberately
 left alone.
 It is plain Rust, so a mistyped fixture fails to compile rather than at seed
@@ -210,7 +214,7 @@ cargo test-all
 ```
 
 That alias (`.cargo/config.toml`) is
-`cargo test --workspace --no-default-features --features kingdom-app/ssr`, and
+`cargo test --workspace --no-default-features --features factory-app/ssr`, and
 it is the *whole* native suite in one invocation: workspace feature unification
 gives every crate the features its tests need, and `--no-default-features`
 keeps the wasm-only `hydrate` out of a native build.
@@ -220,9 +224,9 @@ looks like:
 
 ```bash
 cargo fmt --all
-cargo clippy --workspace --all-targets --no-default-features --features kingdom-app/ssr
-# `kingdom-app` compiles TWICE and no test builds the browser target:
-cargo check -p kingdom-app --target wasm32-unknown-unknown --features hydrate --no-default-features
+cargo clippy --workspace --all-targets --no-default-features --features factory-app/ssr
+# `factory-app` compiles TWICE and no test builds the browser target:
+cargo check -p factory-app --target wasm32-unknown-unknown --features hydrate --no-default-features
 ```
 
 Run build-heavy Cargo commands **one at a time per worktree**. Wait for a
@@ -231,7 +235,7 @@ share a target directory and can block each other. Separate worktrees have
 separate targets and can build in parallel.
 
 No test launches a browser by default, so the suite needs nothing installed. The
-exception is opt-in: `cargo test -p kingdom-browser -- --ignored` launches a
+exception is opt-in: `cargo test -p factory-browser -- --ignored` launches a
 real Chrome. The factory finds Chrome itself at runtime — `PATH`, the usual install
 locations, or a Chromium that Playwright or Puppeteer already downloaded. Set
 `FACTORY_CHROME_EXECUTABLE` only to override a wrong guess.

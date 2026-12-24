@@ -12,8 +12,8 @@
   all pass (AGENTS.md §4). Docs that the step changes are updated in the same
   PR. A test covers every new state transition.
 - **Pure logic goes in core.** The state machine, policy decisions (dispatch,
-  gates, risk, sampling, autonomy) and line parsing live in `kingdom-core` as
-  pure functions, so they're tested without I/O and stay wasm-safe. `kingdom-app`
+  gates, risk, sampling, autonomy) and line parsing live in `factory-core` as
+  pure functions, so they're tested without I/O and stay wasm-safe. `factory-app`
   only does I/O and wiring.
 - **The model is scripted in tests.** Every end-to-end test runs on the mock
   model (`llm/mock.rs`, pinned with `[[scenario:NAME]]`) and a fake `gh`
@@ -28,7 +28,7 @@
 
 | Open question (SPEC §17) | Assumed for now | Cost of changing later |
 |---|---|---|
-| Product name | "Factory" in the UI. Crate and env-var rename (`kingdom-*` → `factory-*`) is **one mechanical step (M0.7) done once you confirm the name** | Low. Isolated to one PR |
+| Product name | "Factory" in the UI. Crate rename (`kingdom-*` → `factory-*`) **done at 1.0 (M0.7)**; env vars read `FACTORY_*` first and `KINGDOM_*` as a fallback | Low. Isolated to one PR |
 | First sources | Manual + GitHub issues + PR review requests (M2) | Low. Sources are a trait |
 | Default autonomy | Bug fix and PR review start at **L2**, Feature at **L1**. Higher levels only by approved promotion | Config only |
 | What needs review | Decided by quality and risk only: line autonomy, risk class, check confidence, audit sampling. **No review-time budget** and no throttling by QC queue size. Every QC packet states why it needs you | Settled |
@@ -57,7 +57,7 @@
      but **not for a verifier that must see what the builder can't** (holdouts)
      or for parallel builders. Those are separate managed runs with their own
      workspace and namespace (M3.2, M5.1).
-2. **The engine is an event-driven supervisor** (`kingdom-app/src/factory/`).
+2. **The engine is an event-driven supervisor** (`factory-app/src/factory/`).
    It listens on the event bus, calls the pure
    `advance(item, event, pipeline, policy) -> Transition` from core, and
    performs the transition's effects (open a run, run a check, wait at a gate,
@@ -101,7 +101,7 @@
    `diff_view`/`review_drawer` become the **Diff** tab. Neither is rewritten.
 
 ```
-kingdom-core/src/
+factory-core/src/
   work.rs        WorkItem, ItemState, TrailEntry, Verdict, Risk, Size
   pipeline.rs    Pipeline, Stage, StageKind, GatePolicy, Autonomy; TOML parsing; built-in lines
   flow.rs        advance() — the state machine; dispatch / gate / sampling / risk policy
@@ -110,9 +110,9 @@ kingdom-core/src/
   lease.rs       Lease, ResourceKey, LeaseMode; pure arbitration         (M3)
   metrics.rs     rollups, control limits, autonomy track record          (M4)
   kaizen.rs      KaizenProposal                                          (M4)
-kingdom-app/src/factory/
+factory-app/src/factory/
   mod.rs  engine.rs  executors.rs  store.rs  sources/  checks.rs  guards.rs  leases.rs  metrics.rs
-kingdom-app/src/components/factory/
+factory-app/src/components/factory/
   shell.rs floor.rs intake.rs order.rs qc.rs andon.rs lines.rs plant.rs metrics.rs standards.rs ledger.rs
 ```
 
@@ -136,8 +136,13 @@ every flow that works today still works.*
 **Demo:** the app opens to the new shell. Plans show by project, the map and
 file tree are gone, and PR review still works from `/pulls`.
 
-**Status:** M0.1–M0.6 done. M0.6 filters on the client: the list server fns
-still return every project, which is cheap at this scale. M0.7 waits on a name.
+**Status:** done. M0.6 filters on the client: the list server fns still return
+every project, which is cheap at this scale. M0.7 landed with 1.0: the crates
+are `factory-core`, `factory-app` and `factory-browser`, the seed binary is
+`factory-seed` and the cargo-leptos site is `factory`. The `Kingdom` and `City`
+types and the on-disk names (`kingdoms/`, `.kingdom/`, `KINGDOM_*`) keep their
+historical names on purpose -- renaming them would need a migration and buy
+nothing.
 
 ---
 
@@ -384,7 +389,7 @@ for Bug fix → L3, a kaizen diff to AGENTS.md from repeated rework notes.
 - a reverted ship that escapes and lowers its line
 - kaizen proposals that change nothing until approved
 
-Pure table tests in `kingdom-core` cover `autonomy`, `metrics`, `kaizen`,
+Pure table tests in `factory-core` cover `autonomy`, `metrics`, `kaizen`,
 `charter` and `pipeline.to_toml`. Every screen was also driven in the
 browser: verdict, escape, metrics, a line edit, a refused raise, and
 acknowledging a demotion. Where it differs from the steps above:
@@ -472,7 +477,7 @@ acknowledging a demotion. Where it differs from the steps above:
 ## 3. Order and dependencies
 
 ```
-M0.1 ─┬─ M0.2 ─ M0.3 ─ M0.4 ─ M0.5 ─ M0.6            (M0.7 whenever the name is settled)
+M0.1 ─┬─ M0.2 ─ M0.3 ─ M0.4 ─ M0.5 ─ M0.6 ─ M0.7
       │
 M1.1 ─ M1.2 ─ M1.3 ─ M1.4 ─┬─ M1.5 ─ M1.6 ─ M1.7 ─ M1.8 ─ M1.9 ─ M1.10 ─┬─ M1.12 ─ M1.13 ─ M1.14 ─ M1.15
                             └─ M1.11 ─────────────────────────────────────┘

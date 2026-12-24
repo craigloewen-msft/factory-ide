@@ -9,18 +9,24 @@ Rust end to end. Axum server, Leptos (WASM) browser UI, one shared domain crate.
 
 ```
 crates/
-  kingdom-core/     Domain model. No I/O, no framework deps. Compiles to
+  factory-core/     Domain model. No I/O, no framework deps. Compiles to
                     BOTH native and wasm32 — keep it that way.
     ids.rs          Newtyped IDs (CityId, PlanId)
-    model.rs        Kingdom, City, Plan, Proposal; Folder/SourceFile/Language
+    model/          The domain model, one file per part, re-exported whole:
+      site.rs       Kingdom (the opened folder), City, Folder/SourceFile/Language
+      workspace.rs  Workspace, Isolation, ports and shared services
+      plan.rs       Plan, Proposal, review notes, subagents
+      transcript.rs Entry, ToolCall, ToolOutcome, Message, Note, Timestamp
+      status.rs     PlanStatus, Attention, Outcome, Disposition
+      catalogue.rs  ModelChoice, ModelEffort, ModelCatalogue
     permissions.rs  Permissions = what a plan may do to the world
-    proposal.rs     Splitting a proposal into the blocks the King annotates,
+    proposal.rs     Splitting a proposal into the blocks the user annotates,
                     and diffing a revision against its predecessor. Shared
                     deliberately: the browser splits to offer a target and the
                     server splits to quote it back, and two answers to "where
                     does a block begin" is how those come to disagree
     pull_request.rs A pull request as listed, the reference a review's
-                    workspace carries, the court's findings and their
+                    workspace carries, the agent's findings and their
                     recommendation, and the review's opening message. Pure
     review.rs       What a plan changed, and how one file differs, as pure
                     data, already paired for a side-by-side view. FileText and
@@ -58,26 +64,36 @@ crates/
     mockdata/       The Proving Grounds: synthetic fixtures, in Rust.
                     fixtures.rs is THE FAKE DATA
 
-  kingdom-app/      Server + UI in one crate, split by feature flag.
+  factory-app/      Server + UI in one crate, split by feature flag.
     main.rs         Axum binary                              (ssr)
                     Also ties the server's lifetime to its parent's: cargo-leptos
                     spawns it into its own process group, so Ctrl+C never reaches
                     it directly and a parent that dies abruptly would otherwise
                     leave it holding the port forever
-    bin/kingdom-seed.rs   Seeds a proving ground             (ssr)
+    bin/factory-seed.rs   Seeds a proving ground             (ssr)
     lib.rs          wasm entry point                         (hydrate)
-    api.rs          #[server] functions — the browser/server bridge, and
-                    nothing else. The kingdom's records live behind `lock`,
-                    `update`, `snapshot` and `remember` here
+    api/            #[server] functions — the browser/server bridge, and
+                    nothing else, split by what they act on and re-exported
+                    whole, so a caller still writes `api::say`:
+      state.rs      The records live behind `lock`, `update`, `snapshot` and
+                    `remember` here                          (ssr)
+      open.rs       Opening a folder or a proving ground; the sandbox
+      plans.rs      Starting a plan and cutting its workspace
+      review.rs     Diffs, branches, pull requests
+      turns.rs      Saying, stopping, drafting, answering a question
+      notes.rs      Approving, setting aside, notes on a proposal or on code
+      finish.rs     Landing or setting aside a plan's work
+      resources.rs  Shared resources and mounts
+      preferences.rs  The user's standing choices, models, briefings
     turn.rs         Taking turns with the model: the agent loop (`converse`),
                     the subagents it sends, and how a turn settles or stops.
-                    Carved out of api.rs because one is a request and the other
+                    Carved out of `api` because one is a request and the other
                     a conversation that outlives the request that started it.
                     Stopping is shared with api::stop_plan through turns.rs
                     rather than by either side reaching into the other   (ssr)
     scan.rs         Filesystem scanning                      (ssr)
     github.rs       Reading open pull requests through `gh`, and filing
-                    the review comments the King picked (post_review,
+                    the review comments the user picked (post_review,
                     event COMMENT, only on his press). Pushing a finished
                     fix is plain git, in worktree::push_fix      (ssr)
     factory/        The engine that moves work items down lines   (ssr)
@@ -111,16 +127,16 @@ crates/
                     factory screens use                  (both targets)
     events.rs       Publishing a plan's changes to its watchers, and a digest
                     of every plan to the rail                 (ssr)
-    watch.rs        The chamber's push socket, and the rail's
-    screencast.rs   The King's live view of a plan's browser  (ssr)
+    watch.rs        The conversation's push socket, and the rail's
+    screencast.rs   The user's live view of a plan's browser  (ssr)
     namespaces/     Namespaces of a plan's own. ssr, Linux only at runtime
       mod.rs        The holder, the registry, and enter_prefix. ONE holder
                     process per plan
       net.rs        slirp4netns, forwards and relays, and a watch on
                     /proc/<holder>/net/tcp for ports the agent opened
       mount.rs      The mount set, a pivot_root into it, a resolver of its own,
-                    and the folders the King allows in
-    terminal.rs     The King's own shell, in a plan's workspace and its
+                    and the folders the user allows in
+    terminal.rs     The user's own shell, in a plan's workspace and its
                     network. One shell per plan, outliving any socket
     artifact.rs     Serving a file a plan's work left behind, from
                     <workspace>/.kingdom/artifacts/ -- kept until the plan is
@@ -136,7 +152,7 @@ crates/
     worktree.rs     Preparing and disposing of a plan's workspace. A plan
                     lands as ONE commit named for the plan, squashed and
                     rebased in its own worktree, then fast-forwarded into the
-                    King's branch -- no merge commit, nothing naming Kingdom.
+                    user's branch -- no merge commit, nothing naming the factory.
                     A fix plan pushes that commit to its pull request  (ssr)
     llm/            Drafting plans with a model              (ssr)
                     mod.rs (Model/Provider traits, Brief, Reply/Answer),
@@ -144,14 +160,14 @@ crates/
                     Phoenix IDE, with permissions LAST), mock.rs (offline),
                     copilot.rs, catalogue.rs, credential.rs
     skills.rs       Finding a project's skills on disk       (ssr)
-    tools/          What the court can do with its own hands (ssr)
+    tools/          What the agent can do with its own hands (ssr)
                     mod.rs (Tool trait, Sandbox = the workspace boundary, the
                     one place Permissions become a list of tools, and
                     child_environment — what a plan's bash/tmux children get
                     beyond what the server inherited: empty for an ordinary
                     project, and for a checkout of this repo FACTORY_MODEL=mock
                     and a FACTORY_HOME inside the workspace, so a rehearsal server
-                    cannot spend the King's credential or write into his
+                    cannot spend the user's credential or write into his
                     profile), think (not offered to a model that reasons
                     natively), read_file, read_image, search, skill,
                     bash, tmux, patch, browser, profile, propose_plan,
@@ -181,8 +197,8 @@ crates/
                     notes.rs the gathered margin, diff.rs a revision against
                     what it revises)
 
-  kingdom-browser/  Headless Chrome over CDP. Native only.
-                    The Tool impls over it live in kingdom-app.
+  factory-browser/  Headless Chrome over CDP. Native only.
+                    The Tool impls over it live in factory-app.
     session.rs      Per-plan Chrome, finding one on the machine, and the
                     operations the tools call. Three things are load-bearing
                     and easy to undo: HOVER_SETTLE, which rests the pointer on
@@ -196,7 +212,7 @@ crates/
                     A session also ends: on the plan settling, after
                     FACTORY_BROWSER_IDLE, and by sweep_orphans at startup for
                     browsers a killed server never closed
-    screencast.rs   CDP screencast, relayed to the spyglass. Paced by holding
+    screencast.rs   CDP screencast, relayed to the browser view. Paced by holding
                     the CDP ack, the only throttle Chrome offers: unpaced it
                     ran at 68fps and doubled the cost of the browser it watched
     profile.rs      Metrics, CPU/trace/coverage, the per-run perf reading
@@ -207,7 +223,7 @@ style/main.scss     All styling
 
 ## Why one crate builds two targets
 
-`kingdom-app` compiles twice: natively with `--features ssr` into the Axum
+`factory-app` compiles twice: natively with `--features ssr` into the Axum
 server, and to `wasm32` with `--features hydrate` into the browser bundle.
 A `#[server]` function is a real HTTP call on the client and a direct call on
 the server, from **one** signature.
@@ -217,23 +233,22 @@ hand-written API client and no schema to keep in sync: change a field on `City`
 and both sides fail to compile together, rather than one side failing at runtime
 in front of a user.
 
-**Consequence to respect:** anything in `kingdom-core` must compile to wasm.
+**Consequence to respect:** anything in `factory-core` must compile to wasm.
 No `tokio`, no `std::fs`, no native-only crates. Server-only code goes in
-`kingdom-app` behind `#[cfg(feature = "ssr")]`.
+`factory-app` behind `#[cfg(feature = "ssr")]`.
 
 ```mermaid
 flowchart TB
   subgraph Browser["Browser — wasm32, feature: hydrate"]
-    Map["/ — the kingdom map + decree bar"]
-    Side["Left rail: Cities / Plans"]
-    Chat["/plan/:id — the plan's chamber"]
+    Floor["/floor, /intake, /qc, /plant, … — the factory screens"]
+    Order["/order/:id — a work order and its conversation"]
   end
   subgraph Server["Axum — native, feature: ssr"]
     SF["server functions"]
-    Scan["Kingdom scanner"]
+    Scan["Project scanner"]
     Store["In-memory state"]
   end
-  Core["kingdom-core — shared domain types"]
+  Core["factory-core — shared domain types"]
   FS[("Your dev folder")]
 
   Browser <-->|"typed calls"| Server
@@ -262,7 +277,7 @@ without an isolation field still deserialize as `Shared`.
 | Its own network | `Isolation::Isolated` | Its own loopback and ports, forwarded back to the host (default) |
 | Own file system | `Isolation::Sealed` | That, plus its own filesystem and process table |
 
-The King chooses on **two tabs** — Network and Files — because those are the two
+The user chooses on **two tabs** — Network and Files — because those are the two
 questions he actually has. The panel is a projection of the one enum rather than
 a second model of it: host/host is `Shared`, own/host is `Isolated`, own/own is
 `Sealed`, and the fourth square does not exist because the holder is one
@@ -289,7 +304,7 @@ in the worst way, attaching the network and silently not the mounts.
 
 ```mermaid
 flowchart LR
-  K["King's browser"] -->|"127.0.0.1:47983"| S["slirp4netns (host)"]
+  K["The user's browser"] -->|"127.0.0.1:47983"| S["slirp4netns (host)"]
   S -->|"tap0 to 10.0.2.100:3000"| A["the agent's dev server"]
   H["Kingdom server"] -->|"add_hostfwd / remove_hostfwd"| S
   H -.->|"polls /proc/holder/net/tcp"| A
@@ -298,7 +313,7 @@ flowchart LR
 Three unprivileged processes per isolated plan: an `unshare` **holder** that
 owns the namespace and keeps it alive between tool calls, **slirp4netns** giving
 it a way out, and `nsenter` putting everything else in. `bash`, `tmux`, Chrome
-and the King's terminal all prepend `namespaces::enter_prefix`, which is **empty
+and the user's terminal all prepend `namespaces::enter_prefix`, which is **empty
 for a shared-network plan** — that emptiness is what makes the shared path
 behave exactly as it did before this existed.
 
@@ -316,7 +331,7 @@ Six things learned by running it:
   calls `namespaces::ensure` before reading the prefix, and `reclaim_previous`
   kills what the last server left — identified by namespace and command line,
   never by pid alone. Skipping that `ensure` in `terminal.rs` was a real bug:
-  the King got a shell on his *own* network while the header said otherwise.
+  the user got a shell on his *own* network while the header said otherwise.
   Nothing here may fall back to the host network silently. A second version of
   the same trap hit **tmux**, whose socket is named from the plan id and is
   found again after a restart regardless — so `ensure_server` compares the
@@ -333,7 +348,7 @@ Six things learned by running it:
   which inside a fresh namespace it always is — pinning one orphaned namespace
   with no holder, slirp or relay left. `net::sweep` therefore kills every pid
   whose `/proc/<pid>/ns/net` matches, and is bounded by two rules: it refuses
-  to sweep the server's *own* network (where that set is the King's whole
+  to sweep the server's *own* network (where that set is the user's whole
   session), and it runs while the holder still pins the namespace, so the
   inode cannot be recycled mid-scan.
 - **The browser's two wrappers nest; they do not compete.** CPU confinement
@@ -344,12 +359,12 @@ Six things learned by running it:
   more since WebGL became the default.
 
 **An isolated plan cannot reach the host's loopback**, by design: slirp4netns
-runs with `--disable-host-loopback`, so the King's own `127.0.0.1:3000` answers
+runs with `--disable-host-loopback`, so the user's own `127.0.0.1:3000` answers
 nothing from inside. That is the collision being prevented, with one surprising
 consequence: such a plan cannot browse the factory's own server.
 
 **It is not a security boundary.** A process in the namespace still has the
-whole filesystem and the King's uid. It cannot take another plan's port; it can
+whole filesystem and the user's uid. It cannot take another plan's port; it can
 still delete his home directory. The same admission `Sandbox::root` makes about
 paths: a limit people can see beats a guarantee that does not hold.
 
@@ -361,7 +376,7 @@ build.
 ### What a sealed plan can see
 
 Its workspace and its project's `.git` (writable), a read-only `/usr` and
-`/etc`, a private `/tmp`, a fresh `/proc` — and whatever folders the King has
+`/etc`, a private `/tmp`, a fresh `/proc` — and whatever folders the user has
 allowed in, declared as `[[mount]]` blocks in the same manifests that declare
 shared services. [`shared-resources.md`](shared-resources.md) has the format.
 
@@ -457,25 +472,25 @@ One of them needs the server binary built first, because the helper below *is*
 that binary and `current_exe` under the test harness is the harness:
 
 ```bash
-cargo build -p kingdom-app --bin kingdom-app --no-default-features --features ssr
-FACTORY_HELPER_BINARY=target/debug/kingdom-app \
+cargo build -p factory-app --bin factory-app --no-default-features --features ssr
+FACTORY_HELPER_BINARY=target/debug/factory-app \
   cargo test-all -- --ignored a_symlink_out_of_the_workspace_is_not_followed
 ```
 
 ### The file tools run inside the plan, not beside it
 
-`bash`, `tmux` and the King's terminal enter the namespace through `nsenter`.
+`bash`, `tmux` and the user's terminal enter the namespace through `nsenter`.
 The tools that take a *path* — `read_file`, `patch`, `search`, `read_image` —
-did not: they ran in the server process, on the King's own filesystem, held
+did not: they ran in the server process, on the user's own filesystem, held
 inside the workspace by the string comparison in `tools::Sandbox::resolve`.
 
-That is the honest boundary for a plan working on the King's machine, and it is
+That is the honest boundary for a plan working on the user's machine, and it is
 what `Sandbox::root` has always admitted to. For a **sealed** plan it was a
 promise the mechanism could not keep, and one measurement shows why — a symlink
 at `<workspace>/innocent.txt` pointing outside:
 
 ```text
-  host-side std::fs::read : Ok("the King's private key\n")
+  host-side std::fs::read : Ok("the user's private key\n")
   inside the namespace    : No such file or directory
 ```
 
@@ -503,7 +518,7 @@ second shape to keep in step. Four things this pays for:
   thing clipboards exist for — moving code between two files — would paste
   nothing.
 - **A helper that cannot be reached is a refusal, never a fall-back.** Running
-  on the King's filesystem after he asked for a machine of its own is the
+  on the user's filesystem after he asked for a machine of its own is the
   outcome the feature exists to prevent, and it is the same rule `bash` and
   `terminal.rs` already apply to a network they cannot enter.
 
@@ -517,7 +532,7 @@ over a port; this is for the resources that are meant to be **shared**. A
 project's database is not a collision to prevent — it is a common good every
 agent must reach, started once and stopped once.
 
-Shown to the King as **the well**; a shared service in code. What he can do and
+Shown to the user as **the well**; a shared service in code. What he can do and
 every field of a manifest is in
 [`shared-resources.md`](shared-resources.md); what follows is the mechanism.
 
@@ -549,7 +564,7 @@ file the declaration lives in:
 | Level | File | Reached by | Registry key |
 |---|---|---|---|
 | a project | `<city>/.kingdom/services.toml`, committed | plans on that project | the city's key |
-| the King's machine | `$FACTORY_HOME/services.toml`, never committed | plans on **every** project | `host` |
+| the user's machine | `$FACTORY_HOME/services.toml`, never committed | plans on **every** project | `host` |
 
 Everything downstream is a function of that key — the network `kingdom-<key>`,
 the container `kingdom-<key>-<name>`, the `/24` hashed from it, the reference
@@ -572,7 +587,7 @@ flowchart LR
   P1 --> W
   P2 --> W
   P5 --> W
-  K["King's machine"] -->|"direct, via the bridge route"| W
+  K["user's machine"] -->|"direct, via the bridge route"| W
   K -->|"slirp forwards"| Plans
 ```
 
@@ -607,10 +622,10 @@ Seven things worth knowing:
 - **An isolated plan is given `localhost`, not the IP** — `open_wells` stands a
   relay on `127.0.0.1:<port>` *inside that plan's namespace*. A plan on the
   machine's network keeps the IP, because binding its `127.0.0.1` would take the
-  King's real port. Matched by **container**, not port number: two resources can
+  user's real port. Matched by **container**, not port number: two resources can
   want `:6379`, only one gets the loopback, and the other must not be sent into
   the first one's data.
-- **A well's port is never forwarded back to the King.** Its relay listens
+- **A well's port is never forwarded back to the user.** Its relay listens
   inside the namespace, so `forwardable` drops it, or the ports badge would
   offer him a MongoDB socket to open in a browser tab.
 - **Reference counted by plan id, not by an integer.** A plan closed twice
@@ -621,7 +636,7 @@ Seven things worth knowing:
   kept.
 
 **The host needs nothing built.** `docker network create --subnet` installs a
-host route via its own `br-*` interface, so the King can open the address
+host route via its own `br-*` interface, so the user can open the address
 directly. An in-process TCP proxy was drafted for this and deleted: it re-solved
 a problem the kernel had already solved.
 
@@ -638,14 +653,14 @@ tested with sized filler.
 
 ## Where state lives
 
-Everything Kingdom records about itself lives in the King's own profile —
+Everything Kingdom records about itself lives in the user's own profile —
 `~/.factory/`, or wherever `FACTORY_HOME` points — rather than inside the folder
 he opened:
 
 ```
 ~/.factory/
   settings.json                  durable IDE settings: last kingdom, model, effort, project filter
-  services.toml                  shared resources the King keeps for every project
+  services.toml                  shared resources the user keeps for every project
   sources.toml                   where requests come from, and the triage model
   kingdoms/<key>/
     kingdom.json                 which root this folder is for
@@ -661,7 +676,7 @@ he opened:
 ```
 
 `services.toml` sits at the top rather than under `kingdoms/<key>/` because a
-host well is offered to every kingdom the King opens — that is the whole
+host well is offered to every kingdom the user opens — that is the whole
 difference between it and a project's own. It also means a plan rehearsing
 Kingdom itself declares and sees its own, since `tools::child_environment`
 points such a plan at a `FACTORY_HOME` inside its workspace.

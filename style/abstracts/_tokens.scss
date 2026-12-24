@@ -51,7 +51,7 @@ $palette: (
   "cyan":        #3fd0d4,
 
   // Plan status. These must stay in step with `PlanStatus::color` in
-  // kingdom-core, which returns the same hexes to SVG attributes the browser
+  // factory-core, which returns the same hexes to SVG attributes the browser
   // paints directly.
   "working":     #22c55e,
   "review":      #eab308,
@@ -61,7 +61,7 @@ $palette: (
   "merged":      #38bdf8,
 
   // The stage an agent is at, which is NOT a `PlanStatus` and has no
-  // counterpart in `PlanStatus::color` -- see `Permissions` in kingdom-core.
+  // counterpart in `PlanStatus::color` -- see `Permissions` in factory-core.
   // An agent still reading the code to draw a plan up and one changing files
   // under an accepted plan are both `Drafting`, so without a second colour the
   // rail paints them identically. Teal against the working green: green keeps
@@ -112,11 +112,11 @@ $statuses: (
   "merged":   $merged,
   "archived": $idle,
 
-  // Not a `PlanStatus` either -- see `Permissions::css_suffix` in kingdom-core.
+  // Not a `PlanStatus` either -- see `Permissions::css_suffix` in factory-core.
   // These are what a *live* plan is actually badged with, because "Drafting" is
-  // true of an agent exploring and an agent working alike and so tells the King
+  // true of an agent exploring and an agent working alike and so tells the user
   // nothing. `drafting` above stays: `PlanStatus::css_suffix` still emits it,
-  // and the errand dots in the chamber still read it.
+  // and the subagent dots in the conversation still read it.
   "exploring": $exploring,
   // A review reads and runs and never touches, which is exploring's stance
   // pointed at somebody else's work -- so it shares the teal.
@@ -130,11 +130,11 @@ $statuses: (
   "surveying": $working,
   "verifying": $exploring,
 
-  // Not a `PlanStatus` — see `Attention` in kingdom-core. A plan that has
+  // Not a `PlanStatus` — see `Attention` in factory-core. A plan that has
   // stopped to ask something is still `Drafting`, so without an entry of its own
-  // it would be painted the working green while it sits blocked on the King.
-  // Gold because that is already the question's colour in the chamber, and
-  // because gold is the King's own: it means *your* move.
+  // it would be painted the working green while it sits blocked on the user.
+  // Gold because that is already the question's colour in the conversation, and
+  // because gold is the user's own: it means *your* move.
   "asking":   $gold,
 );
 

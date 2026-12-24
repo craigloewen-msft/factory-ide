@@ -7,7 +7,7 @@
 //   abstracts/  tokens and mixins — emit no CSS on their own
 //   base/       document-level defaults
 //   factory/    the shell, the floor, the andon and the primitives the factory screens share
-//   components/ one file per component module in kingdom-app
+//   components/ one file per component module in factory-app
 //   status      state colours shared by more than one component
 //
 // Order matters: later rules win ties, so the cascade runs
@@ -22,14 +22,14 @@
 @use "factory/andon";
 @use "factory/measure";
 
-@use "components/choose-kingdom";
+@use "components/open-folder";
 @use "components/review";
-@use "components/decree-bar";
+@use "components/prompt-bar";
 @use "components/conversation";
 @use "components/proposal";
 @use "components/notes";
 @use "components/prose";
-@use "components/spyglass";
+@use "components/browser-pane";
 @use "components/diff";
 @use "components/orders";
 @use "components/terminal";
@@ -39,7 +39,7 @@
 @use "status";
 @use "base/scrollbars";
 
-// The pull request's own thread, under the court's findings.
+// The pull request's own thread, under the agent's findings.
 .report-thread {
   margin: 0.6rem 0;
   border-top: 1px solid rgba(127, 127, 127, 0.25);

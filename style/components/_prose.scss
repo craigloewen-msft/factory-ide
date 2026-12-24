@@ -1,6 +1,6 @@
-// Rendered markdown — what the court wrote, as the King reads it.
+// Rendered markdown — what the agent wrote, as the user reads it.
 //
-// Used by `components/markdown.rs` for a proposal's body and the court's own
+// Used by `components/markdown.rs` for a proposal's body and the agent's own
 // messages. The brief is restraint: this sits *inside* a chat column, so a
 // heading that behaves like a document heading would shout over the
 // conversation around it. Headings here are barely larger than body text and
@@ -108,8 +108,8 @@
     margin: 0 0 0.85em;
     border-collapse: collapse;
     // A table wider than the column scrolls the whole block rather than
-    // stretching the chamber, which would move the conversation under the
-    // King's eye.
+    // stretching the conversation, which would move the conversation under the
+    // user's eye.
     display: block;
     max-width: 100%;
     overflow-x: auto;
@@ -151,7 +151,7 @@
 }
 
 // A diagram mermaid could not parse keeps its source, and says so quietly. The
-// King should still be able to read what the court meant -- an empty box would
+// user should still be able to read what the agent meant -- an empty box would
 // hide it, and mermaid's own red error card would hide it louder.
 .prose pre.mermaid.mermaid-failed {
   border-color: rgba(t.$failed, 0.5);

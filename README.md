@@ -8,13 +8,12 @@ quality control.**
 [![Rust](https://img.shields.io/badge/Rust-1.97-000?logo=rust)](rust-toolchain.toml)
 [![Leptos](https://img.shields.io/badge/UI-Leptos%20%2F%20WASM-ef3939)](https://leptos.dev)
 [![License](https://img.shields.io/badge/license-MIT-blue)](Cargo.toml)
-![Status](https://img.shields.io/badge/status-early-orange)
+![Version](https://img.shields.io/badge/version-1.0-green)
 
 </div>
 
-> Formerly **Kingdom IDE**. The pivot is under way; see
-> [`docs/factory/`](docs/factory) for the research, the spec, the UI mocks and
-> the dev plan.
+> Formerly **Kingdom IDE**. The research, the spec, the UI mocks and the dev
+> plan behind the factory are in [`docs/factory/`](docs/factory).
 
 ## What it is
 
@@ -68,12 +67,12 @@ FACTORY_REALM=kingdom-mirror FACTORY_SANDBOX=1 cargo leptos watch
 
 - `FACTORY_SANDBOX=1` — refuse any folder outside the proving grounds.
 - `FACTORY_REALM=<name>` — open that proving ground at startup.
-- `cargo run -p kingdom-app --bin kingdom-seed -- --list` — seed them by hand.
+- `cargo run -p factory-app --bin factory-seed -- --list` — seed them by hand.
 
 Every `FACTORY_*` setting still reads its older `KINGDOM_*` name, and the
 profile moves from `~/.kingdom` to `~/.factory` on first start.
 
-The fixtures are plain Rust in `crates/kingdom-core/src/mockdata/fixtures.rs`;
+The fixtures are plain Rust in `crates/factory-core/src/mockdata/fixtures.rs`;
 edit and re-seed with `--force`.
 
 ### Add a Windows project from WSL
@@ -92,9 +91,9 @@ are disabled in proving grounds and sandbox mode.
 ## Project layout
 
 ```
-crates/kingdom-core      Domain model. No I/O — compiles to native and wasm32.
-crates/kingdom-app       Axum server + Leptos UI, split by feature flag.
-crates/kingdom-browser   Headless Chrome over CDP (native only).
+crates/factory-core      Domain model. No I/O — compiles to native and wasm32.
+crates/factory-app       Axum server + Leptos UI, split by feature flag.
+crates/factory-browser   Headless Chrome over CDP (native only).
 style/main.scss          All styling.
 ```
 
@@ -103,8 +102,8 @@ style/main.scss          All styling.
 ```bash
 cargo test-all           # the whole native suite
 cargo fmt --all
-cargo clippy --workspace --all-targets --no-default-features --features kingdom-app/ssr
-cargo check -p kingdom-app --target wasm32-unknown-unknown --features hydrate --no-default-features
+cargo clippy --workspace --all-targets --no-default-features --features factory-app/ssr
+cargo check -p factory-app --target wasm32-unknown-unknown --features hydrate --no-default-features
 ```
 
 ## Documentation

@@ -5,7 +5,7 @@
   .seg .btn.on, .btn.sm.on { border-color: var(--amber); color: var(--amber); background: var(--amber-soft); }
   .t td.no, .no { color: var(--red); }
   .grow { flex: 1; }
-  input.grow, .line-settings input, .line-settings select, .project-pick select, .raw-line textarea {
+  input.grow, .line-settings input, .line-settings select, .raw-line textarea {
     font: inherit;
     color: var(--text);
     background: var(--panel-2, var(--panel));
@@ -14,8 +14,6 @@
     padding: 5px 8px;
   }
   h2.section { margin: 22px 0 10px; }
-  .section-head { margin-top: 8px; align-items: center; }
-  .section-head h2.section { margin: 14px 0 10px; }
   pre { white-space: pre-wrap; word-break: break-word; font-family: var(--mono); font-size: 12px; margin: 6px 0; color: var(--muted); }
   details summary { cursor: pointer; color: var(--muted); padding: 3px 0; }
 
@@ -36,13 +34,7 @@
   .ledger-table tr.escaped td:first-child { box-shadow: inset 3px 0 0 var(--red); }
   .ledger-table tr.escape-form td { background: var(--red-soft); }
 
-  .recipe-steps { margin: 6px 0 0; padding-left: 20px; display: flex; flex-direction: column; gap: 14px; }
-  .recipe-steps .bar { margin: 6px 0; }
-  .recipe .side { display: flex; flex-direction: column; gap: 14px; }
-  .recipe .side .card + .card { margin-top: 0; }
-  .recipe pre { max-height: 320px; overflow-y: auto; }
   .chip { font-family: var(--mono); font-size: 11px; padding: 1px 6px; border-radius: 4px; background: var(--panel-3); }
-  tr.guidance-body td { padding-top: 0; }
 
   // ---------- QC ----------
   .why-needed ul { margin: 4px 0 0; padding-left: 18px; }
@@ -153,8 +145,6 @@
   }
 
   h3 { font-size: 12px; color: var(--muted); text-transform: uppercase; letter-spacing: .04em; margin: 16px 0 8px; }
-  .card-head { align-items: flex-start; gap: 12px; flex-wrap: wrap; }
-  .card-head .right { margin-left: auto; }
 
   .gate-head { display: flex; gap: 20px; align-items: center; margin: 8px 0; }
   .donut { width: 132px; height: 132px; flex: none; }
@@ -172,8 +162,6 @@
 
   .stack { display: flex; height: 12px; border-radius: 6px; overflow: hidden; background: var(--panel-3); flex: none; }
   .stack i { display: block; height: 100%; background: var(--tone); }
-  .split-row { display: grid; grid-template-columns: 120px 1fr 28px; gap: 8px; align-items: center; margin: 5px 0; }
-  .split-row .mono { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
   .ranks { display: flex; flex-direction: column; gap: 4px; margin-top: 10px; }
   .rank > summary {
@@ -211,10 +199,8 @@
     .dash-filters { display: grid; grid-template-columns: 1fr 1fr; }
     .gate-head { flex-direction: column; align-items: stretch; }
     .donut { align-self: center; }
-    .split-row { grid-template-columns: 90px 1fr 24px; }
     .rank > summary { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
     .rank-value { grid-column: 1 / -1; text-align: left; }
-    .card-head .right { margin-left: 0; flex-wrap: wrap; }
     .tools-table { display: block; overflow-x: auto; }
   }
 }

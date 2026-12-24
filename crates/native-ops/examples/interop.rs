@@ -389,7 +389,7 @@ fn operation(root: &Path, git: &Path, line: &str, project: bool) -> io::Result<(
         }
         "build" => json!(cargo(&["test", "--lib"]).contains("1 passed")),
         "core-tests" if project => {
-            let mut args = vec!["test", "--lib", "--locked", "-p", "kingdom-core"];
+            let mut args = vec!["test", "--lib", "--locked", "-p", "factory-core"];
             if cfg!(windows) {
                 args.insert(0, "+stable");
             }

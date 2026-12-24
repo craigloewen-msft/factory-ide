@@ -1,19 +1,19 @@
-// The plan put to the King: reading it, writing in its margin, and reading a
+// The plan put to the user: reading it, writing in its margin, and reading a
 // revision against the version he annotated.
 //
 // One file per component module, as `main.scss` promises — these rules moved
 // here verbatim from `_conversation.scss` when `components/proposal/` was split
 // out of `conversation.rs`. The one proposal rule left behind there is the
-// `:has(.chat-proposal.full)` on `.chamber-log`, because that is a rule about
-// the *chamber's* layout rather than about the card.
+// `:has(.chat-proposal.full)` on `.convo-log`, because that is a rule about
+// the *conversation's* layout rather than about the card.
 
 @use "../abstracts/tokens" as t;
 @use "../abstracts/mixins" as m;
 
-// --- The plan put to the King ----------------------------------------------
+// --- The plan put to the user ----------------------------------------------
 //
-// The loudest thing in the chamber, and it has earned it: this is the one
-// moment where the King's judgement is the only thing standing between an
+// The loudest thing in the conversation, and it has earned it: this is the one
+// moment where the user's judgement is the only thing standing between an
 // agent and his files. It borrows `.chat-question`'s gold entirely -- that
 // colour already means "this is yours to decide" here -- and differs by
 // sitting outside the log, above the composer, rather than inline.
@@ -24,7 +24,7 @@
 //
 // And when it stands, it stands alone. `.full` gives the card the whole column
 // and takes the log out of the flow entirely (the `:has` above) -- a proposal
-// is the King's one job at that moment, and half a screen of scrollback beside
+// is the user's one job at that moment, and half a screen of scrollback beside
 // it is half his attention spent reading what has already happened. He can put
 // the log back with the one button in the card's head; the composer stays, so
 // "say what you would change" is still the third option it claims to be.
@@ -177,7 +177,7 @@
 
 // Names the third option, which is not a button: typing. Without this the card
 // reads as a binary, and "say what you would change" is the most useful thing
-// the King can usually do.
+// the user can usually do.
 .proposal-hint {
   color: t.$ink-faint;
   font-size: 11px;
@@ -186,14 +186,14 @@
 
 // --- Writing in the margin --------------------------------------------------
 //
-// The King's half of the review. Until this existed the only way to answer a
-// plan was to type a paragraph into the composer and hope the court worked out
+// The user's half of the review. Until this existed the only way to answer a
+// plan was to type a paragraph into the composer and hope the agent worked out
 // which sentence was meant; a note carries its own target, so it cannot be
 // misread.
 //
 // The pencil is in the gutter rather than on the prose. Making the text itself
 // clickable would take selecting a sentence to copy it — which is most of what
-// the King does while reading a plan — and turn it into opening a box he did
+// the user does while reading a plan — and turn it into opening a box he did
 // not ask for.
 .proposal-body.annotatable {
   // The blocks carry their own spacing, so the wrapper stops setting the line
@@ -217,7 +217,7 @@
     .block-annotate { opacity: 1; }
   }
 
-  // Marked while its note is being written, so the King can see which block he
+  // Marked while its note is being written, so the user can see which block he
   // is talking about once the composer has pushed it up the page.
   &.writing {
     background: rgba(t.$gold, 0.07);
@@ -272,7 +272,7 @@
 
 // --- The gathered margin ----------------------------------------------------
 //
-// Between the plan and the two decisions, because that is the order the King
+// Between the plan and the two decisions, because that is the order the user
 // works in: read, object, then decide. Drawn only when there is something in
 // it — an empty list beside a dead "send" button would be a standing invitation
 // to press something that does nothing.
@@ -311,7 +311,7 @@
 // without ever saying what. See `components/proposal/diff.rs`.
 //
 // It shares `.proposal-body`'s frame — same cap, same scrolling — so switching
-// between the two readings does not resize the card under the King's cursor.
+// between the two readings does not resize the card under the user's cursor.
 .proposal-diff {
   flex: 1;
   min-height: 0;
@@ -382,7 +382,7 @@
 }
 
 // Said in a sentence rather than drawn as forty identical lines, which would
-// leave the King hunting for a difference that is not there.
+// leave the user hunting for a difference that is not there.
 .diff-unchanged {
   margin: 0;
   padding: 12px;

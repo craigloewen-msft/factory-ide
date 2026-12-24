@@ -1,6 +1,6 @@
 # The agent loop
 
-How a plan runs from decree to approval, and the failures the loop has been
+How a plan runs from request to approval, and the failures the loop has been
 taught to survive. Companion to [`AGENTS.md`](../AGENTS.md).
 
 ## How a plan runs
@@ -9,7 +9,7 @@ A prompt opens a plan under `Permissions::Propose`: the model may read, search
 and run commands, and gets `patch` scoped to a single draft file — it cannot
 change the project. It writes the plan to `.kingdom/draft.md` as it works, then
 calls `propose_plan` with that path, which ends the turn and parks the plan in
-`AwaitingReview` with a `Proposal` standing on it. The King either sends notes
+`AwaitingReview` with a `Proposal` standing on it. The user either sends notes
 back — ordinary `say` + `draft_plan` — or presses **Start with this**
 (`approve_plan`): permissions widen to `Full` and the same conversation carries
 on with tools it did not have.
@@ -21,7 +21,7 @@ read and run anything, drive a browser, write only `.kingdom/draft.md`. It
 holds `submit_review` where a proposing plan holds `propose_plan`; that call
 ends the turn the same way and records a `PullRequestReview` on the plan rather
 than a `Proposal`. There is no approval behind it — `Review` never widens — and
-the King's follow-ups are ordinary `say` turns that the court answers by
+the user's follow-ups are ordinary `say` turns that the agent answers by
 revising and re-submitting. Done offers only **Close the review**
 (`worktree::close_review`); `worktree::merge` refuses a review outright.
 Nothing reaches GitHub: the server only reads through `gh`, and the plan's own
@@ -32,8 +32,8 @@ calls `api::begin_fix`, which opens an ordinary `Propose` plan on the pull
 request's own branch (`WorkspaceMode::PullRequestFix`). It **inherits the
 review's conversation** (`Plan::opened_from_review`): every message and tool
 call is copied in order, then a `NoteKind::Carried` note marks the seam, then
-the directive (`pull_request::fix_prompt`) is added as the King's next
-message. Without the history, the court read the whole pull request a second
+the directive (`pull_request::fix_prompt`) is added as the user's next
+message. Without the history, the agent read the whole pull request a second
 time to learn what it had just reported. The directive still quotes the final
 findings, because the history holds every draft of them. It also says that
 the working directory changed and, if the pull request moved since the review,
@@ -50,11 +50,11 @@ What is *not* carried, and why:
 
 Anything that asks whether *this* plan's model has started reads
 `Plan::own_transcript`, the part after the seam. Counting the carried deeds
-would stop the chamber from ever starting the fix's first turn. A review
+would stop the conversation from ever starting the fix's first turn. A review
 mid-turn is refused before a worktree is cut.
 
 It is still a second plan because the review's checkout refuses pushes and
-`Review` never widens. It proposes, the King approves, it works, and its Done
+`Review` never widens. It proposes, the user approves, it works, and its Done
 offers **Push to #N** instead of a local merge: `worktree::push_fix` squashes
 the work into one commit, replays it onto the pull request's current tip and
 pushes it, never forced. A refusal for want of permission is said plainly. A
@@ -79,7 +79,7 @@ browser (a note typed and not sent must survive a reload) and are excluded from
 `Plan::turns`, so half-written second thoughts never reach a model;
 `ProposalNote` carries the annotated **text** beside the line number, because a
 line is a reference into a document about to be replaced; and `send_notes`
-reuses `receive`, so notes sent into a working chamber queue and are heard at
+reuses `receive`, so notes sent into a working conversation queue and are heard at
 the next round boundary with no second code path.
 
 **The draft is the mechanism, not a formality.** A scoped `patch`
@@ -94,15 +94,15 @@ further — and looking always won.
 **The plan is one document, filed when the worktree goes.** The draft lives at
 `.kingdom/draft.md` inside the worktree, which is excluded from the repository
 and deleted with the checkout. So `store::file_plan` copies it out to
-`plans/<plan-id>--<slug>.md` in the King's profile: at approval, and again at
+`plans/<plan-id>--<slug>.md` in the user's profile: at approval, and again at
 merge or archive for a plan never approved. The id makes the name unique, the
 slug makes it readable, and `store::load` filters on the `json` extension so the
 markdown sits beside the record without being mistaken for one.
 
 The writing is **write-once**, which is load-bearing rather than tidy: filing
-happens twice on the ordinary path, and between the two the court holds an
+happens twice on the ordinary path, and between the two the agent holds an
 unrestricted `patch` and may rewrite its own draft. Without it, finishing a plan
-would replace what the King agreed to with whatever the draft said at the end.
+would replace what the user agreed to with whatever the draft said at the end.
 Two details: the draft must be read **before** the disposal (a test pins this
 against real git), and an **in-place** plan has no teardown, so its draft is
 deleted explicitly after filing — guarded on the filing having succeeded.
@@ -114,16 +114,16 @@ calls is the *absence* of an answer, so `converse` asks again — up to
 `MOST_ATTEMPTS`, with a short backoff, raced against the halt.
 `ModelError::is_transient` says yes to `Empty` and `Transport` (which 5xx and
 429 route to) and no to a refusal or a missing credential, because those are
-answers and asking again only spends the King's quota to be told the same thing.
+answers and asking again only spends the user's quota to be told the same thing.
 
-The harder half was that **nothing the King did could change the request.**
+The harder half was that **nothing the user did could change the request.**
 Failures are recorded as a `Note`, notes are excluded from `Plan::turns`, so
 "keep going" rebuilt a byte-identical payload and got a byte-identical silence.
 So an empty reply is noted as `NoteKind::EmptyReply` specifically and
-`follows_silence` finds it — walking *past* the King's own words, because
+`follows_silence` finds it — walking *past* the user's own words, because
 `receive` appends them after the note. What it yields is `Brief::aside`:
 rendered as a `system` message, never as a `Turn`, never in the transcript, and
-never in the King's voice.
+never in the user's voice.
 
 **And a reply is not called empty when it was not.** Three paths funnelled into
 that message and are now named apart: tool calls dropped for want of an `id` or
@@ -174,7 +174,7 @@ halves the budget and asks again with no backoff, down to a floor past which the
 honest answer is to fail and say what was too big. The body is measured before
 it goes so a 413 can report its own size.
 
-The chamber header reports **both** limits: `ContextUsage` carries `bytes`
+The conversation header reports **both** limits: `ContextUsage` carries `bytes`
 beside `tokens`, in the tooltip rather than beside the bar — it is the number to
 reach for when a turn fails for no visible reason. `bytes: 0` reads as
 *unmeasured* and draws nothing, which is what every older plan record loads as.
@@ -192,11 +192,11 @@ token bill for a correctness bug.
 A prompt line is a weak instrument, and the honest caveat is that it can lose to
 a stronger prior.
 
-## Questions, attention, and the King's voice
+## Questions, attention, and the user's voice
 
 **A question is asked one at a time.** `ask_user_question` may put up to four;
-the chamber used to render all of them live, so the first click settled the call
-and the other answers were discarded without the court learning they had been
+the conversation used to render all of them live, so the first click settled the call
+and the other answers were discarded without the agent learning they had been
 asked. They are now put one at a time with Back/Next and **Submit** on the last,
 and `compose_answer` folds the lot into the single `String` the parked oneshot
 takes.
@@ -211,7 +211,7 @@ model, which then fills the gap with the guess it stopped to avoid making.
 His place in the wizard is local state and survives the push socket because
 `Transcript`'s `<For>` is keyed by `(index, entry_version)` and an in-flight
 call holds version 1 throughout. A change to that key would silently send him
-back to question one every time the court did anything.
+back to question one every time the agent did anything.
 
 **The rail says whose move it is.** A plan parked on a question is still
 `PlanStatus::Drafting`, so a badge read off the status said "Drafting" in
@@ -219,7 +219,7 @@ working green. `Attention` answers the different question, and is deliberately
 **not** a sixth `PlanStatus`: a status is where a plan is in its life, and a
 sixth variant would ripple through `ALL`, `is_settled` and every
 match on plan state to say one word. `Plan::wants_attention` is the single
-definition, read by the rail, the chamber header and the pulse alike.
+definition, read by the rail, the conversation header and the pulse alike.
 
 The same argument runs once lower down: "Drafting" was also one word for an
 agent *reading* code to draw a plan up and an agent *changing* files under an
@@ -227,7 +227,7 @@ approved one — the two halves this product's stance rests on. That distinction
 is `Permissions`, so a live plan is badged **Exploring** or **Working** by its
 remit. Attention outranks it: an agent with hands that stops to ask still reads
 "Question". The ranking lives in `factory::badges::badge_for` and nowhere else, and the
-chamber header calls the same function.
+conversation header calls the same function.
 
 Two traps, both the same shape: **approval moves the permissions and nothing
 else**, the status being `Drafting` on both sides of the grant. So the remit had
@@ -247,15 +247,15 @@ falls behind has missed only intermediate states.
 Two details are load-bearing. The badge cache in `KingdomState` stores an
 `Option` *inside* the map, because "the server says this plan wants nothing" and
 "nothing has been said about this plan" must stay different answers. And **both**
-sockets write it — the chamber's, which computes it, and the rail's, which is
+sockets write it — the conversation's, which computes it, and the rail's, which is
 told — and they cannot disagree because `wants_attention` is one definition.
 
 The age under each row is on the pulse rather than worked out in the browser,
-because the transcript would answer it only for the *one* plan whose chamber is
+because the transcript would answer it only for the *one* plan whose conversation is
 open; every other row would report the age of the opening fetch forever, which
 looks right and is wrong.
 
-**The King can speak over a running turn, and can stop one.** The composer is
+**The user can speak over a running turn, and can stop one.** The composer is
 never disabled. Words sent mid-turn are queued on the plan (`Plan::queued`, kept
 out of the transcript and so out of `Plan::turns`) and heard by
 `Plan::hear_queued` at the top of the next round — the one moment where nothing

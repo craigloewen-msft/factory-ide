@@ -393,7 +393,7 @@ Shown per line, per project and per model (mock: Metrics):
 ## 13. Data model and storage
 
 ```rust
-// kingdom-core (to be renamed factory-core): no I/O, compiles to wasm
+// factory-core: no I/O, compiles to wasm
 struct WorkItem  { id, project, request: RequestId, pipeline: PipelineId,
                    kind, size, risk, priority, stage: StageId, state: ItemState,
                    trail: Vec<TrailEntry>, cost: Cost, worktree: Option<Worktree> }
@@ -442,7 +442,7 @@ that owns a worktree is persisted.
 | `begin_review`, `submit_review`, `post_review`, `github.rs` | The PR review line | **Keep**, now fed by intake |
 | `begin_fix`, `push_fix` | The fix branch out of PR review's QC | **Keep** |
 | `spawn_agents` | Build ×N fan-out | **Keep** |
-| `browser_*`, `browser_test`, `kingdom-browser`, screencast | Reproduce, browser tour, QC media | **Keep** |
+| `browser_*`, `browser_test`, `factory-browser`, screencast | Reproduce, browser tour, QC media | **Keep** |
 | `Isolation`, `namespaces/` | Per-line isolation policy | **Keep** |
 | Wells, `services/`, `ServiceSpec` | Plant → shared services, digital twins | **Keep** and re-skin |
 | Port detection (`ports_badge.rs`) | Lease arbiter | **Generalise** |
@@ -450,7 +450,7 @@ that owns a worktree is persisted.
 | `events.rs` bus | Floor live log, andon, metrics feed | **Keep** |
 | `terminal.rs`, `terminal_view.rs` | "Terminal" / "Take over" on an order | **Demote** to a drawer |
 | `store.rs`, `profile.rs` | Work-item store | **Rework** the schema (§13) |
-| Realms, `kingdom-seed`, mock LLM | Proving ground for dry-runs and A/B | **Keep** |
+| Realms, `factory-seed`, mock LLM | Proving ground for dry-runs and A/B | **Keep** |
 | `kingdom-citymap` (Bevy map), `citymap.rs` | none | **Remove** |
 | `file_tree.rs`, `source_view.rs`, `highlight.rs`, `scan.rs` file views | none (diff summary + full diff only) | **Remove** (keep the scan for project detection) |
 | City rail, sidebar, prompt bar as the home screen | Floor, Intake, the "+ Work order" composer | **Replace** |
@@ -486,8 +486,7 @@ step-by-step breakdown is in [`DEV-PLAN.md`](DEV-PLAN.md).
 
 ## 17. Open questions for you
 
-1. **Name.** Keep "Factory" as the product name, or something else? The crate
-   rename (`kingdom-*` → `factory-*`) is part of P0 either way.
+1. **Name.** Settled: "Factory". The crates were renamed `factory-*` at 1.0.
 2. **First sources.** Is GitHub issues + PR review requests (P2) the right
    first pair, or does Sentry or CI matter more to you?
 3. **Default autonomy.** Should new lines start at L1 (Propose) or L2 (Build to

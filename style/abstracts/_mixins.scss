@@ -10,7 +10,7 @@
   text-overflow: ellipsis;
 }
 
-// Text input: the opening screen's path field and the chat dock's decree box.
+// Text input: the opening screen's path field and the chat dock's request box.
 @mixin field($padding, $size) {
   flex: 1;
   padding: $padding;
@@ -24,8 +24,8 @@
 }
 
 // The one gold call-to-action. There is deliberately only ever one of these on
-// screen at a time — gold means "the King acts here".
-@mixin royal-button($padding) {
+// screen at a time — gold means "the user acts here".
+@mixin primary-button($padding) {
   padding: $padding;
   background: linear-gradient(180deg, t.$gold, #b8952f);
   border: none;

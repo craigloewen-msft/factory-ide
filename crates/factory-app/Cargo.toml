@@ -1,0 +1,176 @@
+[package]
+name = "factory-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "The Factory: Axum SSR server and Leptos browser UI."
+
+[lib]
+# cdylib for the wasm bundle, rlib for the native server binary.
+crate-type = ["cdylib", "rlib"]
+
+# The seeding tool has no tests; skipping its harness saves a link of the
+# whole crate on every `cargo test`.
+[[bin]]
+name = "factory-seed"
+path = "src/bin/factory-seed.rs"
+test = false
+
+[[bin]]
+name = "add-windows-project"
+required-features = ["ssr"]
+test = false
+
+[dependencies]
+factory-core.workspace = true
+factory-browser = { workspace = true, optional = true }
+serde.workspace = true
+# Needed on both targets: a `Deed`'s arguments are JSON, so the chamber renders
+# them and the watch socket parses plans off the wire.
+serde_json.workspace = true
+
+leptos = { version = "0.8" }
+leptos_meta = { version = "0.8" }
+leptos_router = { version = "0.8" }
+
+# Server-only (feature-gated so they never reach the wasm bundle).
+leptos_axum = { version = "0.8", optional = true }
+# `ws` for the chamber's push channel; see `watch.rs`.
+axum = { version = "0.8", features = ["ws"], optional = true }
+tokio = { version = "1", features = [
+    "io-util",
+    "rt-multi-thread",
+    "macros",
+    "net",
+    "process",
+    # The stand-down path in `main`: SIGINT, SIGTERM and -- because cargo-leptos
+    # does not handle it -- SIGHUP, so a closed terminal stops the server
+    # instead of orphaning it.
+    "signal",
+    # `broadcast`, which the herald fans a plan's changes out over.
+    "sync",
+    "time",
+], optional = true }
+# The model call. rustls rather than native-tls so there is no OpenSSL build
+# dependency; no default features keeps the wasm-irrelevant bulk out.
+reqwest = { version = "0.12", default-features = false, features = [
+    "json",
+    "rustls-tls",
+], optional = true }
+# Serving the floor over HTTPS when a certificate is configured; see `tls.rs`.
+# `ring`, the provider reqwest already pulls in, so nothing new is compiled.
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"], optional = true }
+rustls-pki-types = { version = "1", features = ["std"], optional = true }
+async-trait = { version = "0.1", optional = true }
+dotenvy = { version = "0.15", optional = true }
+thiserror = { version = "2", optional = true }
+# Names an isolated worktree's folder. v4 only -- the id needs to be unique and
+# unguessable-ish, not sortable.
+uuid = { version = "1", features = ["v4"], optional = true }
+
+# Gitignore-aware search stays out of the WASM bundle.
+native-ops = { path = "../native-ops", optional = true }
+regex = { version = "1", optional = true }
+
+# A real terminal for the King's own shell into a plan's workspace and network
+# namespace. Server-only: it opens a pty and forks a shell, neither of which
+# exists in a browser. The client half is xterm.js, vendored under public/.
+portable-pty = { version = "0.9", optional = true }
+
+# Process groups and signals for the `bash` tool: a command's children must die
+# with it, which needs setpgid/kill on a negated pgid.
+libc = { version = "0.2", optional = true }
+
+# Unified diffs for the `patch` tool: a deed reports where each edit landed, so
+# the model can confirm it without re-reading the file. Not optional: it is a
+# workspace dependency now, because `factory-core::proposal` diffs a revised
+# plan against the one it revises and that runs in the browser. Its `inline`
+# feature, set in the workspace manifest, is what `review.rs` pairs a changed
+# file's rows with.
+similar.workspace = true
+
+# Encoding an image for a model that can see one, and decoding the base64 JPEG
+# frames CDP delivers to the spyglass. Server-only: nothing in the wasm bundle
+# handles image bytes.
+base64 = { version = "0.22", optional = true }
+
+# Changing one field of a line file without losing the user's comments and
+# layout: a promotion approved, a kaizen proposal applied. Server-only.
+toml_edit = { version = "0.25", optional = true }
+
+
+# Client-only.
+console_error_panic_hook = { version = "0.1", optional = true }
+wasm-bindgen = { version = "0.2", optional = true }
+# Formats a log entry's UTC timestamp as the King's own local time. The browser
+# is the only place that knows his timezone, so this is the only place that can.
+js-sys = { version = "0.3", optional = true }
+
+# Needed on both targets: the map reads element geometry to fit the view, and
+# the sidebar persists its dragged width in localStorage.
+web-sys = { version = "0.3", features = [
+    "BinaryType",
+    "Blob",
+    "BlobPropertyBag",
+    "CanvasRenderingContext2d",
+    # Reporting a failure inside the terminal panel's injected script, which is
+    # otherwise invisible: a blank panel with no explanation.
+    "console",
+    "DomRect",
+    "DomTokenList",
+    "Element",
+    "HtmlCanvasElement",
+    "HtmlDialogElement",
+    "HtmlElement",
+    "HtmlImageElement",
+    "HtmlTextAreaElement",
+    "Location",
+    "MessageEvent",
+    "MouseEvent",
+    "Storage",
+    "Url",
+    "WebSocket",
+    "WheelEvent",
+    "Window",
+] }
+pulldown-cmark.workspace = true
+
+[dev-dependencies]
+# Exercise the plan watch endpoint with a real WebSocket client.
+tokio-tungstenite = "0.29"
+futures-util = "0.3"
+# A throwaway git repository for the worktree tests. Nothing in the product
+# needs it: preparing a workspace is only meaningfully testable against a real
+# repo on a real disk. The review drawer's git reading is tested the same way.
+tempfile = "3"
+
+[features]
+default = ["ssr"]
+hydrate = [
+    "leptos/hydrate",
+    "dep:console_error_panic_hook",
+    "dep:wasm-bindgen",
+    "dep:js-sys",
+]
+ssr = [
+    "dep:factory-browser",
+    "dep:axum",
+    "dep:tokio",
+    "dep:leptos_axum",
+    "dep:reqwest",
+    "dep:async-trait",
+    "dep:tokio-rustls",
+    "dep:rustls-pki-types",
+    "dep:dotenvy",
+    "dep:thiserror",
+    "dep:uuid",
+    "dep:native-ops",
+    "dep:regex",
+    "dep:libc",
+    "dep:portable-pty",
+    "dep:base64",
+    "dep:toml_edit",
+    "leptos/ssr",
+    "leptos_meta/ssr",
+    "leptos_router/ssr",
+]

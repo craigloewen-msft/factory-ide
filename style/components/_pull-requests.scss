@@ -1,8 +1,8 @@
-// The pull requests screen (`/pulls`), and the court's findings on one.
+// The pull requests screen (`/pulls`), and the agent's findings on one.
 //
 // The screen borrows the ledger's frame (`.wells-head`, `.wells-sub`) because
 // the two are siblings in the rail and should read as the same kind of place.
-// What is its own is the list: one row per pull request, quiet until the King
+// What is its own is the list: one row per pull request, quiet until the user
 // opens its composer.
 
 @use "../abstracts/tokens" as t;
@@ -167,7 +167,7 @@
   gap: 8px;
   margin-top: 6px;
 
-  .decree-error { padding: 0; }
+  .prompt-error { padding: 0; }
 }
 
 .pull-notes {
@@ -188,8 +188,8 @@
   .start-btn { margin-left: auto; }
 }
 
-// The decree bar's chips and pickers, sat inside a review composer. Only the
-// parts that assume a full-width bar are changed, and only here, so the decree
+// The prompt bar's chips and pickers, sat inside a review composer. Only the
+// parts that assume a full-width bar are changed, and only here, so the request
 // bar itself is untouched.
 .pull-compose {
   // In the bar the model chip is a borderless cell divided from its neighbour
@@ -214,11 +214,11 @@
   }
 }
 
-// --- The findings, in the chamber ------------------------------------------
+// --- The findings, in the conversation ------------------------------------------
 //
 // Built on `.chat-proposal` so it stands where a proposal stands and takes the
 // column the same way. What differs is the verdict, which is the first thing
-// the King's eye should land on after the headline.
+// the user's eye should land on after the headline.
 
 .chat-report {
   border-color: rgba(t.$exploring, 0.45);

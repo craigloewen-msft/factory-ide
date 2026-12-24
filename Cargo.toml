@@ -1,34 +1,34 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/kingdom-core",
-    "crates/kingdom-app",
+    "crates/factory-core",
+    "crates/factory-app",
     "crates/native-ops",
-    "crates/kingdom-browser",
+    "crates/factory-browser",
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "1.0.0"
 edition = "2021"
 license = "MIT"
 
 [workspace.dependencies]
-kingdom-core = { path = "crates/kingdom-core" }
-kingdom-browser = { path = "crates/kingdom-browser" }
+factory-core = { path = "crates/factory-core" }
+factory-browser = { path = "crates/factory-browser" }
 serde = { version = "1", features = ["derive"] }
 # A tool call's arguments are the model's JSON, not a shape we declared, so the
 # domain stores them as JSON. Pure Rust and no I/O, so it still compiles to wasm.
 serde_json = "1"
 
-# Markdown, parsed. `kingdom-app` renders it and `kingdom-core` splits a
+# Markdown, parsed. `factory-app` renders it and `factory-core` splits a
 # proposal into the blocks the King annotates -- both from this one parser, so
 # "where does a block begin" is answered identically on each side of the wire.
 # `default-features = false` keeps it pure Rust with no I/O, which is what lets
 # it into a crate that must compile to wasm.
 pulldown-cmark = { version = "0.13.4", default-features = false, features = ["html"] }
 
-# Diffing. `tools/patch.rs` reports where an edit landed with it; `kingdom-core`
-# reads one proposal against the one it revises; and `kingdom-app::review` pairs
+# Diffing. `tools/patch.rs` reports where an edit landed with it; `factory-core`
+# reads one proposal against the one it revises; and `factory-app::review` pairs
 # a changed file into side-by-side rows. Its only use of `std::time` is a
 # deadline path documented as a no-op on wasm, so it crosses to the browser.
 #
@@ -38,7 +38,7 @@ similar = { version = "2", features = ["inline"] }
 
 # A city's shared-service manifest, at `<city>/.kingdom/services.toml`. TOML
 # because a person hand-writes this file and comments in it; pure Rust with no
-# I/O, so it crosses to wasm with `kingdom-core`.
+# I/O, so it crosses to wasm with `factory-core`.
 toml = { version = "0.9", default-features = false, features = ["parse", "serde"] }
 
 # Native dev/test builds. Full DWARF is the bulk of what the compiler writes
@@ -102,20 +102,20 @@ opt-level = 3
 # Kingdom's own crates stay cheap to rebuild: these *are* what gets edited, so
 # they are the only ones whose compile time is paid on every save. 1 buys most
 # of the gap between a debug and a release build without that cost.
-[profile.wasm-dev.package.kingdom-app]
+[profile.wasm-dev.package.factory-app]
 opt-level = 1
-[profile.wasm-dev.package.kingdom-core]
+[profile.wasm-dev.package.factory-core]
 opt-level = 1
 
 # cargo-leptos configuration ------------------------------------------------
 # Drives the two-target build: a native SSR server binary + a wasm client bundle.
 [[workspace.metadata.leptos]]
-name = "kingdom-ide"
-bin-package = "kingdom-app"
-# Disambiguates the server binary from `kingdom-seed`, which lives in the same
+name = "factory"
+bin-package = "factory-app"
+# Disambiguates the server binary from `factory-seed`, which lives in the same
 # package but is a one-shot CLI cargo-leptos should not try to serve.
-bin-target = "kingdom-app"
-lib-package = "kingdom-app"
+bin-target = "factory-app"
+lib-package = "factory-app"
 
 site-root = "target/site"
 site-pkg-dir = "pkg"

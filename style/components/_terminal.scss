@@ -1,10 +1,10 @@
-// The King's own terminal, and the ports a plan holds.
+// The user's own terminal, and the ports a plan holds.
 //
 // Two surfaces that exist for one reason: a plan with its own network namespace
-// is unreachable from the King's own shell and his own browser, so isolation
+// is unreachable from the user's own shell and his own browser, so isolation
 // without these would be a wall with no door in it.
 //
-// The panel borrows `.chamber-aside` from `_spyglass.scss` -- it is the same
+// The panel borrows `.convo-aside` from `_spyglass.scss` -- it is the same
 // slot, and `Aside` in `conversation.rs` is the type that guarantees only one
 // of them is ever in it.
 
@@ -68,9 +68,9 @@
   overflow: hidden;
 }
 
-// --- The toggles in the chamber header ---------------------------------------
+// --- The toggles in the conversation header ---------------------------------------
 //
-// Deliberately identical to `.spyglass-toggle`: they sit next to each other and
+// Deliberately identical to `.browser-toggle`: they sit next to each other and
 // a header of three differently-shaped buttons reads as three unrelated things.
 
 .terminal-toggle,
@@ -247,7 +247,7 @@
 
   // The chip names the panel, not the setting, so the mark is what carries
   // "something in here is off its default" -- for `.workspace-chip`'s reason:
-  // the King should be able to see he asked for something out of the ordinary
+  // the user should be able to see he asked for something out of the ordinary
   // without opening the picker to check.
   &.isolated {
     border-color: t.$gold-dim;
@@ -300,7 +300,7 @@
 //
 // A **fixed** ceiling with the scroll inside it: this panel sits directly above
 // the composer, so a body that grew as an answer landed -- or simply as the
-// King switched tabs -- moved the Start button out from under his cursor.
+// user switched tabs -- moved the Start button out from under his cursor.
 .iso-body {
   max-height: 280px;
   overflow-y: auto;

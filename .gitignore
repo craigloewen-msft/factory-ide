@@ -20,3 +20,6 @@ node_modules
 /.factory/settings.json
 /.factory/services.toml
 /.factory/sources.toml
+
+# A browser console dump a crashed session left in the project root.
+/.kingdom-browser-console-*.json

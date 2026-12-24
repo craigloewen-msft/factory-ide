@@ -1,4 +1,4 @@
-// Notes: the box one is written in, the rows they gather into, and the King's
+// Notes: the box one is written in, the rows they gather into, and the user's
 // review of the code.
 //
 // Two things annotate in Kingdom — a block of a plan, and a line of a file — and
@@ -173,7 +173,7 @@
   }
 }
 
-// --- The King's review of the code ------------------------------------------
+// --- The user's review of the code ------------------------------------------
 //
 // Above the composer, where the proposal's margin also sits and for its reason:
 // a decision still to make belongs where his attention already is. Not inside
@@ -210,7 +210,7 @@
 }
 
 // The file's name, and the way back to it. A button because it opens the file:
-// the King writes a review over several minutes and needs to get back to what
+// the user writes a review over several minutes and needs to get back to what
 // he was objecting to.
 .review-margin-path {
   @include m.truncate;

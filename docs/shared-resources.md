@@ -3,7 +3,7 @@
 A database, a cache, a message broker — the things several agents are supposed
 to reach **together** rather than each starting a copy of.
 
-Shown to the King as *the well*; called a shared service in code (`ServiceSpec`,
+Shown to the user as *the well*; called a shared service in code (`ServiceSpec`,
 `RunningService`, `SharedService`, `SharedResource`).
 
 This is the other half of the product's second question. Network isolation
@@ -274,7 +274,7 @@ flowchart TD
 ## The screen
 
 **Shared resources**, in the cities rail, or at `/resources`. It answers four
-questions the ports badge in a chamber cannot:
+questions the ports badge in a conversation cannot:
 
 | Question | Where the answer is |
 |---|---|
@@ -423,13 +423,13 @@ needs no daemon, and almost every project declares nothing.
 
 | File | What it holds |
 |---|---|
-| `crates/kingdom-core/src/services/mod.rs` | The manifest, its validation, the scopes, `ResourceKind`, and rendering a block back out. Pure and wasm-safe, so all of it is tested without a disk or a daemon. |
-| `crates/kingdom-core/src/services/docker.rs` | What a container *is*: `DockerSpec`, and the table of well-known images. |
-| `crates/kingdom-core/src/services/mounts.rs` | Folders a sealed plan may see. Shares the file with the services because both answer "what does this project need in order to run?", while reaching no runtime at all. |
-| `crates/kingdom-app/src/services/mod.rs` | The registry, the reference count, `reconcile`, the ledger, and the writer. Everything that is about *sharing* — including `stop`, which leaves alone anything Kingdom did not raise. |
-| `crates/kingdom-app/src/services/docker.rs` | The conversation with the daemon: `docker run`, the network per scope, the `/24`, the wait for a port, and the commands printed for a King who must raise one by hand. Also the tests that need a real daemon. |
-| `crates/kingdom-app/src/components/wells.rs` | The screen. |
-| `crates/kingdom-app/src/components/ports_badge.rs` | The badge in a chamber. |
+| `crates/factory-core/src/services/mod.rs` | The manifest, its validation, the scopes, `ResourceKind`, and rendering a block back out. Pure and wasm-safe, so all of it is tested without a disk or a daemon. |
+| `crates/factory-core/src/services/docker.rs` | What a container *is*: `DockerSpec`, and the table of well-known images. |
+| `crates/factory-core/src/services/mounts.rs` | Folders a sealed plan may see. Shares the file with the services because both answer "what does this project need in order to run?", while reaching no runtime at all. |
+| `crates/factory-app/src/services/mod.rs` | The registry, the reference count, `reconcile`, the ledger, and the writer. Everything that is about *sharing* — including `stop`, which leaves alone anything Kingdom did not raise. |
+| `crates/factory-app/src/services/docker.rs` | The conversation with the daemon: `docker run`, the network per scope, the `/24`, the wait for a port, and the commands printed for a user who must raise one by hand. Also the tests that need a real daemon. |
+| `crates/factory-app/src/components/wells.rs` | The screen. |
+| `crates/factory-app/src/components/ports_badge.rs` | The badge in a conversation. |
 
 ## When a work order ends
 

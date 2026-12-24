@@ -613,6 +613,69 @@ dependencies = [
 ]
 
 [[package]]
+name = "factory-app"
+version = "1.0.0"
+dependencies = [
+ "async-trait",
+ "axum",
+ "base64",
+ "console_error_panic_hook",
+ "dotenvy",
+ "factory-browser",
+ "factory-core",
+ "futures-util",
+ "js-sys",
+ "leptos",
+ "leptos_axum",
+ "leptos_meta",
+ "leptos_router",
+ "libc",
+ "native-ops",
+ "portable-pty",
+ "pulldown-cmark",
+ "regex",
+ "reqwest 0.12.28",
+ "rustls-pki-types",
+ "serde",
+ "serde_json",
+ "similar",
+ "tempfile",
+ "thiserror 2.0.20",
+ "tokio",
+ "tokio-rustls",
+ "tokio-tungstenite",
+ "toml_edit",
+ "uuid",
+ "wasm-bindgen",
+ "web-sys",
+]
+
+[[package]]
+name = "factory-browser"
+version = "1.0.0"
+dependencies = [
+ "base64",
+ "chromiumoxide",
+ "futures",
+ "libc",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.20",
+ "tokio",
+]
+
+[[package]]
+name = "factory-core"
+version = "1.0.0"
+dependencies = [
+ "pulldown-cmark",
+ "serde",
+ "serde_json",
+ "similar",
+ "toml 0.9.12+spec-1.1.0",
+]
+
+[[package]]
 name = "fastrand"
 version = "2.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1168,69 +1231,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "kingdom-app"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "axum",
- "base64",
- "console_error_panic_hook",
- "dotenvy",
- "futures-util",
- "js-sys",
- "kingdom-browser",
- "kingdom-core",
- "leptos",
- "leptos_axum",
- "leptos_meta",
- "leptos_router",
- "libc",
- "native-ops",
- "portable-pty",
- "pulldown-cmark",
- "regex",
- "reqwest 0.12.28",
- "rustls-pki-types",
- "serde",
- "serde_json",
- "similar",
- "tempfile",
- "thiserror 2.0.20",
- "tokio",
- "tokio-rustls",
- "tokio-tungstenite",
- "toml_edit",
- "uuid",
- "wasm-bindgen",
- "web-sys",
-]
-
-[[package]]
-name = "kingdom-browser"
-version = "0.1.0"
-dependencies = [
- "base64",
- "chromiumoxide",
- "futures",
- "libc",
- "serde",
- "serde_json",
- "thiserror 2.0.20",
- "tokio",
-]
-
-[[package]]
-name = "kingdom-core"
-version = "0.1.0"
-dependencies = [
- "pulldown-cmark",
- "serde",
- "serde_json",
- "similar",
- "toml 0.9.12+spec-1.1.0",
-]
-
-[[package]]
 name = "konst"
 version = "0.2.20"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1584,7 +1584,7 @@ dependencies = [
 
 [[package]]
 name = "native-ops"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "globset",
  "ignore",

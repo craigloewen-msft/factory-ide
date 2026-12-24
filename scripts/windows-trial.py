@@ -6,7 +6,7 @@ Build from this workspace with Windows Rust + Git for Windows, and WSL Rust:
   python3 scripts/windows-trial.py /mnt/c/path/to/scratch/release/examples/interop.exe "${CARGO_TARGET_DIR:-target}/release/examples/interop"
 Add --project before the binaries for the real-project trial. It exports this
 repository's HEAD (excluding .factory) into Windows temp storage and runs the
-kingdom-core tests on both platforms. Run only on trusted commits. Requires
+factory-core tests on both platforms. Run only on trusted commits. Requires
 Windows tar.exe and cached dependencies on both hosts for locked offline tests.
 Numbers are in ms: standalone Windows, Windows via WSL, Linux via mount, and
 round trip minus worker time (diagnostic only). Sample 0 is warmup. Both modes
