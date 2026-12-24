@@ -587,7 +587,12 @@ fn messages(brief: &Brief, can_see: bool) -> Vec<Value> {
                         "type": "function",
                         "function": {
                             "name": tool_call.tool,
-                            "arguments": tool_call.input.to_string(),
+                            "arguments": match &tool_call.input {
+                                // Arguments we could not read, wrapped because
+                                // a provider may insist on an object here.
+                                Value::String(raw) => json!({ "unreadable": raw }).to_string(),
+                                input => input.to_string(),
+                            },
                         }
                     })).collect::<Vec<_>>(),
                 });
@@ -1385,6 +1390,10 @@ fn responses_body(chat: &Value) -> Value {
                 "name": t["function"]["name"],
                 "description": t["function"]["description"],
                 "parameters": t["function"]["parameters"],
+                // Said outright because this API assumes `true`, which makes
+                // every optional argument required and leaves the model to
+                // invent a value for each.
+                "strict": false,
             }))
             .collect::<Vec<_>>());
         body["tool_choice"] = chat["tool_choice"].clone();
@@ -1849,9 +1858,12 @@ struct ParsedActs {
 /// `arguments` arrives as a *string* of JSON rather than JSON, and a model is
 /// perfectly capable of producing one that does not parse. Rather than drop
 /// such a call -- leaving the model waiting forever for a result to a call
-/// nothing recorded -- the raw text is kept as a JSON string. The tool then
-/// refuses it for the honest reason, and the model is told what it actually
-/// sent.
+/// nothing recorded -- the start of the raw text is kept as a JSON string,
+/// which [`crate::tools::invoke`] refuses, telling the model what it sent.
+/// Only the start, because a model that loses its way can write until it runs
+/// out of room, and all of it would be stored, shown and replayed.
+///
+/// Blank arguments mean "none", which is what a tool that takes none is owed.
 ///
 /// A call with no `id` or no `name` is a different matter: neither can be
 /// answered, because the result would have nothing to quote back and nothing to
@@ -1883,15 +1895,34 @@ fn parse_acts(tool_calls: &Value) -> ParsedActs {
             continue;
         };
 
-        let raw = call["function"]["arguments"].as_str().unwrap_or("{}");
+        let raw = match call["function"]["arguments"].as_str() {
+            Some(raw) if !raw.trim().is_empty() => raw,
+            _ => "{}",
+        };
         calls.push(Act {
             id: id.to_string(),
             tool: name.to_string(),
-            input: serde_json::from_str(raw).unwrap_or_else(|_| Value::String(raw.to_string())),
+            input: match serde_json::from_str(raw) {
+                Ok(Value::String(_)) | Err(_) => Value::String(start_of_unreadable(raw)),
+                Ok(input) => input,
+            },
         });
     }
 
     ParsedActs { calls, unreadable }
+}
+
+/// The start of arguments that could not be read, and how long they were.
+fn start_of_unreadable(raw: &str) -> String {
+    const KEPT: usize = 500;
+    match raw.char_indices().nth(KEPT) {
+        Some((end, _)) => format!(
+            "{} [... cut short: {} characters were sent]",
+            &raw[..end],
+            raw.chars().count()
+        ),
+        None => raw.to_string(),
+    }
 }
 
 /// A message's `content`, however this gateway chose to spell it.
@@ -2925,6 +2956,109 @@ mod tests {
 
         let empty = chat_from_responses(&json!({"status": "completed", "output": []}));
         assert!(matches!(answer_from(&empty), Err(ModelError::Empty(_))));
+    }
+
+    /// The most room a call nobody can read may take up, wherever it is kept.
+    const SHORT: usize = 2_000;
+
+    /// A browser tester's reply, as it reached WO-365: arguments that lose their
+    /// way inside `timeout` and trail off into 128,000 characters of blank.
+    fn a_garbled_reply(arguments: String) -> Acts {
+        let parsed = chat_from_responses(&json!({
+            "status": "completed",
+            "output": [{
+                "type": "function_call",
+                "call_id": "c1",
+                "name": "browser_resize",
+                "arguments": arguments
+            }]
+        }));
+        match answer_from(&parsed).unwrap().reply {
+            Reply::Acts(acts) => acts,
+            _ => panic!("expected tool calls"),
+        }
+    }
+
+    fn garbled_arguments() -> String {
+        let start = "{\"height\":900,\"timeout\":   \"width1440} कार्य? Wait malformed. Let's do.";
+        format!("{start}{}", " \r".repeat(64_000))
+    }
+
+    #[test]
+    fn garbled_call_is_recorded_short() {
+        let acts = a_garbled_reply(garbled_arguments());
+        let kept = acts.calls[0].input.to_string();
+        assert!(kept.contains("width1440}"), "what it began with is kept");
+        assert!(kept.len() < SHORT, "recorded {} bytes", kept.len());
+
+        // Wherever the cut lands, it must not land inside a character.
+        for shift in 0..3 {
+            let start = format!("{{{}", "x".repeat(shift));
+            let acts = a_garbled_reply(format!("{start}{}", "क".repeat(40_000)));
+            let kept = acts.calls[0].input.to_string();
+            assert!(kept.len() < SHORT, "recorded {} bytes", kept.len());
+        }
+    }
+
+    #[tokio::test]
+    async fn garbled_call_is_refused_in_a_short_message() {
+        let act = a_garbled_reply(garbled_arguments()).calls.remove(0);
+        let shop = crate::tools::Sandbox::new(factory_core::Workspace::in_place("/tmp"))
+            .under(factory_core::Permissions::Browse);
+        match crate::tools::invoke(&act.tool, act.input, &shop).await {
+            factory_core::ToolOutcome::Refused { reason } => {
+                assert!(reason.len() < SHORT, "refused in {} bytes", reason.len());
+                assert!(reason.contains("not valid JSON"), "{reason}");
+            }
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn garbled_call_is_replayed_as_a_short_object() {
+        let act = a_garbled_reply(garbled_arguments()).calls.remove(0);
+        let mut tool_call = factory_core::ToolCall::started(act.id, act.tool, act.input);
+        tool_call.outcome = Some(factory_core::ToolOutcome::Refused {
+            reason: "unreadable".into(),
+        });
+        let messages = messages(&brief_with(vec![Turn::Tool(tool_call)]), false);
+        let sent = messages
+            .iter()
+            .find_map(|m| m["tool_calls"][0]["function"]["arguments"].as_str())
+            .expect("the call is replayed");
+        assert!(sent.len() < SHORT, "replayed {} bytes", sent.len());
+        assert!(
+            serde_json::from_str::<Value>(sent).unwrap().is_object(),
+            "arguments go back as an object, not a bare string"
+        );
+    }
+
+    /// Left unsaid, the Responses API makes every argument required, so a model
+    /// has to invent a `timeout` it had no wish to give.
+    #[test]
+    fn garbled_call_is_not_invited_by_strict_tools() {
+        let body = responses_body(&json!({
+            "model": "m",
+            "messages": [],
+            "tools": [{"type": "function", "function": {"name": "browser_resize", "description": "d", "parameters": {}}}]
+        }));
+        assert_eq!(body["tools"][0]["strict"], json!(false));
+    }
+
+    #[test]
+    fn garbled_call_handling_reads_blank_arguments_as_none() {
+        for blank in ["", " \r\n"] {
+            let acts = a_garbled_reply(blank.to_string());
+            assert_eq!(acts.calls[0].input, json!({}), "{blank:?}");
+        }
+    }
+
+    /// Being long is not being garbled: a big edit must arrive whole.
+    #[test]
+    fn garbled_call_limits_leave_a_long_valid_call_alone() {
+        let input = json!({ "path": "a.rs", "newText": "x".repeat(200_000) });
+        let acts = a_garbled_reply(input.to_string());
+        assert_eq!(acts.calls[0].input, input);
     }
 
     /// The `/models` shape is not ours and cannot fail at compile time, so the

@@ -114,10 +114,10 @@ fn timeout_schema(default: Duration) -> Value {
 }
 
 fn duration(value: Option<&str>, default: Duration) -> Result<Duration, String> {
-    let Some(value) = value else {
+    // A blank is how some models leave an optional argument out.
+    let Some(value) = value.map(str::trim).filter(|v| !v.is_empty()) else {
         return Ok(default);
     };
-    let value = value.trim();
     let parsed = if let Some(n) = value.strip_suffix("ms") {
         n.trim().parse().ok().map(Duration::from_millis)
     } else if let Some(n) = value.strip_suffix('s') {
@@ -853,6 +853,20 @@ mod tests {
         ] {
             assert!(duration(Some(input), DEFAULT_TIMEOUT).is_err(), "{input}");
         }
+    }
+
+    /// Some models fill in every argument they are shown, and send a blank for
+    /// the ones they have no opinion on.
+    #[test]
+    fn garbled_call_with_a_blank_timeout_gets_the_default() {
+        for blank in ["", "  ", "\r\n"] {
+            assert_eq!(
+                duration(Some(blank), DEFAULT_TIMEOUT),
+                Ok(DEFAULT_TIMEOUT),
+                "{blank:?}"
+            );
+        }
+        assert!(duration(Some(":"), DEFAULT_TIMEOUT).is_err());
     }
 
     #[test]

@@ -287,6 +287,19 @@ pub async fn invoke(tool: &str, input: Value, shop: &Sandbox) -> ToolOutcome {
         .into_iter()
         .find(|t| t.name() == tool)
     {
+        // Text where an object belongs is a call that did not parse. Refused
+        // here so every tool says the same useful thing about it.
+        if let Value::String(sent) = &input {
+            return Refusal::BadArguments {
+                tool: tool.to_string(),
+                detail: format!(
+                    "they were not valid JSON, and may have been cut off. Call it again \
+                     with a single JSON object. What arrived: {sent}"
+                ),
+            }
+            .into();
+        }
+
         // A sealed plan's file tools run inside its own filesystem rather than
         // reaching into it from the host, so the kernel is what confines them
         // instead of a path comparison. See [`inside`] for the symlink that
