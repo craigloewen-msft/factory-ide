@@ -732,7 +732,7 @@ async fn edits_are_applied_once_and_measured_against_the_original_estimate() {
     let edit = Estimate {
         risk: Risk::Medium,
         size: Size::M,
-        line: "change".into(),
+        line: "feature".into(),
     };
     for line in ["missing", "pr-review"] {
         assert!(intake::confirm(
@@ -760,7 +760,7 @@ async fn edits_are_applied_once_and_measured_against_the_original_estimate() {
         .unwrap();
     assert_eq!(
         (item.size, item.risk, item.line.id.as_str()),
-        (Size::M, Risk::Medium, "change")
+        (Size::M, Risk::Medium, "feature")
     );
     assert!(intake::confirm(&id, 1, edit.clone()).is_err());
     assert_eq!(lock().unwrap().items.len(), 1);
@@ -783,6 +783,45 @@ async fn edits_are_applied_once_and_measured_against_the_original_estimate() {
         Some(IntakeAction::Decline),
         "every decision is kept on the request"
     );
+}
+
+/// The built-in `change` line was removed: a request saved while triage could
+/// still suggest it moves to the feature line, unless the user has his own.
+#[tokio::test]
+async fn a_saved_request_suggesting_the_removed_line_moves_to_feature() {
+    let _gate = GLOBAL_KINGDOM.lock().await;
+    let floor = floor();
+    sources(&floor, "");
+    let root = floor._dir.path().join("dev");
+    let order = |text: &str| intake::order(&CityId::new("c1"), text).unwrap().id;
+    let open = order("Bump the lock file [[triage:unsure]]");
+    let declined = order("Tidy the readme [[triage:unsure]]");
+    intake::triage(&open).await;
+    intake::triage(&declined).await;
+    intake::decline(&declined, "not needed").unwrap();
+    for mut r in intake::load(&root, &[]) {
+        r.triage.as_mut().unwrap().line = "change".into();
+        intake::save(&root, &r).unwrap();
+    }
+    let line_of = |id: &RequestId| {
+        let all = intake::load(&root, &[]);
+        let r = all.into_iter().find(|r| &r.id == id).unwrap();
+        r.triage.unwrap().line
+    };
+
+    let own = super::lines::own_file("change");
+    std::fs::create_dir_all(own.parent().unwrap()).unwrap();
+    std::fs::write(&own, Pipeline::feature().to_toml()).unwrap();
+    assert_eq!(line_of(&open), "change", "the user's own line is kept");
+    std::fs::remove_file(&own).unwrap();
+
+    assert_eq!(line_of(&open), "feature");
+    assert_eq!(line_of(&declined), "change", "a closed record is history");
+
+    lock().unwrap().requests = intake::load(&root, &[]);
+    let proposed = intake::request(&open).unwrap().triage.unwrap().estimate();
+    let item = intake::confirm(&open, 0, proposed).unwrap();
+    assert_eq!(item.line.id, "feature");
 }
 
 #[tokio::test]
@@ -2419,7 +2458,7 @@ async fn answering_an_issue_posts_the_comment_and_closes_only_when_asked() {
             WorkItemId::new(format!("WO-{}", if close { 91 } else { 92 })),
             CityId::new("c1"),
             "Where are the API docs?",
-            Pipeline::change(),
+            Pipeline::feature(),
             None,
         );
         item.external = Some(factory_core::External {
@@ -2481,7 +2520,7 @@ fn designs_prompt_offers_a_comment_only_for_an_issue() {
         WorkItemId::new("WO-1"),
         CityId::new("c1"),
         "title",
-        Pipeline::change(),
+        Pipeline::feature(),
         None,
     );
     let design = item
@@ -2514,7 +2553,7 @@ async fn designs_report_on_an_issue_needs_a_recommendation() {
         WorkItemId::numbered(139),
         CityId::new("c1"),
         "Where are the API docs?",
-        Pipeline::change(),
+        Pipeline::feature(),
         None,
     );
     item.external = Some(factory_core::External {

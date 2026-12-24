@@ -355,7 +355,7 @@ pub fn catalogue(cities: &[City], _plans: &[Plan]) -> Vec<WorkItem> {
             .done(),
     );
 
-    let line = Pipeline::change();
+    let line = Pipeline::feature();
     let qc = nth(&line, StageKind::Qc, 1);
     items.push(
         Story::new(
@@ -374,7 +374,7 @@ pub fn catalogue(cities: &[City], _plans: &[Plan]) -> Vec<WorkItem> {
         ])
         .report(
             ReportStatus::Done,
-            "Bumped requests to 2.32.3 and regenerated the lock file.",
+            "Reviewed the bump to requests 2.32.3 and the regenerated lock file. No findings.",
             &[
                 "pytest: 88 passed",
                 "mypy is not installed here, so it was skipped",
@@ -400,7 +400,7 @@ pub fn catalogue(cities: &[City], _plans: &[Plan]) -> Vec<WorkItem> {
             .done(),
     );
 
-    let line = Pipeline::change();
+    let line = Pipeline::feature();
     let build = nth(&line, StageKind::Build, 0);
     items.push(
         Story::new(
@@ -441,7 +441,7 @@ pub fn catalogue(cities: &[City], _plans: &[Plan]) -> Vec<WorkItem> {
         .done(),
     );
 
-    let line = Pipeline::change();
+    let line = Pipeline::feature();
     let ship = nth(&line, StageKind::Ship, 0);
     items.push(
         Story::new(
@@ -548,7 +548,7 @@ pub fn catalogue(cities: &[City], _plans: &[Plan]) -> Vec<WorkItem> {
         .done(),
     );
 
-    let line = Pipeline::change();
+    let line = Pipeline::feature();
     let build = nth(&line, StageKind::Build, 0);
     items.push(
         Story::new(
@@ -567,7 +567,7 @@ pub fn catalogue(cities: &[City], _plans: &[Plan]) -> Vec<WorkItem> {
         .done(),
     );
 
-    let line = Pipeline::change();
+    let line = Pipeline::feature();
     let build = nth(&line, StageKind::Build, 0);
     items.push(
         Story::new(
@@ -586,7 +586,7 @@ pub fn catalogue(cities: &[City], _plans: &[Plan]) -> Vec<WorkItem> {
         .done(),
     );
 
-    let line = Pipeline::change();
+    let line = Pipeline::feature();
     let build = nth(&line, StageKind::Build, 0);
     items.push(
         Story::new(
@@ -618,7 +618,7 @@ pub fn catalogue(cities: &[City], _plans: &[Plan]) -> Vec<WorkItem> {
         Story::new(
             171,
             c(Want::Python),
-            Pipeline::change(),
+            Pipeline::feature(),
             "Log the task id on every scheduler line",
             "Log the task id in the scheduler",
             20.0,
@@ -675,7 +675,7 @@ pub fn catalogue(cities: &[City], _plans: &[Plan]) -> Vec<WorkItem> {
         Story::new(
             175,
             c(Want::Docs),
-            Pipeline::change(),
+            Pipeline::feature(),
             "Fix broken links in the getting-started guide",
             "Fix broken links in the docs",
             300.0,
@@ -707,7 +707,7 @@ pub fn catalogue(cities: &[City], _plans: &[Plan]) -> Vec<WorkItem> {
     let mut s = Story::new(
         181,
         c(Want::Node),
-        Pipeline::change(),
+        Pipeline::feature(),
         "Add rate limiting to login",
         "Rate-limit login (duplicate)",
         10.0,
@@ -732,7 +732,7 @@ pub fn catalogue(cities: &[City], _plans: &[Plan]) -> Vec<WorkItem> {
     let mut s = Story::new(
         182,
         c(Want::Git),
-        Pipeline::change(),
+        Pipeline::feature(),
         "Retry failed webhooks with exponential backoff",
         "Retry webhooks with backoff",
         150.0,
@@ -742,7 +742,7 @@ pub fn catalogue(cities: &[City], _plans: &[Plan]) -> Vec<WorkItem> {
         verdict: Verdict::Rework {
             note: "Cap the backoff: it reaches 17 hours on the 16th try.".into(),
         },
-        stage: Some(4),
+        stage: Some(5),
         design: Some(false),
     });
     s.item.repairs = 1;
@@ -766,7 +766,7 @@ pub fn crowded(cities: &[City], plans: &[Plan]) -> Vec<WorkItem> {
             CityKind::Go => ("golang.org/x/net", "go test ./..."),
             _ => ("serde", "cargo test"),
         };
-        let line = Pipeline::change();
+        let line = Pipeline::feature();
         let qc = nth(&line, StageKind::Qc, 1);
         let title = format!("Upgrade {dep} in {}", city.name);
         items.push(
@@ -782,7 +782,7 @@ pub fn crowded(cities: &[City], plans: &[Plan]) -> Vec<WorkItem> {
             .checks(&[("tests", test, CheckOutcome::Passed)])
             .report(
                 ReportStatus::Done,
-                &format!("Bumped {dep} and fixed the one call site its new version renamed."),
+                &format!("Reviewed the {dep} upgrade and the one call site its new version renamed. No findings."),
                 &[&format!("{test}: passed")],
             )
             .wait("Ready for your verdict.", &[])

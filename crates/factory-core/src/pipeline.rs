@@ -330,32 +330,14 @@ impl Pipeline {
         )
     }
 
-    /// A small feature or chore: spec, build, review, ship. The spec
-    /// is not stopped for on its own; QC shows it beside the result.
-    pub fn change() -> Self {
-        Self::built_in(
-            "change",
-            "Small change",
-            &["chore"],
-            vec![
-                Stage::of(StageKind::Triage),
-                Stage::of(StageKind::Spec),
-                Stage::of(StageKind::Qc).gated(GatePolicy::Always),
-                Stage::of(StageKind::Build),
-                Stage::of(StageKind::Qc),
-                Stage::of(StageKind::Ship),
-            ],
-        )
-    }
-
-    /// A feature change: larger than a small change, so it is proposed
-    /// first and the user reviews the proposal before anything is built;
-    /// then built, reviewed by an agent, and held for the user at QC.
+    /// Any change that is not a bug, chores included. It is proposed first
+    /// and the user reviews the proposal before anything is built; then built,
+    /// reviewed by an agent, and held for the user at QC.
     pub fn feature() -> Self {
         Self::built_in(
             "feature",
             "Feature change",
-            &["feature"],
+            &["feature", "chore"],
             vec![
                 Stage::of(StageKind::Triage),
                 Stage::of(StageKind::Spec),
@@ -434,7 +416,6 @@ impl Pipeline {
     pub fn built_ins() -> Vec<Pipeline> {
         vec![
             Self::bug_fix(),
-            Self::change(),
             Self::feature(),
             Self::pr_review(),
             Self::pr_feedback(),
@@ -1133,16 +1114,21 @@ signals = ["issue_reopened"]
     }
 
     #[test]
-    fn a_feature_change_is_a_bigger_line_than_a_small_change() {
+    fn features_and_chores_share_one_line() {
         let lines = Pipeline::built_ins();
-        let feature = lines.iter().find(|l| l.id == "feature").unwrap();
-        let small = lines.iter().find(|l| l.id == "change").unwrap();
-        assert_eq!(feature.name, "Feature change");
-        assert!(feature.accepts.contains(&"feature".to_string()));
-        assert!(!small.accepts.contains(&"feature".to_string()));
-        assert!(feature.stages.len() > small.stages.len());
-        assert!(feature.stages.iter().any(|s| s.kind == StageKind::Spec));
-        assert!(feature.stages.iter().any(|s| s.kind == StageKind::Review));
+        assert!(!lines.iter().any(|l| l.id == "change"));
+        for kind in ["feature", "chore"] {
+            let takes: Vec<_> = lines
+                .iter()
+                .filter(|l| l.accepts.iter().any(|a| a == kind))
+                .map(|l| l.id.as_str())
+                .collect();
+            assert_eq!(takes, ["feature"], "{kind}");
+        }
+        assert!(Pipeline::feature()
+            .stages
+            .iter()
+            .any(|s| s.kind == StageKind::Review));
     }
 
     #[test]
@@ -1159,15 +1145,6 @@ signals = ["issue_reopened"]
             .iter()
             .filter(|s| s.kind == StageKind::Qc)
             .all(|s| s.gate == GatePolicy::Always));
-    }
-
-    #[test]
-    fn a_small_change_is_specified_before_it_builds() {
-        let line = Pipeline::change();
-        let spec = line.stages.iter().position(|s| s.kind == StageKind::Spec);
-        let build = line.stages.iter().position(|s| s.kind == StageKind::Build);
-        assert!(spec.is_some() && spec < build);
-        assert!(line.stages.iter().any(|s| s.kind == StageKind::Qc));
     }
 
     #[test]

@@ -1180,7 +1180,7 @@ mod tests {
             WorkItemId::numbered(n),
             CityId::new("web"),
             "A change",
-            Pipeline::change(),
+            Pipeline::feature(),
             Some(Timestamp(made)),
         );
         item.stage = item
@@ -1344,7 +1344,7 @@ mod command_tests {
             WorkItemId::numbered(1),
             CityId::new("web"),
             "A change",
-            Pipeline::change(),
+            Pipeline::feature(),
             None,
         ))
         .unwrap();

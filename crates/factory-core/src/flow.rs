@@ -1272,6 +1272,33 @@ mod tests {
         go(&i, report(&i, ReportStatus::Done))
     }
 
+    /// A line whose Build goes straight to QC, as a user's own line may, and
+    /// as orders made on the removed `change` line still do.
+    fn unreviewed_line() -> Pipeline {
+        let mut line = Pipeline::feature();
+        line.id = "change".into();
+        line.stages.retain(|s| s.kind != StageKind::Review);
+        line
+    }
+
+    /// An order carries its own copy of its line, so one made before the
+    /// `change` line was removed still finishes on it.
+    #[test]
+    fn a_stored_order_on_a_removed_line_still_ships() {
+        let line = unreviewed_line();
+        assert!(!Pipeline::built_ins().iter().any(|l| l.id == line.id));
+        let json = serde_json::to_string(&at_spec_gate(line)).unwrap();
+        let i: WorkItem = serde_json::from_str(&json).unwrap();
+        let i = go(&i, Event::Verdict(Verdict::Accept));
+        assert_eq!(i.stage_kind(), Some(StageKind::Build));
+        let i = go(&i, Event::Dispatched);
+        let i = go(&i, report(&i, ReportStatus::Done));
+        assert_eq!(i.stage_kind(), Some(StageKind::Qc));
+        let i = go(&i, Event::Verdict(Verdict::Accept));
+        assert_eq!(i.stage_kind(), Some(StageKind::Ship));
+        assert!(matches!(shipped(&i).state, ItemState::Shipped { .. }));
+    }
+
     /// A fresh order at its proposal gate: Spec has reported.
     fn at_spec_gate(line: Pipeline) -> WorkItem {
         let mut i = WorkItem::new(WorkItemId::numbered(70), CityId::new("web"), "t", line, AT);
@@ -1383,7 +1410,7 @@ mod tests {
 
     #[test]
     fn designs_issue_verdict_waits_for_the_user_even_at_a_never_gate() {
-        let mut line = Pipeline::change();
+        let mut line = unreviewed_line();
         line.stages[2].gate = GatePolicy::Never;
         let i = issue_item(line);
         let verdict = answer(IssueRecommendation::Comment);
@@ -1413,7 +1440,7 @@ mod tests {
 
     #[test]
     fn an_issue_verdict_is_ignored_off_an_issue() {
-        let mut line = Pipeline::change();
+        let mut line = unreviewed_line();
         line.stages[2].gate = GatePolicy::Never;
         let mut i = WorkItem::new(WorkItemId::numbered(72), CityId::new("web"), "t", line, AT);
         enter(&mut i, 0, AT);
@@ -1435,7 +1462,7 @@ mod tests {
 
     #[test]
     fn an_approved_proposal_runs_to_ship_through_a_never_gate() {
-        let mut line = Pipeline::change();
+        let mut line = unreviewed_line();
         line.stages[4].gate = GatePolicy::Never;
         let i = at_spec_gate(line);
         let i = go(&i, Event::Verdict(Verdict::Accept));
@@ -1451,7 +1478,7 @@ mod tests {
     #[test]
     fn an_always_gate_lists_only_real_reasons() {
         let i = go(
-            &at_spec_gate(Pipeline::change()),
+            &at_spec_gate(unreviewed_line()),
             Event::Verdict(Verdict::Accept),
         );
         let i = go(&i, Event::Dispatched);
@@ -1473,7 +1500,7 @@ mod tests {
     /// A `never` gate passes even with a doubt; the doubt goes on the trail.
     #[test]
     fn a_never_gate_passes_a_doubt_and_notes_it() {
-        let mut line = Pipeline::change();
+        let mut line = unreviewed_line();
         line.stages[4].gate = GatePolicy::Never;
         let i = go(&at_spec_gate(line), Event::Verdict(Verdict::Accept));
         let mut i = go(&i, Event::Dispatched);
@@ -1526,7 +1553,7 @@ mod tests {
 
     #[test]
     fn an_approved_proposal_still_stops_at_qc_on_a_doubt() {
-        let i = at_spec_gate(Pipeline::change());
+        let i = at_spec_gate(unreviewed_line());
         let i = go(&i, Event::Verdict(Verdict::Accept));
         let mut i = go(&i, Event::Dispatched);
         i.doubts.push("the tests are thin".into());
@@ -1613,7 +1640,7 @@ mod tests {
 
     #[test]
     fn a_watch_stage_sets_the_window() {
-        let mut line = Pipeline::change();
+        let mut line = unreviewed_line();
         for s in &mut line.stages {
             s.gate = GatePolicy::Never;
         }

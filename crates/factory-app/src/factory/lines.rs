@@ -279,7 +279,7 @@ mod tests {
         let ours = found.iter().find(|l| l.id == "bug-fix").unwrap();
         assert_eq!(ours.name, "Bug fix (ours)");
         assert!(matches!(ours.origin, LineOrigin::Profile(_)));
-        assert!(found.iter().any(|l| l.id == "change"), "built-ins remain");
+        assert!(found.iter().any(|l| l.id == "feature"), "built-ins remain");
         assert_eq!(errors.len(), 1);
         assert_eq!(errors[0].file, "broken.toml");
         assert!(find("broken").unwrap_err().contains("broken.toml"));

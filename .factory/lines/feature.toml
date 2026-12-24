@@ -1,5 +1,5 @@
 name = "Feature change"
-accepts = ["feature"]
+accepts = ["feature", "chore"]
 autonomy = 2
 isolation = "isolated"
 repair_loops = 2

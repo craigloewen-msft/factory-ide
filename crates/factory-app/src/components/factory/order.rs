@@ -1971,7 +1971,7 @@ mod packet_tests {
     fn only_completed_work_gets_a_final_report() {
         assert!(final_report(&at_qc(Pipeline::bug_fix(), StageKind::Spec)).is_none());
         assert!(final_report(&at_qc(Pipeline::pr_review(), StageKind::Review)).is_none());
-        let mut item = at_qc(Pipeline::change(), StageKind::Build);
+        let mut item = at_qc(Pipeline::feature(), StageKind::Review);
         item.report.as_mut().unwrap().status = factory_core::ReportStatus::Blocked;
         assert!(final_report(&item).is_none());
         item.report = None;

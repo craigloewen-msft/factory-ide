@@ -223,6 +223,7 @@ pub(crate) fn ItemCard(item: WorkItem) -> impl IntoView {
     let (label, tint) = pill_of(&item.state);
     let tag = match item.line.id.as_str() {
         "bug-fix" => "bug",
+        // `change` was removed; orders made on it keep their tag.
         "change" | "feature" => "feat",
         "pr-review" => "review",
         _ => "chore",
@@ -722,15 +723,11 @@ mod tests {
     }
 
     fn item() -> WorkItem {
-        let line = Pipeline::built_ins()
-            .into_iter()
-            .find(|l| l.id == "change")
-            .unwrap();
         WorkItem::new(
             WorkItemId::numbered(1),
             CityId::new("web"),
             "Fix it",
-            line,
+            Pipeline::feature(),
             None,
         )
     }

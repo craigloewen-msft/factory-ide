@@ -103,6 +103,7 @@ pub fn load(root: &Path, items: &[WorkItem]) -> Vec<Request> {
                     {
                         r.triage = Some(fallback(&r, &lines::all().0));
                     }
+                    move_off_removed_line(&mut r);
                     Some(r)
                 }
                 Err(e) => {
@@ -134,6 +135,20 @@ pub fn load(root: &Path, items: &[WorkItem]) -> Vec<Request> {
     }
     requests.sort_by_key(Request::number);
     requests
+}
+
+/// The built-in `change` line was folded into `feature`. A request still to be
+/// decided that suggests it would otherwise make the user pick a line again.
+/// A line of the user's own called `change` is left alone.
+fn move_off_removed_line(r: &mut Request) {
+    if !r.state.is_open() && !matches!(r.state, RequestState::Duplicate { .. }) {
+        return;
+    }
+    if let Some(t) = r.triage.as_mut().filter(|t| t.line == "change") {
+        if !lines::own_file("change").exists() {
+            t.line = "feature".into();
+        }
+    }
 }
 
 fn next_number(requests: &[Request]) -> u64 {
@@ -1806,7 +1821,7 @@ pub async fn set_aside(id: &RequestId) -> Result<Request, String> {
         if pull {
             Pipeline::pr_review()
         } else {
-            Pipeline::change()
+            Pipeline::feature()
         },
         |item| {
             item.title = r.title.clone();
@@ -2194,15 +2209,15 @@ mod pr_tests {
         let mut r: Request = serde_json::from_value(serde_json::json!({
             "id":"RQ-1", "project":"p", "source":"issues", "kind":"github-issues",
             "title":"Broken link", "body":"", "trust":"untrusted", "state":"Triaging",
-            "line_hint":"change"
+            "line_hint":"feature"
         }))
         .unwrap();
         let lines = Pipeline::built_ins();
         let report = super::fallback(&r, &lines);
         assert_eq!((report.size, report.risk), (Size::M, Risk::High));
-        assert_eq!(report.line, "change");
+        assert_eq!(report.line, "feature");
         assert!(matches!(
-            factory_core::intake::decide(&report, Some(&Pipeline::change()), r.trust, false),
+            factory_core::intake::decide(&report, Some(&Pipeline::feature()), r.trust, false),
             factory_core::intake::Decision::NeedsYou { .. }
         ));
         r.line_hint = Some("pr-review".into());
@@ -2216,12 +2231,10 @@ mod pr_tests {
     fn a_fix_goes_on_the_line_triage_picked_if_it_builds() {
         let lines = [
             Pipeline::bug_fix(),
-            Pipeline::change(),
             Pipeline::feature(),
             Pipeline::pr_review(),
         ];
         assert_eq!(super::pick_fix_line(&lines, Some("feature")).id, "feature");
-        assert_eq!(super::pick_fix_line(&lines, Some("change")).id, "change");
         assert_eq!(
             super::pick_fix_line(&lines, Some("pr-review")).id,
             "bug-fix"
@@ -2267,7 +2280,7 @@ mod restart_tests {
             WorkItemId::numbered(7),
             CityId::new("web"),
             "A change",
-            Pipeline::change(),
+            Pipeline::feature(),
             None,
         );
         if settled {
