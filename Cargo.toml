@@ -41,6 +41,25 @@ similar = { version = "2", features = ["inline"] }
 # I/O, so it crosses to wasm with `factory-core`.
 toml = { version = "0.9", default-features = false, features = ["parse", "serde"] }
 
+# Declared by more than one crate. Versions live here so they cannot drift
+# apart; each crate still lists the features it needs (they are additive) and
+# whether the dependency is optional for it.
+tokio = { version = "1", default-features = false }
+thiserror = "2"
+regex = "1"
+libc = "0.2"
+base64 = "0.22"
+futures = "0.3"
+futures-util = "0.3"
+tempfile = "3"
+
+# One place to tighten lints for every crate. Each crate opts in with
+# `[lints] workspace = true`.
+[workspace.lints.rust]
+# Spelling a path out (`std::mem::take`) when it is already imported is noise
+# a reader has to check for meaning.
+unused_qualifications = "warn"
+
 # Native dev/test builds. Full DWARF is the bulk of what the compiler writes
 # and the linker reads. Keep line tables for our crates' panic backtraces and
 # omit debug info from dependencies.

@@ -1291,12 +1291,6 @@ mod transcript_tests {
         );
 
         assert_eq!(
-            kingdom.pending_plans().count(),
-            0,
-            "a subagent reports to the agent that sent it, never to the user"
-        );
-
-        assert_eq!(
             kingdom
                 .subagents_of(&parent.id, "call-1")
                 .map(|p| p.id.clone())
@@ -1466,34 +1460,6 @@ mod transcript_tests {
             Workspace::in_place("/dev/testburg"),
             Isolation::Shared,
         )
-    }
-
-    /// A discussion reads its run's worktree, can change nothing, and is kept
-    /// off the map and out of the review queue: it is not work.
-    #[test]
-    fn a_discussion_is_read_only_and_is_not_work() {
-        let run = working();
-        let item = crate::work::WorkItemId::numbered(3);
-        let talk = Plan::discussing(PlanId::new("plan-2"), &run, &item, "Fix it", "Why?");
-        assert_eq!(talk.permissions, Permissions::ReadOnly);
-        assert_eq!(talk.workspace, run.workspace);
-        assert!(talk.is_discussion() && !talk.is_subagent());
-        assert_eq!(talk.managed_by, None);
-
-        let mut waiting = talk.clone();
-        waiting.status = PlanStatus::AwaitingReview;
-        let kingdom = Kingdom {
-            name: "Testburg".into(),
-            root: "/dev".into(),
-            cities: Vec::new(),
-            windows_projects: None,
-            plans: vec![waiting],
-            sandbox: false,
-            items: Vec::new(),
-            requests: Vec::new(),
-        };
-        assert_eq!(kingdom.plans_in(&run.city).count(), 0);
-        assert_eq!(kingdom.pending_plans().count(), 0);
     }
 
     /// Queued words are heard oldest-first, and only when asked for.

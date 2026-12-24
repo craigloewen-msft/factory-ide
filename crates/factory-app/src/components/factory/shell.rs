@@ -313,11 +313,11 @@ pub fn Shell() -> impl IntoView {
                         use leptos::wasm_bindgen::JsCast;
                         let inside = ev
                             .related_target()
-                            .and_then(|t| t.dyn_into::<leptos::web_sys::Node>().ok())
+                            .and_then(|t| t.dyn_into::<web_sys::Node>().ok())
                             .zip(
                                 ev
                                     .current_target()
-                                    .and_then(|t| t.dyn_into::<leptos::web_sys::Node>().ok()),
+                                    .and_then(|t| t.dyn_into::<web_sys::Node>().ok()),
                             )
                             .is_some_and(|(to, me)| me.contains(Some(&to)));
                         if !inside {
@@ -635,7 +635,7 @@ mod tests {
             plan("plan-b", PlanStatus::AwaitingReview),
             plan("plan-c", PlanStatus::Failed),
         ];
-        let t = tally(&[], &plans, &factory_core::ProjectFilter::all(), |_| None);
+        let t = tally(&[], &plans, &ProjectFilter::all(), |_| None);
         assert_eq!(
             t.awaiting, 0,
             "Quality control shows nothing, yet its badge says {}",

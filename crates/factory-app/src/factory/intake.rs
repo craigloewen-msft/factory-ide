@@ -175,7 +175,7 @@ pub fn sources() -> Result<SourcesFile, String> {
     match std::fs::read_to_string(sources_path()) {
         Ok(text) => SourcesFile::parse(&text),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(SourcesFile {
-            sources: vec![factory_core::SourceSpec {
+            sources: vec![SourceSpec {
                 name: "Pull requests".into(),
                 kind: SourceKind::PullRequests,
                 projects: vec![],
@@ -782,7 +782,7 @@ async fn poll_source(
 
     // What the listing no longer shows -- reviewed, closed, merged -- is
     // read one by one, while the factory still has a stake in it.
-    let shown: std::collections::HashSet<u64> = listed.iter().map(|l| l.number).collect();
+    let shown: HashSet<u64> = listed.iter().map(|l| l.number).collect();
     let stale = unlisted(project, &prefix, &shown);
     for number in stale.into_iter().take(MOST_LOOKED_UP) {
         // Unread is no news: nothing is closed because `gh` failed.
@@ -894,7 +894,7 @@ fn may_take_in(project: &CityId, most_open: usize) -> bool {
 /// The numbers of pull requests or issues under `prefix` the factory still
 /// has a stake in -- a request in intake, an open item, or a reviewed one it
 /// watches -- that `shown` does not list. Oldest first.
-fn unlisted(project: &CityId, prefix: &str, shown: &std::collections::HashSet<u64>) -> Vec<u64> {
+fn unlisted(project: &CityId, prefix: &str, shown: &HashSet<u64>) -> Vec<u64> {
     let Ok(k) = lock() else { return Vec::new() };
     let number = |e: &External| {
         let base = format!("{prefix}{}", e.number);
@@ -1072,7 +1072,7 @@ fn record_reviewed(
     engine::record_settled(
         project,
         &format!("Review {}: {}", external.label(), l.title),
-        factory_core::Pipeline::pr_review(),
+        Pipeline::pr_review(),
         |item| {
             item.title = l.title.clone();
             item.external = Some(external.clone());
@@ -1592,9 +1592,9 @@ pub async fn set_aside(id: &RequestId) -> Result<Request, String> {
         &r.project,
         &r.title,
         if pull {
-            factory_core::Pipeline::pr_review()
+            Pipeline::pr_review()
         } else {
-            factory_core::Pipeline::change()
+            Pipeline::change()
         },
         |item| {
             item.title = r.title.clone();
@@ -1672,9 +1672,9 @@ pub async fn restart(id: &RequestId) -> Result<Request, String> {
             Some(i) if i.state.is_settled() => {
                 match (i.pull_request_number(), engine::project_root(&i.project)) {
                     (Some(n), Some(root)) => Some(
-                        crate::github::pull_state(&root, n)
+                        github::pull_state(&root, n)
                             .await
-                            .map(|s| matches!(s, crate::github::PullState::Open { .. })),
+                            .map(|s| matches!(s, github::PullState::Open { .. })),
                     ),
                     _ => None,
                 }

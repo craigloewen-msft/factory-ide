@@ -160,8 +160,11 @@ pub struct Plan {
     /// at QC and the engine ships it.
     #[serde(default)]
     pub managed_by: Option<crate::work::WorkItemId>,
-    /// The work item this plan is a side conversation about, when the user
-    /// opened one at QC to ask questions. See [`Plan::discussing`].
+    /// The work item this plan is a side conversation about.
+    ///
+    /// Nothing opens one any more -- "Ask Copilot" replaced them with a
+    /// terminal -- but records from before still carry it, and the engine
+    /// still closes a live one when its item is settled.
     #[serde(default)]
     pub discusses: Option<crate::work::WorkItemId>,
     /// What this plan is allowed to do to the world, right now.
@@ -772,33 +775,6 @@ impl Plan {
         }
     }
 
-    /// A side conversation about work item `item`, whose run is `run`.
-    ///
-    /// It reads the run's worktree and can change nothing: read-only
-    /// permissions, no network of its own, and never a proposal. It is not a
-    /// subagent -- the user talks to it -- and not a run -- the line never
-    /// drives it -- so the item's state is untouched by anything said here.
-    pub fn discussing(
-        id: PlanId,
-        run: &Plan,
-        item: &crate::work::WorkItemId,
-        title: &str,
-        question: impl Into<String>,
-    ) -> Self {
-        let mut plan = Self::opened(
-            id,
-            run.city.clone(),
-            question,
-            &run.choice(),
-            run.workspace.clone(),
-            Isolation::Shared,
-        );
-        plan.title = format!("Discussing {item}: {title}");
-        plan.permissions = Permissions::ReadOnly;
-        plan.discusses = Some(item.clone());
-        plan
-    }
-
     /// True for a side conversation the user opened about a work item.
     pub fn is_discussion(&self) -> bool {
         self.discusses.is_some()
@@ -1189,15 +1165,6 @@ impl Plan {
         &self.review_notes
     }
 
-    /// The notes standing against one file, for that file's own gutter.
-    ///
-    /// The panel shows one file and the margin shows the whole review, so this
-    /// is the narrowing between them. Kept here rather than filtered in the
-    /// view so both readers agree on what "a note on this file" means.
-    pub fn review_notes_on<'a>(&'a self, path: &'a str) -> impl Iterator<Item = &'a ReviewNote> {
-        self.review_notes.iter().filter(move |n| n.path == path)
-    }
-
     /// The user accepts the standing proposal, and the model gains its tools.
     ///
     /// The single door from proposing to working, so a plan cannot end up with
@@ -1305,7 +1272,7 @@ impl Plan {
     ///
     /// Never for a subagent. A subagent reports to the model that sent it and
     /// nothing about it is ever put to the user, which is the same rule
-    /// [`Kingdom::pending_plans`] and the rail's own filter keep.
+    /// the rail's own filter keeps.
     pub fn wants_attention(&self) -> Option<Attention> {
         if self.is_subagent() {
             return None;
@@ -1561,7 +1528,7 @@ mod proposal_tests {
     fn a_proposal_retitles_the_plan_but_not_its_branch() {
         let mut plan = proposing();
         assert_eq!(plan.title, "Fix the off-by-one");
-        assert_eq!(plan.slug, crate::naming::slugify("Fix the parser"));
+        assert_eq!(plan.slug, naming::slugify("Fix the parser"));
 
         plan.propose("Rewrite the lexer instead", "Bigger than it looked.");
         assert_eq!(
@@ -1570,7 +1537,7 @@ mod proposal_tests {
         );
         assert_eq!(
             plan.slug,
-            crate::naming::slugify("Fix the parser"),
+            naming::slugify("Fix the parser"),
             "the branch is already cut and must not drift"
         );
     }
@@ -1716,7 +1683,7 @@ mod proposal_tests {
 
         let changes = revised.changes().expect("a revision can be read as a diff");
         assert!(
-            !crate::proposal::unchanged(&changes),
+            !proposal::unchanged(&changes),
             "a revision that moved a line must read as having moved it"
         );
     }
@@ -1891,23 +1858,6 @@ mod review_note_tests {
             plan.review_notes().is_empty(),
             "draining leaves nothing to be sent a second time"
         );
-    }
-
-    /// The panel shows one file; the margin shows the whole review. This is the
-    /// narrowing between them, and it lives on the plan so both agree.
-    #[test]
-    fn the_notes_on_one_file_are_only_that_files() {
-        let mut plan = working();
-        plan.annotate_file("src/lex.rs", 1, NoteSide::Working, "a", "first")
-            .expect("annotatable");
-        plan.annotate_file("src/main.rs", 2, NoteSide::Working, "b", "second")
-            .expect("annotatable");
-        plan.annotate_file("src/lex.rs", 9, NoteSide::Working, "c", "third")
-            .expect("annotatable");
-
-        let lines: Vec<u32> = plan.review_notes_on("src/lex.rs").map(|n| n.line).collect();
-        assert_eq!(lines, vec![1, 9]);
-        assert_eq!(plan.review_notes_on("nothing.rs").count(), 0);
     }
 
     /// A plan recorded before line review existed must still load. Written as
@@ -2503,14 +2453,14 @@ mod isolation_tests {
             Workspace::in_place("/dev/testburg"),
             Isolation::Shared,
         );
-        root.managed_by = Some(crate::work::WorkItemId::numbered(7));
+        root.managed_by = Some(WorkItemId::numbered(7));
         let child = Plan::spawned(PlanId::new("plan-c"), &root, "call-1", "Look");
         let grandchild = Plan::spawned(PlanId::new("plan-g"), &child, "call-2", "Click");
         let mut k = Kingdom::unopened();
         k.plans = vec![root, child.clone(), grandchild.clone()];
         assert_eq!(
             k.managing_item(&grandchild.id),
-            Some(crate::work::WorkItemId::numbered(7))
+            Some(WorkItemId::numbered(7))
         );
 
         // An unmanaged loop of parents ends rather than spinning.
@@ -2559,7 +2509,6 @@ mod isolation_tests {
 
         assert_eq!(child.permissions, Permissions::Browse);
         assert!(!child.permissions.is_full());
-        assert!(!child.permissions.can_propose());
     }
 
     /// A subagent can be sent to a model other than its parent's -- and takes

@@ -73,7 +73,7 @@ impl Tool for Skill {
         let skills = crate::skills::discover(shop.root());
 
         match crate::skills::invoke(name, args, &skills) {
-            Ok(invocation) => ToolOutcome::done(invocation.body),
+            Ok(body) => ToolOutcome::done(body),
             Err(why) => Refusal::Refused(why).into(),
         }
     }

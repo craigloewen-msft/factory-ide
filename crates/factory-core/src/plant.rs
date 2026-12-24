@@ -76,5 +76,5 @@ pub struct PlantStatus {
     /// The slot each running item holds now: an agent's while its run waits
     /// on the model, a general one while it waits on a tool call.
     #[serde(default)]
-    pub holding: Vec<(crate::work::WorkItemId, crate::work::SlotKind)>,
+    pub holding: Vec<(WorkItemId, crate::work::SlotKind)>,
 }

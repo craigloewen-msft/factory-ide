@@ -1,23 +1,14 @@
 //! # factory-core
 //!
-//! The domain model for Kingdom IDE. This crate is deliberately free of I/O and
+//! The factory's domain model. This crate is deliberately free of I/O and
 //! of any dependency on Leptos, Axum or the filesystem, because it compiles to
 //! **both** the native server and the `wasm32` browser bundle. Every type the UI
 //! renders and the server produces is defined exactly once, right here.
 //!
-//! ## The metaphor, as types
-//!
-//! | Metaphor            | Type        | Meaning                                    |
-//! |---------------------|-------------|--------------------------------------------|
-//! | Kingdom             | [`Kingdom`] | the dev folder you opened                  |
-//! | City                | [`City`]    | one project directory inside it            |
-//! | Architectural Plan  | [`Plan`]    | a proposal, drafted by a model, awaiting review |
-//!
-//! A plan is deliberately both the unit of work and the unit of review. There
-//! is no separate agent entity: the user reviews proposals, not agents, and
-//! which model is drafting is an attribute of the plan.
-//!
-//! See `AGENTS.md` at the repository root for the philosophy behind this.
+//! Types are named for what they are, not for what the UI calls them: a work
+//! order on screen is a [`work::WorkItem`] driving a [`Plan`] here, and a
+//! project is a [`City`] inside the opened folder, a [`Kingdom`]. The full
+//! translation is the naming table in `AGENTS.md` at the repository root.
 
 pub mod charter;
 pub mod discussion;
@@ -59,7 +50,6 @@ pub use intake::{
     SourceKind, SourceSpec, SourcesFile, TriageReport, Trust,
 };
 pub use lease::{Grant, Held, LeaseBook, LeaseMode, Leased};
-pub use metrics::Metrics;
 pub use model::*;
 pub use permissions::*;
 pub use pipeline::{

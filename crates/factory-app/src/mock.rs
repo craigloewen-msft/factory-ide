@@ -7,11 +7,9 @@
 //! # Why write real files at all
 //!
 //! It would be less work to fabricate a `Vec<City>` in memory. That would test
-//! a code path that never runs: `scan.rs`'s depth cap, its per-folder pruning
-//! into `extra_files`, its `SKIP_DIRS` and its marker sniffing are exactly the
-//! behaviour worth rehearsing, and faking above them means they are first
-//! exercised by a real monorepo on the user's machine. Writing real bytes also
-//! gives a future agent with hands somewhere to actually act.
+//! a code path that never runs: `scan.rs`'s `SKIP_DIRS` and its marker
+//! sniffing are behaviour worth rehearsing, and the plans a proving ground runs
+//! need real files to read, search and change.
 //!
 //! # The safety rule
 //!
@@ -453,16 +451,22 @@ mod tests {
                 declared.name, declared.stack, found.kind
             );
 
-            let expected = fixture
-                .expand()
-                .iter()
-                .filter(|f| f.city == declared.name)
-                .count();
-            assert_eq!(
-                found.file_count, expected,
-                "city {} declared {expected} files but scanned {}",
-                declared.name, found.file_count
+            let planned = fixture.expand();
+            let declared_files: Vec<_> =
+                planned.iter().filter(|f| f.city == declared.name).collect();
+            assert!(
+                !declared_files.is_empty(),
+                "{} declares files",
+                declared.name
             );
+            for file in declared_files {
+                assert!(
+                    root.join(&declared.name).join(&file.path).is_file(),
+                    "{}/{} was declared but not written",
+                    declared.name,
+                    file.path
+                );
+            }
 
             assert_eq!(
                 found.has_git,

@@ -432,7 +432,7 @@ mod tests {
         let tw = stopped(StopKind::TestWeakened, StageKind::Build);
         assert_eq!(kinds(&tw), vec![SendBack, AllowOnce, Scrap]);
         let mut rc = stopped(StopKind::ResourceCollision, StageKind::Build);
-        rc.line.isolation = crate::Isolation::Shared;
+        rc.line.isolation = Isolation::Shared;
         assert_eq!(kinds(&rc), vec![OwnNetwork, Retry, Scrap]);
         let mut isolated = rc.clone();
         isolated.isolation = Some(Isolation::Isolated);

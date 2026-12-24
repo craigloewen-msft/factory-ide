@@ -319,7 +319,7 @@ fn job(input: &Value) -> Result<Arc<Job>, Refusal> {
 /// Where op=run starts: the workspace root, or the `dir` under it. A `dir`
 /// that is absolute, climbs out of the root or does not exist is refused here,
 /// so the model reads one clear reason rather than a `cd:` error mid-chain.
-fn working_dir(input: &Value, root: &std::path::Path) -> Result<std::path::PathBuf, Refusal> {
+fn working_dir(input: &Value, root: &std::path::Path) -> Result<PathBuf, Refusal> {
     use std::path::{Component, Path};
     let Some(dir) = input
         .get("dir")

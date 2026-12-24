@@ -139,10 +139,8 @@ pub(crate) mod tests {
             name: "testburg".into(),
             path: "testburg".into(),
             kind: CityKind::Rust,
-            file_count: 1,
             has_git: true,
             dirty_files: 0,
-            structure: None,
         }];
 
         let of = |id: &str| {
@@ -204,10 +202,8 @@ pub(crate) mod tests {
             name: "shopfront".into(),
             path: "shopfront".into(),
             kind: CityKind::Node,
-            file_count: 1,
             has_git: true,
             dirty_files: 0,
-            structure: None,
         }];
         kingdom.plans = ["plan-1", "plan-2"]
             .into_iter()
@@ -404,10 +400,8 @@ pub(crate) mod tests {
             name: "slowburg".into(),
             path: "slowburg".into(),
             kind: CityKind::Rust,
-            file_count: 1,
             has_git: false,
             dirty_files: 0,
-            structure: None,
         };
         // The mock's slow scenario sleeps three seconds before it answers.
         let mut plan = Plan::opened(
@@ -474,10 +468,8 @@ pub(crate) mod tests {
             name: "testburg".into(),
             path: "testburg".into(),
             kind: CityKind::Rust,
-            file_count: 1,
             has_git: false,
             dirty_files: 0,
-            structure: None,
         };
         let mut plan = Plan::opened(
             PlanId::new("plan-briefing"),
@@ -1034,7 +1026,7 @@ pub(crate) mod tests {
             "Make the tests pass",
             &ModelChoice::new("mock", None),
             Workspace {
-                mode: factory_core::WorkspaceMode::Fresh,
+                mode: WorkspaceMode::Fresh,
                 path: "/dev/testburg/.kingdom/abc".into(),
                 branch: Some("kingdom/make-the-tests-pass".into()),
                 id: Some("abc".into()),
@@ -1123,7 +1115,7 @@ pub(crate) mod tests {
             PlanId::new("plan-1"),
             factory_core::CityId::new("c1"),
             "Fix the parser",
-            &factory_core::ModelChoice::new("mock", None),
+            &ModelChoice::new("mock", None),
             factory_core::Workspace::in_place("/dev/testburg"),
             Isolation::Shared,
         )

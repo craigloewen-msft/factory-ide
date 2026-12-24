@@ -154,12 +154,8 @@ pub struct CityBrief {
     /// Absolute path on the host machine.
     pub path: String,
     pub stack: String,
-    pub file_count: usize,
     pub has_git: bool,
     pub dirty_files: usize,
-    /// A handful of real paths from the city, so the model can name actual
-    /// files rather than inventing plausible ones.
-    pub notable_paths: Vec<String>,
 }
 
 impl CityBrief {
@@ -173,34 +169,9 @@ impl CityBrief {
             name: city.name.clone(),
             path: workspace.path.clone(),
             stack: city.kind.label().to_string(),
-            file_count: city.file_count,
             has_git: city.has_git,
             dirty_files: city.dirty_files,
-            notable_paths: notable_paths(city, 40),
         }
-    }
-
-    /// Renders the brief as the system prompt's project section.
-    pub fn render(&self) -> String {
-        let mut out = format!(
-            "Project: {}\nAbsolute path: {}\nStack: {}\nFiles: {}\n",
-            self.name, self.path, self.stack, self.file_count
-        );
-        if self.has_git {
-            out.push_str(&format!(
-                "Git: yes ({} uncommitted file(s))\n",
-                self.dirty_files
-            ));
-        } else {
-            out.push_str("Git: no\n");
-        }
-        if !self.notable_paths.is_empty() {
-            out.push_str("\nSome files in this project:\n");
-            for p in &self.notable_paths {
-                out.push_str(&format!("  {p}\n"));
-            }
-        }
-        out
     }
 }
 
@@ -256,10 +227,6 @@ impl Acts {
         }
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.calls.is_empty()
-    }
-
     /// The same calls, with what the model said in words as it asked for them.
     ///
     /// A builder rather than a fourth constructor because a provider reads the
@@ -280,10 +247,6 @@ impl Acts {
             opaque: Default::default(),
         });
         self
-    }
-
-    pub fn len(&self) -> usize {
-        self.calls.len()
     }
 }
 
@@ -627,46 +590,4 @@ pub async fn open(choice: &ModelChoice) -> Result<Box<dyn Model>, ModelError> {
             choice.model
         ))),
     }
-}
-
-/// Real paths from a city, preferring source files, so a model can ground its
-/// answer in files that exist.
-fn notable_paths(city: &City, want: usize) -> Vec<String> {
-    use factory_core::{Folder, Language};
-
-    fn walk(d: &Folder, out: &mut Vec<(bool, u64, String)>) {
-        for b in &d.source_files {
-            let is_source = matches!(
-                b.language,
-                Language::Rust
-                    | Language::Web
-                    | Language::Python
-                    | Language::Go
-                    | Language::Systems
-            );
-            out.push((is_source, b.bytes, b.path.clone()));
-        }
-        for child in &d.children {
-            walk(child, out);
-        }
-    }
-
-    let Some(structure) = &city.structure else {
-        return Vec::new();
-    };
-
-    let mut found = Vec::new();
-    walk(structure, &mut found);
-    // Source first, then larger files, then alphabetical -- deterministic, so
-    // the same project always produces the same brief.
-    found.sort_by(|a, b| {
-        b.0.cmp(&a.0)
-            .then_with(|| b.1.cmp(&a.1))
-            .then_with(|| a.2.cmp(&b.2))
-    });
-    found
-        .into_iter()
-        .take(want)
-        .map(|(_, _, path)| path)
-        .collect()
 }

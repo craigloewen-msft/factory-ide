@@ -25,36 +25,6 @@ pub fn default_plans(cities: &[City]) -> Vec<Plan> {
     crate::sample::starter_plans(cities)
 }
 
-/// A single settled plan, and nothing else.
-///
-/// For looking at a fixture whose map is almost empty -- useful when the thing
-/// being examined is the terrain or the skyline rather than the model.
-pub fn quiet_plans(cities: &[City]) -> Vec<Plan> {
-    let Some(city) = cities.first() else {
-        return Vec::new();
-    };
-
-    let mut plan = Plan::opened(
-        PlanId::new("plan-quiet"),
-        city.id.clone(),
-        "Tidy the documentation",
-        &ModelChoice::new("mock", None),
-        Workspace::in_place(&city.path),
-        Isolation::Shared,
-    );
-    plan.title = format!("The Quiet Works of {}", city.name);
-    plan.summary = "Nothing in flight. All is well.".into();
-    plan.status = PlanStatus::AwaitingReview;
-    plan.say(Speaker::Assistant, plan.summary.clone());
-
-    vec![plan]
-}
-
-/// A useful empty line for fixtures which want to concentrate on terrain.
-pub fn no_items(_cities: &[City], _plans: &[Plan]) -> Vec<WorkItem> {
-    Vec::new()
-}
-
 /// The default fixture's ordinary plans plus one modern pull-request review
 /// waiting at QC. The plan and work order are both durable records, as they
 /// are in production, so the test page exercises the real packet component.

@@ -1086,16 +1086,6 @@ pub fn station_of(item: &WorkItem) -> Option<Station> {
     })
 }
 
-/// Where work on `line` comes from, as the floor's flow map says it: the
-/// intake sources that can start it.
-pub fn intake_of(line: &crate::pipeline::Pipeline) -> &'static str {
-    if line.needs_pull_request() {
-        "Pull requests"
-    } else {
-        "Issues and manual requests"
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1105,15 +1095,6 @@ mod tests {
     use crate::{CityId, Isolation};
 
     const AT: Option<Timestamp> = Some(Timestamp(1));
-
-    #[test]
-    fn each_built_in_line_names_where_its_work_comes_from() {
-        assert_eq!(intake_of(&Pipeline::pr_review()), "Pull requests");
-        assert_eq!(
-            intake_of(&Pipeline::bug_fix()),
-            "Issues and manual requests"
-        );
-    }
 
     #[test]
     fn every_stage_falls_into_one_of_seven_stations() {
@@ -1636,7 +1617,7 @@ mod tests {
         for s in &mut line.stages {
             s.gate = GatePolicy::Never;
         }
-        let mut watch = crate::pipeline::Stage::of(StageKind::Watch);
+        let mut watch = Stage::of(StageKind::Watch);
         watch.window = Some("90m".into());
         line.stages.push(watch);
         let i = item(line, 1);

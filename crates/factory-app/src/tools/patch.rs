@@ -226,9 +226,9 @@ impl<'de> Deserialize<'de> for Edits {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         use serde::de::Error;
 
-        let raw = serde_json::Value::deserialize(deserializer)?;
+        let raw = Value::deserialize(deserializer)?;
         let value = match &raw {
-            serde_json::Value::String(text) => serde_json::from_str(text).map_err(|e| {
+            Value::String(text) => serde_json::from_str(text).map_err(|e| {
                 D::Error::custom(format!(
                     "`patches` was a string, and the JSON inside it did not parse: {e}"
                 ))

@@ -81,7 +81,7 @@ pub(crate) fn rail_clock() -> Memo<Option<Timestamp>> {
         // thirty seconds into the visit.
         set_now.set(browser_now());
 
-        if let Ok(handle) = leptos::leptos_dom::helpers::set_interval_with_handle(
+        if let Ok(handle) = set_interval_with_handle(
             move || set_now.set(browser_now()),
             std::time::Duration::from_millis(TICK_MS),
         ) {

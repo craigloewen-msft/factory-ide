@@ -393,9 +393,9 @@ impl MockModel {
                         tool: "think".to_string(),
                         input: serde_json::json!({
                             "thoughts": format!(
-                                "The request is {prompt:?}. {} is a {} project of {} files, so I \
+                                "The request is {prompt:?}. {} is a {} project, so I \
                                  should start by reading what is already there.",
-                                city.name, city.stack, city.file_count
+                                city.name, city.stack
                             )
                         }),
                     }])
@@ -412,11 +412,10 @@ impl MockModel {
                         "The request is {prompt:?}.\n\
                          Two ways at this: read the entry point and follow it outwards, or \
                          search for the names in the request and work back from there.\n\
-                         {} has {} files, which is small enough that following the entry \
-                         point costs little, and it gives me the call graph rather than a \
-                         pile of matches.\n\
+                         Following the entry point in {} costs little, and it gives me \
+                         the call graph rather than a pile of matches.\n\
                          Starting there.",
-                        city.name, city.file_count
+                        city.name
                     )),
                 ),
                 Some(result) => Reply::Spoke(Draft {
@@ -487,38 +486,18 @@ impl MockModel {
                 }),
             }),
 
-            Scenario::Plan | Scenario::Slow => {
-                // Still named in the reply *body*: that is chat output, and it
-                // is what makes the mock a useful rehearsal. What it no longer
-                // does is hand back a structured file list as though a model's
-                // guess were fact.
-                let named: Vec<&String> = city.notable_paths.iter().take(3).collect();
-                let listed = if named.is_empty() {
-                    "  (no files were scanned in this project)\n".to_string()
-                } else {
-                    named
-                        .iter()
-                        .map(|p| format!("  - {p}\n"))
-                        .collect::<String>()
-                };
-                Ok(Reply::Spoke(Draft {
-                    summary: format!(
-                        "Proposes changes to {} file(s) in {}.",
-                        named.len(),
-                        city.name
-                    ),
-                    body: format!(
-                        "On the request \"{}\":\n\n\
-                         {} is a {} project of {} files. I would begin here:\n\n{}\n\
+            Scenario::Plan | Scenario::Slow => Ok(Reply::Spoke(Draft {
+                summary: format!("Proposes a starting point in {}.", city.name),
+                body: format!(
+                    "On the request \"{}\":\n\n\
+                         {} is a {} project. I would begin at its entry point and \
+                         work outwards.\n\n\
                          (Drafted by the mock model — no real work was done.)",
-                        prompt.trim(),
-                        city.name,
-                        city.stack,
-                        city.file_count,
-                        listed
-                    ),
-                }))
-            }
+                    prompt.trim(),
+                    city.name,
+                    city.stack,
+                ),
+            })),
 
             // Propose on the first pass; once the user has accepted, act and
             // then speak. Which stage this is comes entirely from the
@@ -542,7 +521,7 @@ impl MockModel {
                     "# Tidy the edges of {}\n\n\
                      {revising}On the request \"{}\":\n\n\
                      ## What I would do\n\n\
-                     {} is a {} project of {} files. I would work through it in \
+                     {} is a {} project. I would work through it in \
                      three steps, checking after each.\n\n\
                      ## The changes\n\n\
                      1. Read the entry point and map what calls what.\n\
@@ -554,8 +533,7 @@ impl MockModel {
                     city.name,
                     prompt.trim(),
                     city.name,
-                    city.stack,
-                    city.file_count
+                    city.stack
                 );
 
                 Ok(Reply::Acts(
@@ -691,13 +669,12 @@ impl MockModel {
                 summary: format!("A reading of {} as it stands.", city.name),
                 body: format!(
                     "On the request \"{}\":\n\n\
-                     {} sits at {}. It is a {} project of {} files, {}.\n\n\
+                     {} sits at {}. It is a {} project, {}.\n\n\
                      (Drafted by the mock model — no real work was done.)",
                     prompt.trim(),
                     city.name,
                     city.path,
                     city.stack,
-                    city.file_count,
                     if city.has_git {
                         format!("under git with {} uncommitted file(s)", city.dirty_files)
                     } else {
@@ -1282,10 +1259,8 @@ mod tests {
                     name: "Testburg".into(),
                     path: "/dev/testburg".into(),
                     stack: "Rust".into(),
-                    file_count: 12,
                     has_git: true,
                     dirty_files: 2,
-                    notable_paths: vec!["src/lib.rs".into(), "src/main.rs".into()],
                 },
                 ..Default::default()
             },
@@ -1302,7 +1277,7 @@ mod tests {
     fn spoken(answer: Answer) -> Draft {
         match answer.reply {
             Reply::Spoke(d) => d,
-            Reply::Acts(a) => panic!("expected words, got {} tool call(s)", a.len()),
+            Reply::Acts(a) => panic!("expected words, got {} tool call(s)", a.calls.len()),
         }
     }
 
@@ -1353,7 +1328,7 @@ mod tests {
         let Reply::Acts(acts) = model.take_turn(&brief).await.unwrap().reply else {
             panic!("the first pass must ask to act, not speak");
         };
-        assert_eq!(acts.len(), 1);
+        assert_eq!(acts.calls.len(), 1);
         assert_eq!(acts.calls[0].tool, "think");
 
         // Exactly what the loop does between passes: record the call, settle it

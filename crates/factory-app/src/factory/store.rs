@@ -130,15 +130,6 @@ pub fn append_event(root: &Path, record: &EventRecord) -> std::io::Result<()> {
         .write_all(line.as_bytes())
 }
 
-/// Every recorded transition, oldest first.
-pub fn events(root: &Path) -> Vec<EventRecord> {
-    std::fs::read_to_string(drawer(root).join("events.jsonl"))
-        .unwrap_or_default()
-        .lines()
-        .filter_map(|l| serde_json::from_str(l).ok())
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

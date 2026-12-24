@@ -287,16 +287,6 @@ impl Kingdom {
         }
         None
     }
-
-    /// Plans still awaiting the user's judgement.
-    ///
-    /// Never a subagent: a subagent reports to the model that sent it, and
-    /// nothing about it is ever waiting on the user.
-    pub fn pending_plans(&self) -> impl Iterator<Item = &Plan> {
-        self.plans.iter().filter(|p| {
-            p.status == PlanStatus::AwaitingReview && !p.is_subagent() && !p.is_discussion()
-        })
-    }
 }
 
 /// A single project directory: one city in the kingdom.
@@ -307,17 +297,10 @@ pub struct City {
     /// Local folder name, or the absolute WSL path of a validated registration.
     pub path: String,
     pub kind: CityKind,
-    /// Rough size signal, used to scale the city on the map.
-    pub file_count: usize,
     /// Whether the project is a git repository.
     pub has_git: bool,
     /// Uncommitted changes, if known.
     pub dirty_files: usize,
-    /// The project's folder tree, from which the map builds its skyline.
-    ///
-    /// `None` when the structure was not scanned; the map then falls back to a
-    /// plain keep glyph, so every caller predating the skyline still works.
-    pub structure: Option<Folder>,
 }
 
 /// Only the ID and Windows path are durable. Availability is checked on open.
@@ -336,96 +319,10 @@ impl City {
     }
 }
 
-// ---------------------------------------------------------------------------
-// City structure -- the raw shape of a project on disk
-// ---------------------------------------------------------------------------
-
-/// One file in a project: a single building in its city.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct SourceFile {
-    pub name: String,
-    /// Path relative to the city root, which is what identifies this exact
-    /// building on the map.
-    pub path: String,
-    pub language: Language,
-    /// Size in bytes, which drives the building's height.
-    pub bytes: u64,
-}
-
-/// One rung of a directory listing: a single name inside a folder.
+/// The language a file is written in, which tints it in the review drawer.
 ///
-/// Deliberately **not** a variant of [`Folder`]. A `Folder` is a whole recursive
-/// subtree carrying aggregate weights, built once by the scanner for the map;
-/// this is one flat rung of a ladder, fetched on demand as the user opens a
-/// folder in the files rail. Nothing here is aggregated and nothing is pruned,
-/// which is the entire difference: the map's tree keeps the *largest* files and
-/// the files rail must keep *every* file or it is lying about the repository.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DirEntry {
-    pub name: String,
-    /// Path relative to the root being listed -- a plan's workspace -- which is
-    /// what identifies this entry and what is handed back to list a directory
-    /// one level down.
-    pub path: String,
-    pub is_dir: bool,
-    /// What tints the entry, reusing the map's own language colours so a `.rs`
-    /// file reads the same in the rail as it does on the skyline. Meaningless
-    /// for a directory, where it is [`Language::Other`].
-    pub language: Language,
-}
-
-/// One folder in a project: a district of its city.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct Folder {
-    pub name: String,
-    /// Path relative to the city root; empty for the root district.
-    pub path: String,
-    pub source_files: Vec<SourceFile>,
-    pub children: Vec<Folder>,
-    /// Files the scanner pruned rather than listing individually.
-    ///
-    /// Carrying the remainder as a count and a weight (instead of dropping it)
-    /// is what keeps the map honest: a folder with ten thousand files still
-    /// renders as heavy, even though only its largest files are named.
-    pub extra_files: usize,
-    pub extra_bytes: u64,
-}
-
-impl Folder {
-    pub fn new(name: impl Into<String>, path: impl Into<String>) -> Self {
-        Self {
-            name: name.into(),
-            path: path.into(),
-            source_files: Vec::new(),
-            children: Vec::new(),
-            extra_files: 0,
-            extra_bytes: 0,
-        }
-    }
-
-    /// Every file beneath this district, including pruned remainders.
-    pub fn total_files(&self) -> usize {
-        self.source_files.len()
-            + self.extra_files
-            + self.children.iter().map(Folder::total_files).sum::<usize>()
-    }
-
-    /// Total bytes beneath this district, including pruned remainders.
-    pub fn total_bytes(&self) -> u64 {
-        self.source_files.iter().map(|b| b.bytes).sum::<u64>()
-            + self.extra_bytes
-            + self.children.iter().map(Folder::total_bytes).sum::<u64>()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.total_files() == 0
-    }
-}
-
-/// The language a file is written in, which tints its building.
-///
-/// Colour is the fastest channel the user has for reading a city's composition
-/// at a glance, so this is a small, visually distinct set rather than an
+/// Colour is the fastest channel the user has for reading what a change
+/// touches at a glance, so this is a small, visually distinct set rather than an
 /// exhaustive language list; anything unrecognised falls to
 /// [`Language::Other`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -537,7 +434,7 @@ impl Language {
 
 /// What sort of project a city is, inferred from marker files.
 ///
-/// Purely cosmetic today (it picks the banner colour), but it is the natural
+/// Only named to the model today, but it is the natural
 /// hook for per-stack behaviour later, e.g. knowing that two Rust cities will
 /// contend for the same `~/.cargo` lock.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -551,18 +448,6 @@ pub enum CityKind {
 }
 
 impl CityKind {
-    /// Banner colour for the city's banner on the map.
-    pub fn banner_color(&self) -> &'static str {
-        match self {
-            CityKind::Rust => "#d97706",
-            CityKind::Node => "#16a34a",
-            CityKind::Python => "#2563eb",
-            CityKind::Go => "#0891b2",
-            CityKind::Mixed => "#7c3aed",
-            CityKind::Unknown => "#64748b",
-        }
-    }
-
     pub fn label(&self) -> &'static str {
         match self {
             CityKind::Rust => "Rust",

@@ -121,8 +121,6 @@ pub struct KingdomState {
     pub project: RwSignal<ProjectFilter>,
     /// Current width of the changes rail beside a work order's logbook.
     pub changes_width: RwSignal<f64>,
-    /// False shows only live plans; true also shows settled history.
-    pub show_all_plans: RwSignal<bool>,
     /// Set while a folder scan is in flight.
     pub loading: RwSignal<bool>,
     /// Most recent error, shown in the chat dock.
@@ -210,7 +208,6 @@ impl KingdomState {
             selected: RwSignal::new(None),
             project: RwSignal::new(ProjectFilter::all()),
             changes_width: RwSignal::new(DEFAULT_CHANGES_WIDTH),
-            show_all_plans: RwSignal::new(false),
             loading: RwSignal::new(false),
             error: RwSignal::new(None),
             choice: RwSignal::new(None),
@@ -878,7 +875,7 @@ impl KingdomWatch {
                 // cannot loop: after it lands, the ids are known.
                 if unknown > 0 {
                     leptos::task::spawn_local(async move {
-                        if let Ok(k) = crate::api::get_kingdom().await {
+                        if let Ok(k) = get_kingdom().await {
                             state.kingdom.set(k);
                         }
                     });
@@ -963,10 +960,8 @@ mod remembered_target_tests {
             name: name.to_string(),
             path: name.to_string(),
             kind: factory_core::CityKind::Unknown,
-            file_count: 0,
             has_git: true,
             dirty_files: 0,
-            structure: None,
         });
         k
     }

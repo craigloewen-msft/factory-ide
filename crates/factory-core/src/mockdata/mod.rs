@@ -129,11 +129,6 @@ impl FixtureSpec {
         out
     }
 
-    /// Total declared size of the fixture, before sparse files save the disk.
-    pub fn total_bytes(&self) -> u64 {
-        self.expand().iter().map(|f| f.bytes).sum()
-    }
-
     /// Rejects a fixture that cannot be seeded, before a byte is written.
     ///
     /// These are all author mistakes rather than user input, but they are

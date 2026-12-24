@@ -387,7 +387,7 @@ pub async fn refresh_discussion(plan: String) -> Result<(Plan, bool), ServerFnEr
     let mut kingdom = lock()?;
     update(&mut kingdom, &plan_id, |p| {
         if let Some(sha) = &new_head {
-            if let factory_core::WorkspaceMode::PullRequest(r) = &mut p.workspace.mode {
+            if let WorkspaceMode::PullRequest(r) = &mut p.workspace.mode {
                 r.head_sha = sha.clone();
             }
         }

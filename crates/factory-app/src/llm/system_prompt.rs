@@ -61,9 +61,9 @@ pub struct SystemPrompt {
     /// The project.
     ///
     /// **Not rendered into the prompt.** Phoenix sends no project summary and no
-    /// file listing; Kingdom used to spend up to 40 paths on every round of
-    /// every turn, which is a large recurring bill for something `search` answers
-    /// on demand and more accurately. It is still carried because a provider
+    /// file listing; a listing on every round of every turn is a large
+    /// recurring bill for something `search` answers on demand and more
+    /// accurately. It is still carried because a provider
     /// occasionally needs a *fact* from it -- the city's name for a fallback
     /// headline -- and the offline mock builds its replies out of it.
     pub city: CityBrief,
@@ -444,7 +444,7 @@ fn workspace_block(
     // pointed that child at the offline model and at its own profile. Without
     // this sentence the plan discovers a picker on a paid model and "fixes" it
     // by choosing one, which is the cost the mechanism exists to avoid.
-    if crate::tools::runs_the_factory(std::path::Path::new(&workspace.path)) {
+    if crate::tools::runs_the_factory(Path::new(&workspace.path)) {
         out.push_str(
             "\n\nThis is a checkout of the factory itself. A server you start here already \
              runs against the offline `mock` model and keeps its records inside this \
@@ -934,63 +934,6 @@ fn discover_guidance(from: &Path, stop: &Path) -> Vec<Guidance> {
     found
 }
 
-/// What became of one guidance file on the way into the prompt.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum GuidanceUse {
-    Read,
-    /// The same text as a file already read: a worktree's copy.
-    Duplicate,
-    /// Past [`MOST_GUIDANCE`]; the model never sees it.
-    OverLimit,
-}
-
-/// Every guidance file a workspace at `from` reaches, root first, and what
-/// the prompt does with each -- the same walk as [`discover_guidance`], for
-/// the standards screen to show the user what agents actually read.
-pub fn guidance_report(from: &Path, stop: &Path) -> Vec<(Guidance, GuidanceUse)> {
-    let read = discover_guidance(from, stop);
-    let mut all = Vec::new();
-    let mut here = Some(from.to_path_buf());
-    let bounded = from.starts_with(stop);
-    while let Some(dir) = here {
-        if let Some(file) = read_guidance(&dir) {
-            all.push(file);
-        }
-        if !bounded || dir == stop {
-            break;
-        }
-        here = dir.parent().map(Path::to_path_buf);
-    }
-    all.reverse();
-    let mut seen = HashSet::new();
-    all.into_iter()
-        .map(|file| {
-            let fresh = seen.insert(hash(&file.body));
-            let used = if read.iter().any(|r| r.path == file.path) {
-                GuidanceUse::Read
-            } else if !fresh {
-                GuidanceUse::Duplicate
-            } else {
-                GuidanceUse::OverLimit
-            };
-            (file, used)
-        })
-        .collect()
-}
-
-/// The most guidance the prompt carries, in bytes.
-pub const GUIDANCE_LIMIT: usize = MOST_GUIDANCE;
-
-/// The size of the fixed part every prompt opens with.
-pub fn base_size() -> usize {
-    BASE.len() + MERMAID.len() + BATCHING.len()
-}
-
-/// The remit a stage with these permissions is given, as the model reads it.
-pub fn remit(permissions: Permissions) -> String {
-    permissions_block(permissions, true)
-}
-
 /// The first guidance file in one directory, if any.
 fn read_guidance(dir: &Path) -> Option<Guidance> {
     GUIDANCE_NAMES.iter().find_map(|name| {
@@ -1243,30 +1186,27 @@ mod tests {
         }
     }
 
-    /// Phoenix sends no project summary and no file listing, and neither does
-    /// Kingdom now. The brief is still *carried* -- the mock reads it -- so this
-    /// pins that carrying it does not put it back in the prompt.
+    /// Phoenix sends no project summary, and neither does the factory. The
+    /// brief is still *carried* -- the mock reads it -- so this pins that
+    /// carrying it does not put it back in the prompt.
     #[test]
-    fn the_project_file_listing_is_not_sent() {
+    fn the_project_summary_is_not_sent() {
         let mut prompt = prompt_with(Permissions::Full, false, factory_core::Isolation::Shared);
         prompt.city = CityBrief {
             name: "somewhere".to_string(),
             path: "/somewhere".to_string(),
-            stack: "Rust".to_string(),
-            file_count: 3,
+            stack: "Haskell-ish".to_string(),
             has_git: true,
-            dirty_files: 0,
-            notable_paths: vec!["src/secret_plans.rs".to_string()],
+            dirty_files: 7,
         };
 
         let rendered = prompt.render();
 
         assert!(
-            !rendered.contains("src/secret_plans.rs"),
-            "the file listing costs tokens on every round and `search` answers \
+            !rendered.contains("Haskell-ish") && !rendered.contains("uncommitted file"),
+            "a project summary costs tokens on every round and `search` answers \
              better: {rendered}"
         );
-        assert!(!rendered.contains("Some files in this project"));
     }
 
     /// The catalogue is a heading plus one line per skill, and is absent

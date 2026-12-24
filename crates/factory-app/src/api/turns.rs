@@ -187,7 +187,7 @@ pub async fn stop_plan(plan: String) -> Result<Plan, ServerFnError> {
             update(&mut kingdom, subagent, |p| {
                 if p.is_busy() {
                     p.working_on = None;
-                    p.status = factory_core::PlanStatus::AwaitingReview;
+                    p.status = PlanStatus::AwaitingReview;
                 }
             });
         }

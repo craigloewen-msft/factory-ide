@@ -1037,14 +1037,6 @@ impl WorkItem {
                 .iter()
                 .all(|c| c.outcome == CheckOutcome::Passed)
     }
-
-    /// The gate's reason, while it is waiting on one.
-    pub fn waiting_because(&self) -> Option<&str> {
-        match &self.state {
-            ItemState::Waiting(g) => Some(&g.why),
-            _ => None,
-        }
-    }
 }
 
 /// The order the QC inbox reads in: highest risk first, then oldest.

@@ -57,8 +57,8 @@
 //! `docker network create --subnet ...` installs a host route for the subnet
 //! via its own `br-*` interface, so the user's own machine can open the
 //! service's address directly. Nothing is published on his loopback, so the
-//! service takes no port from him -- but it is routable, and [`address_of`] is how
-//! the UI tells him where. An in-process TCP proxy was drafted for this and
+//! service takes no port from him -- but it is routable, and the resources screen
+//! tells him where. An in-process TCP proxy was drafted for this and
 //! deleted: it would have re-solved a problem the kernel had already solved.
 //!
 //! # Why it differs from `namespaces/` in one important way
@@ -381,15 +381,6 @@ pub fn manifest_in(scope: &Scope) -> Result<ServiceManifest, ServiceError> {
     // that and the older "not valid TOML: ...".
     factory_core::services::parse(&text)
         .map_err(|e| ServiceError::Manifest(format!("{}: {e}", path.display())))
-}
-
-/// Reads a city's manifest, if it has one.
-///
-/// Kept as its own name because it reads at every call site as the question
-/// being asked -- "what does this project declare?" -- and because the city is
-/// the common case by a wide margin.
-pub fn manifest_of(city_root: &Path) -> Result<ServiceManifest, ServiceError> {
-    manifest_in(&Scope::City(city_root.to_path_buf()))
 }
 
 /// Every folder a sealed plan working in this city may see, from both scopes.
@@ -925,50 +916,20 @@ pub fn runtime_name() -> &'static str {
 }
 
 /// How many plans are using a given service right now.
-pub fn users_of(plan: &PlanId, city_root: &Path, service: &str) -> usize {
+#[cfg(test)]
+pub(crate) fn users_of(plan: &PlanId, city_root: &Path, service: &str) -> usize {
     let key = (plan_key(city_root, plan), service.to_string());
     registry().users.get(&key).map_or(0, HashSet::len)
 }
 
-/// [`users_of`] for a service already resolved to its registry key.
+/// How many plans are using a service, by its registry key.
 ///
-/// The form the two callers that hold a [`RunningService`] want: a host well is
-/// not filed under any city, so asking for it by city root would count zero and
-/// report a shared database as used by nobody.
+/// By key rather than by city root: a host well is not filed under any city,
+/// so asking for it by city root would count zero and report a shared database
+/// as used by nobody.
 pub fn users_of_key(key: &str, service: &str) -> usize {
     let id = (key.to_string(), service.to_string());
     registry().users.get(&id).map_or(0, HashSet::len)
-}
-
-/// Whether one particular plan is drawing from a given service.
-///
-/// [`users_of_key`] counts the drawers; this asks whether a named one is among
-/// them. The map needs the distinction: a channel is drawn from an agent to a
-/// well it has actually reached for, and every plan in the city *could* reach
-/// the database without any of them having done so. Drawing from the count
-/// alone would claim five connections where there is one.
-///
-/// By registry **key** rather than by city root, which matters now that a well
-/// can belong to the user's machine rather than to a project: a host well is
-/// filed under `host`, so asking for it by city would answer "nobody is drawing
-/// from this" for every agent actually connected to it. The caller holds a
-/// [`RunningService`], which carries its own key.
-///
-/// Reads the same reference set [`reconcile`] maintains, so it is true at the
-/// moment it is asked and makes no record of its own.
-pub fn draws_from(key: &str, service: &str, plan: &PlanId) -> bool {
-    let id = (key.to_string(), service.to_string());
-    registry()
-        .users
-        .get(&id)
-        .is_some_and(|users| users.contains(plan))
-}
-
-/// The address of one named service in this city's scope, or `None` if it is
-/// not up.
-pub fn address_of(plan: &PlanId, city_root: &Path, service: &str) -> Option<String> {
-    let key = (plan_key(city_root, plan), service.to_string());
-    registry().running.get(&key).map(RunningService::address)
 }
 
 // ---------------------------------------------------------------------------
@@ -1747,7 +1708,7 @@ fn without_mount(text: &str, wanted: &str) -> Option<String> {
 ///
 /// A copy of `namespaces::which` rather than a shared helper: it is four lines, and
 /// the alternative is a utility module that exists to hold four lines.
-fn which(program: &str) -> Option<std::path::PathBuf> {
+fn which(program: &str) -> Option<PathBuf> {
     let path = std::env::var_os("PATH")?;
     std::env::split_paths(&path)
         .map(|dir| dir.join(program))
@@ -2462,7 +2423,8 @@ mod tests {
     fn a_city_without_a_manifest_declares_nothing() {
         let empty = std::env::temp_dir().join("kingdom-no-manifest-test");
         let _ = std::fs::create_dir_all(&empty);
-        let manifest = manifest_of(&empty).expect("a missing manifest is not a failure");
+        let manifest =
+            manifest_in(&Scope::City(empty.clone())).expect("a missing manifest is not a failure");
         assert!(manifest.is_empty());
         assert!(running_in(&PlanId::new("nobody"), &empty).is_empty());
     }
@@ -2989,7 +2951,7 @@ mod tests {
     /// declared one.
     #[tokio::test]
     async fn every_kind_offered_has_a_runtime_behind_it() {
-        for kind in factory_core::ResourceKind::all() {
+        for kind in ResourceKind::all() {
             let unknown = trouble_with_runtimes(&[kind]).await;
             // The catch-all in `trouble_with_runtimes` says this exact thing,
             // and no kind that is genuinely wired up may produce it.
@@ -3086,10 +3048,8 @@ mod tests {
             name: name.to_string(),
             path: name.to_string(),
             kind: factory_core::CityKind::Unknown,
-            file_count: 0,
             has_git: true,
             dirty_files: 0,
-            structure: None,
         }
     }
 }

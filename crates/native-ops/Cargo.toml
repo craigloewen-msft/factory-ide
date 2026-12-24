@@ -5,17 +5,20 @@ edition.workspace = true
 license.workspace = true
 publish = false
 
+[lints]
+workspace = true
+
 [dependencies]
 globset = "0.4"
 ignore = "0.4"
-regex = "1"
+regex.workspace = true
 
 [dev-dependencies]
 serde_json.workspace = true
-tempfile = "3"
+tempfile.workspace = true
 
 [target.'cfg(unix)'.dev-dependencies]
-libc = "0.2"
+libc.workspace = true
 
 [target.'cfg(windows)'.dev-dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading"] }

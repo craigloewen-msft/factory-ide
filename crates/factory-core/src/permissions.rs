@@ -100,11 +100,6 @@ impl Permissions {
         matches!(self, Permissions::Full)
     }
 
-    /// True when the plan may act on the world but not change the project.
-    pub fn can_propose(&self) -> bool {
-        matches!(self, Permissions::Propose)
-    }
-
     /// What stage of the work this level *is*, as the user reads it.
     ///
     /// The rail and the conversation both badge a live plan with this, and it is
@@ -173,18 +168,10 @@ mod tests {
         }
     }
 
-    /// A browsing subagent is not a plan that may act on the project, and the
-    /// two predicates every guard reads must both say so.
+    /// Neither a browsing subagent nor a review may act on the project.
     #[test]
-    fn browsing_is_neither_full_nor_proposing() {
+    fn browsing_and_reviewing_are_not_full() {
         assert!(!Permissions::Browse.is_full());
-        assert!(!Permissions::Browse.can_propose());
-    }
-
-    /// A review never becomes work on the pull request it is judging.
-    #[test]
-    fn reviewing_is_neither_full_nor_proposing() {
         assert!(!Permissions::Review.is_full());
-        assert!(!Permissions::Review.can_propose());
     }
 }

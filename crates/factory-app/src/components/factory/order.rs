@@ -761,7 +761,7 @@ fn AskCopilot(item: Memo<Option<WorkItem>>) -> impl IntoView {
             })
         })
     };
-    let end = Action::new(move |plan: &factory_core::PlanId| {
+    let end = Action::new(move |plan: &PlanId| {
         let plan = plan.to_string();
         async move {
             if let Err(e) = crate::api::end_copilot(plan).await {
@@ -858,7 +858,7 @@ fn hide_on_escape(_shown: RwSignal<bool>) {}
 /// in a browser always reaches QC with pictures of what it did.
 #[component]
 pub(crate) fn ReportShots(
-    run: factory_core::PlanId,
+    run: PlanId,
     picked: Vec<factory_core::Screenshot>,
     /// Whether this sits under a stage report (scope the fallback to the tests
     /// behind that report) or at the end of a plain conversation (the tests
@@ -1409,7 +1409,7 @@ fn Packet(item: WorkItem) -> impl IntoView {
                                  stopping again only if something goes wrong; or ask for changes and \
                                  the agent revises it."
                             </p>
-                            <crate::components::Prose text=text class="proposal-body"/>
+                            <Prose text=text class="proposal-body"/>
                         </section>
                     }
                 })}
@@ -1648,7 +1648,7 @@ fn IssueDecision(
 pub(crate) fn feedback_at_gate(item: &WorkItem) -> bool {
     item.feedback.as_ref().is_some_and(|f| !f.plan.is_empty())
         && matches!(&item.state, ItemState::Waiting(g) if !g.before)
-        && item.stage_kind() == Some(factory_core::StageKind::Qc)
+        && item.stage_kind() == Some(StageKind::Qc)
 }
 
 /// The feedback on the user's own pull request, at a gate: one card per open
@@ -1892,14 +1892,13 @@ fn ReviewPacket(item: Signal<String>, run: PlanId) -> impl IntoView {
 pub(crate) fn is_pull_request_review(item: &WorkItem) -> bool {
     item.line.reviews_pull_request()
         && matches!(&item.state, ItemState::Waiting(g) if !g.before)
-        && item.stage_kind() == Some(factory_core::StageKind::Qc)
+        && item.stage_kind() == Some(StageKind::Qc)
 }
 
 /// Whether the item waits at its line's Spec stage: what it brings is a plan,
 /// not finished work.
 fn is_spec(item: &WorkItem) -> bool {
-    item.stage_kind() == Some(factory_core::StageKind::Spec)
-        || item.line.spec_before_gate(item.stage).is_some()
+    item.stage_kind() == Some(StageKind::Spec) || item.line.spec_before_gate(item.stage).is_some()
 }
 
 /// The heading over the reasons a packet needs the user. A spec says it is a
@@ -2003,7 +2002,7 @@ mod packet_tests {
         assert!(is_pull_request_review(&i), "setup: waiting at QC");
         let after = factory_core::flow::advance(
             &i,
-            factory_core::flow::Event::Verdict(factory_core::Verdict::Accept),
+            factory_core::flow::Event::Verdict(Verdict::Accept),
             None,
         )
         .unwrap();

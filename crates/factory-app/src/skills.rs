@@ -58,15 +58,6 @@ impl Skill {
     }
 }
 
-/// A skill's body, ready to hand to the model.
-#[derive(Debug, Clone)]
-pub struct SkillInvocation {
-    pub name: String,
-    /// The instructions: frontmatter stripped, base directory prepended,
-    /// arguments substituted.
-    pub body: String,
-}
-
 /// The frontmatter fields worth reading.
 struct Frontmatter {
     name: String,
@@ -258,12 +249,13 @@ fn dirs_home() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-/// Looks a skill up and prepares its body for the model.
+/// Looks a skill up and prepares its body for the model: frontmatter
+/// stripped, base directory prepended, arguments substituted.
 ///
 /// The base directory is prepended because a skill's instructions routinely
 /// point at files beside it -- "see `references/api.md`" is only actionable if
 /// the model knows where `references/` is.
-pub fn invoke(name: &str, arguments: &str, skills: &[Skill]) -> Result<SkillInvocation, String> {
+pub fn invoke(name: &str, arguments: &str, skills: &[Skill]) -> Result<String, String> {
     let Some(skill) = skills.iter().find(|s| s.name == name) else {
         let available: Vec<&str> = skills.iter().map(|s| s.name.as_str()).collect();
         return Err(format!(
@@ -282,10 +274,7 @@ pub fn invoke(name: &str, arguments: &str, skills: &[Skill]) -> Result<SkillInvo
     let body = strip_frontmatter(&raw);
     let body = format!("Base directory for this skill: {}\n\n{body}", skill.dir());
 
-    Ok(SkillInvocation {
-        name: name.to_string(),
-        body: substitute(&body, arguments),
-    })
+    Ok(substitute(&body, arguments))
 }
 
 /// Everything after the frontmatter block, or the whole file if there is none.
@@ -471,15 +460,11 @@ mod tests {
         write_skill(&root, ".claude/skills", "build", "build", "builds it");
         let skills = discover_with_home(&root, None);
 
-        let invocation = invoke("build", "", &skills).unwrap();
+        let body = invoke("build", "", &skills).unwrap();
 
-        assert!(
-            !invocation.body.contains("description:"),
-            "{}",
-            invocation.body
-        );
-        assert!(invocation.body.contains("# build"));
-        assert!(invocation.body.contains(&format!(
+        assert!(!body.contains("description:"), "{}", body);
+        assert!(body.contains("# build"));
+        assert!(body.contains(&format!(
             "Base directory for this skill: {}",
             root.join(".claude/skills/build").display()
         )));

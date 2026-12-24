@@ -21,6 +21,9 @@ name = "add-windows-project"
 required-features = ["ssr"]
 test = false
 
+[lints]
+workspace = true
+
 [dependencies]
 factory-core.workspace = true
 factory-browser = { workspace = true, optional = true }
@@ -37,7 +40,7 @@ leptos_router = { version = "0.8" }
 leptos_axum = { version = "0.8", optional = true }
 # `ws` for the chamber's push channel; see `watch.rs`.
 axum = { version = "0.8", features = ["ws"], optional = true }
-tokio = { version = "1", features = [
+tokio = { workspace = true, features = [
     "io-util",
     "rt-multi-thread",
     "macros",
@@ -63,14 +66,14 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["ring",
 rustls-pki-types = { version = "1", features = ["std"], optional = true }
 async-trait = { version = "0.1", optional = true }
 dotenvy = { version = "0.15", optional = true }
-thiserror = { version = "2", optional = true }
+thiserror = { workspace = true, optional = true }
 # Names an isolated worktree's folder. v4 only -- the id needs to be unique and
 # unguessable-ish, not sortable.
 uuid = { version = "1", features = ["v4"], optional = true }
 
 # Gitignore-aware search stays out of the WASM bundle.
 native-ops = { path = "../native-ops", optional = true }
-regex = { version = "1", optional = true }
+regex = { workspace = true, optional = true }
 
 # A real terminal for the King's own shell into a plan's workspace and network
 # namespace. Server-only: it opens a pty and forks a shell, neither of which
@@ -79,7 +82,7 @@ portable-pty = { version = "0.9", optional = true }
 
 # Process groups and signals for the `bash` tool: a command's children must die
 # with it, which needs setpgid/kill on a negated pgid.
-libc = { version = "0.2", optional = true }
+libc = { workspace = true, optional = true }
 
 # Unified diffs for the `patch` tool: a deed reports where each edit landed, so
 # the model can confirm it without re-reading the file. Not optional: it is a
@@ -92,7 +95,7 @@ similar.workspace = true
 # Encoding an image for a model that can see one, and decoding the base64 JPEG
 # frames CDP delivers to the spyglass. Server-only: nothing in the wasm bundle
 # handles image bytes.
-base64 = { version = "0.22", optional = true }
+base64 = { workspace = true, optional = true }
 
 # Changing one field of a line file without losing the user's comments and
 # layout: a promotion approved, a kaizen proposal applied. Server-only.
@@ -138,11 +141,11 @@ pulldown-cmark.workspace = true
 [dev-dependencies]
 # Exercise the plan watch endpoint with a real WebSocket client.
 tokio-tungstenite = "0.29"
-futures-util = "0.3"
+futures-util.workspace = true
 # A throwaway git repository for the worktree tests. Nothing in the product
 # needs it: preparing a workspace is only meaningfully testable against a real
 # repo on a real disk. The review drawer's git reading is tested the same way.
-tempfile = "3"
+tempfile.workspace = true
 
 [features]
 default = ["ssr"]

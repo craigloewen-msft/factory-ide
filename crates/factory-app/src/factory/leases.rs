@@ -51,7 +51,8 @@ pub fn patience() -> Duration {
 }
 
 /// For tests: how long a port is waited for.
-pub fn set_patience(patience: Duration) {
+#[cfg(test)]
+pub(crate) fn set_patience(patience: Duration) {
     PATIENCE_MS.store(patience.as_millis() as u64, Ordering::Relaxed);
 }
 

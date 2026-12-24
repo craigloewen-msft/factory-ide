@@ -815,10 +815,8 @@ mod tests {
                 name: c.name.clone(),
                 path: c.name.clone(),
                 kind: c.stack,
-                file_count: 10,
                 has_git: !matches!(c.git, crate::mockdata::GitSpec::None),
                 dirty_files: 0,
-                structure: None,
             })
             .collect();
         let plans = (spec.starter_plans)(&cities);

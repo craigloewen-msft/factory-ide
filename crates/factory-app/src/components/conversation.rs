@@ -161,7 +161,7 @@ fn browsing(transcript: &[Entry]) -> Option<ToolCall> {
 
 /// Where a plan's conversation should open: a plan that is a work item's run
 /// opens on that item's page, the one place a work item is shown.
-pub(crate) fn item_page_for(plan: &factory_core::Plan) -> Option<String> {
+pub(crate) fn item_page_for(plan: &Plan) -> Option<String> {
     plan.managed_by.as_ref().map(|id| format!("/order/{id}"))
 }
 
@@ -2289,7 +2289,7 @@ fn Thinking(thought: Option<String>) -> impl IntoView {
 /// conversation has not seen before. So these come from the same signal
 /// everything else reads, with no separate subscription.
 #[component]
-fn Subagents(tool_call: factory_core::ToolCall, plan: Memo<Option<PlanId>>) -> impl IntoView {
+fn Subagents(tool_call: ToolCall, plan: Memo<Option<PlanId>>) -> impl IntoView {
     let state = expect_context::<KingdomState>();
     let tool_call_id = StoredValue::new(tool_call.id.clone());
     let running = tool_call.in_flight();
@@ -2531,7 +2531,7 @@ fn subagent_status(status: PlanStatus) -> &'static str {
 /// without rebuilding this row. A future change to that key would silently send
 /// him back to question one every time the agent did anything.
 #[component]
-fn Question(tool_call: factory_core::ToolCall, plan: Memo<Option<PlanId>>) -> impl IntoView {
+fn Question(tool_call: ToolCall, plan: Memo<Option<PlanId>>) -> impl IntoView {
     let state = expect_context::<KingdomState>();
     let tool_call_id = StoredValue::new(tool_call.id.clone());
     let questions = StoredValue::new(parse_questions(&tool_call.input));
@@ -2921,7 +2921,7 @@ fn parse_questions(input: &serde_json::Value) -> Vec<Asked> {
 /// entry rather than of a whole plan: the transcript is walked here anyway, so
 /// this is the cheaper half of the same definition. Both read
 /// [`factory_core::ASK_USER_QUESTION`], so a rename cannot leave one behind.
-fn is_open_question(entry: &factory_core::ToolCall) -> bool {
+fn is_open_question(entry: &ToolCall) -> bool {
     entry.tool == factory_core::ASK_USER_QUESTION && entry.in_flight()
 }
 
@@ -2952,7 +2952,7 @@ fn entry_version(entry: &Entry) -> u8 {
 /// particular deed is not worth the room.
 #[component]
 fn ToolCallLine(
-    tool_call: factory_core::ToolCall,
+    tool_call: ToolCall,
     /// The plan this deed belongs to, so a file it left behind can be fetched
     /// from that plan's workspace. See `artifact.rs`.
     plan: Memo<Option<PlanId>>,
@@ -3272,8 +3272,7 @@ fn ticking_clock(while_busy: Memo<bool>) -> Memo<Option<Timestamp>> {
 
     #[cfg(feature = "hydrate")]
     {
-        let running: StoredValue<Option<leptos::leptos_dom::helpers::IntervalHandle>> =
-            StoredValue::new(None);
+        let running: StoredValue<Option<IntervalHandle>> = StoredValue::new(None);
 
         // Cancels whatever is ticking, if anything. Idempotent, so it is safe on
         // the path where there was never a timer to begin with.
@@ -3297,7 +3296,7 @@ fn ticking_clock(while_busy: Memo<bool>) -> Memo<Option<Timestamp>> {
             // second for the first tick.
             set_now.set(browser_now());
 
-            if let Ok(handle) = leptos::leptos_dom::helpers::set_interval_with_handle(
+            if let Ok(handle) = set_interval_with_handle(
                 move || set_now.set(browser_now()),
                 std::time::Duration::from_secs(1),
             ) {
@@ -3496,7 +3495,7 @@ impl Follow {
                 .map(|el| (el.scroll_height(), el.scroll_top()));
             expand();
             // After the render, not during it: the new rows have no height yet.
-            leptos::prelude::request_animation_frame(move || {
+            request_animation_frame(move || {
                 let (Some(el), Some((height, top))) = (self.log.get_untracked(), before) else {
                     return;
                 };

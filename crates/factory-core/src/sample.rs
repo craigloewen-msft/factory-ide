@@ -181,10 +181,8 @@ mod tests {
             name: name.into(),
             path: name.to_lowercase(),
             kind: CityKind::Rust,
-            file_count: 10,
             has_git: true,
             dirty_files: 0,
-            structure: None,
         }
     }
 

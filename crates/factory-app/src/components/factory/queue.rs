@@ -31,7 +31,7 @@ pub fn QueuePage() -> impl IntoView {
         lanes(&filtered(state), &holding)
     });
     #[cfg(feature = "hydrate")]
-    if let Ok(handle) = leptos::leptos_dom::helpers::set_interval_with_handle(
+    if let Ok(handle) = set_interval_with_handle(
         move || status.refetch(),
         std::time::Duration::from_millis(POLL_MS),
     ) {

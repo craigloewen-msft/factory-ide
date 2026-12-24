@@ -76,7 +76,7 @@ pub fn PromptBar() -> impl IntoView {
     let focus = window_event_listener(leptos::ev::focus, move |_| refresh());
     on_cleanup(move || focus.remove());
     #[cfg(feature = "hydrate")]
-    if let Ok(handle) = leptos::leptos_dom::helpers::set_interval_with_handle(
+    if let Ok(handle) = set_interval_with_handle(
         move || {
             if showing_isolation.get_untracked() {
                 refresh();

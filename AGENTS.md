@@ -84,7 +84,7 @@ the factory adds):
 | a QC gate that stops every item, or none | `GatePolicy::Always` / `Never` |
 | why this needs you | `gate::review_reasons`, `ReviewReason` |
 | an escape, the shipped ledger | `WatchOutcome::Escaped`, `factory/watch.rs`, `LedgerPage` |
-| the metrics screen | `metrics::compute`, `MetricsPage` |
+| the metrics screen | `insights::compute`, `MetricsPage` |
 | the charter | `.factory/charter.md`, `charter.rs` |
 | a proving ground (fixture) | `FixtureSpec`, `fixtures.rs` |
 | a language | `Language` |
@@ -252,6 +252,30 @@ Two things that actually bite:
   `llm::catalogue::default_id` takes the preference as a parameter for exactly
   this reason; do the same rather than reaching for `std::env::var` in a
   decision you want to test.
+
+### Finding dead code
+
+rustc reports an unused item only when it can see every possible caller, and
+an item that is `pub` in a public module can always be called by somebody
+else. So:
+
+- **In `factory-app`, a module is `pub` only if `main.rs`, a binary in
+  `src/bin/` or a test in `tests/` reaches it** (see the note at the top of
+  `lib.rs`); everything else is `pub(crate) mod`. That lets the `dead_code`
+  lint see into the crate, so Clippy reports a function the moment its last
+  caller goes. Keep it that way when you add a module.
+- **A `#[server]` function is never reported**: the macro registers it, so it
+  looks used. When you remove the screen that called one, grep for its name
+  and remove it too.
+- **`factory-core` and `factory-browser` are libraries**, so their `pub` items
+  are never reported either. Grep for the name across `crates/`, ignoring the
+  `#[cfg(test)]` modules, to check whether anything still uses it.
+- **Code only a test uses** belongs inside `#[cfg(test)]`, not in the
+  product.
+
+Shared lints are in `[workspace.lints]` in the root `Cargo.toml`, and versions
+shared by several crates are in `[workspace.dependencies]`. Change them there,
+not in one crate's manifest.
 
 ### What a plan needs that the tests do not
 

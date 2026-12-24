@@ -62,10 +62,8 @@ fn floor() -> Floor {
         name: "testburg".into(),
         path: "testburg".into(),
         kind: CityKind::Unknown,
-        file_count: 1,
         has_git: true,
         dirty_files: 0,
-        structure: None,
     }];
     *lock().unwrap() = kingdom;
 
@@ -422,147 +420,36 @@ async fn a_landing_with_pending_cleanup_is_recorded_once_with_a_warning() {
     )));
 }
 
-/// A report for another attempt is refused, so a run cannot move an item on
-/// with an answer to a question it was not asked; the right one is taken.
-/// A discussion at QC reads the run's worktree, answers, can sit beside
-/// others, and leaves the item exactly where it was.
+/// Nothing opens a discussion any more, but a record from before can still
+/// hold one open; the verdict closes it before its worktree goes, and leaves
+/// the run's own log alone.
 #[tokio::test]
-async fn a_discussion_at_qc_leaves_the_item_alone() {
+async fn a_verdict_closes_a_discussion_left_open_from_before() {
     let _gate = GLOBAL_KINGDOM.lock().await;
     let _floor = floor();
 
     let item = engine::create(&CityId::new("c1"), "Add a greeting", line()).unwrap();
     let id = item.id.clone();
     let waiting = until(&id, "QC", |i| matches!(i.state, ItemState::Waiting(_))).await;
-
-    let talk = crate::factory_api::start_discussion(id.to_string(), "Why this way?".into())
-        .await
-        .unwrap();
-    assert!(
-        crate::factory_api::start_discussion(id.to_string(), String::new())
-            .await
-            .is_err(),
-        "a conversation starts with a question"
-    );
-
     assert!(crate::factory_api::can_discuss(&waiting));
-    let talk = factory_core::PlanId::new(talk);
-    let plan = lock().unwrap().plan(&talk).cloned().unwrap();
-    let run = lock()
-        .unwrap()
-        .plan(waiting.run.as_ref().unwrap())
-        .cloned()
-        .unwrap();
-    assert_eq!(plan.permissions, factory_core::Permissions::ReadOnly);
-    assert_eq!(plan.workspace, run.workspace);
-    assert!(plan.prompt.contains("Why this way?"));
-    assert!(plan.prompt.contains(&waiting.request));
 
-    let deadline = Instant::now() + Duration::from_secs(20);
-    while !lock().unwrap().plan(&talk).is_some_and(|p| {
-        p.transcript.iter().any(|e| {
-            matches!(e, factory_core::Entry::Message(m) if m.speaker == factory_core::Speaker::Assistant)
-        })
-    }) {
-        assert!(Instant::now() < deadline, "Ask alone starts the first answer");
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    let deadline = Instant::now() + Duration::from_secs(20);
-    while lock().unwrap().plan(&talk).is_some_and(|p| p.is_busy()) {
-        assert!(Instant::now() < deadline, "the discussion answers");
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-
-    crate::factory_api::close_discussion(talk.to_string())
-        .await
-        .unwrap();
-    {
-        let k = lock().unwrap();
-        assert!(!k.plan(&talk).unwrap().is_live());
-        assert_eq!(
-            k.item(&id).unwrap().state,
-            waiting.state,
-            "the item never moved"
+    let talk = factory_core::PlanId::new("plan-discussion");
+    let run_log = {
+        let mut k = lock().unwrap();
+        let run = k.plan(waiting.run.as_ref().unwrap()).cloned().unwrap();
+        let mut plan = factory_core::Plan::opened(
+            talk.clone(),
+            run.city.clone(),
+            "Why this way?",
+            &run.choice(),
+            run.workspace.clone(),
+            factory_core::Isolation::Shared,
         );
-        assert!(!k
-            .plans
-            .iter()
-            .any(|p| p.discusses.as_ref() == Some(&id) && p.is_live()));
-    }
+        plan.discusses = Some(id.clone());
+        k.plans.push(plan);
+        run.transcript.len()
+    };
 
-    // Several conversations at once: closing one leaves the other open, and
-    // neither writes into the run's own log.
-    let run_log = lock()
-        .unwrap()
-        .plan(waiting.run.as_ref().unwrap())
-        .unwrap()
-        .transcript
-        .len();
-    let one = crate::factory_api::start_discussion(id.to_string(), "First?".into())
-        .await
-        .unwrap();
-    let two = crate::factory_api::start_discussion(id.to_string(), "Second?".into())
-        .await
-        .unwrap();
-    assert_ne!(one, two, "each press opens its own conversation");
-    crate::factory_api::close_discussion(one.clone())
-        .await
-        .unwrap();
-    {
-        let k = lock().unwrap();
-        assert!(!k.plan(&factory_core::PlanId::new(one)).unwrap().is_live());
-        assert!(k
-            .plan(&factory_core::PlanId::new(two.clone()))
-            .unwrap()
-            .is_live());
-    }
-    crate::factory_api::close_discussion(two).await.unwrap();
-    let deadline = Instant::now() + Duration::from_secs(20);
-    while lock()
-        .unwrap()
-        .plans
-        .iter()
-        .any(|p| p.discusses.as_ref() == Some(&id) && p.is_busy())
-    {
-        assert!(Instant::now() < deadline, "closed discussions settle");
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    assert_eq!(
-        lock()
-            .unwrap()
-            .plan(waiting.run.as_ref().unwrap())
-            .unwrap()
-            .transcript
-            .len(),
-        run_log,
-        "the logbook is untouched"
-    );
-
-    // Closed while its first answer is still in flight: it stays closed
-    // once that turn ends, whichever way the turn ends.
-    let racing = crate::factory_api::start_discussion(id.to_string(), "Quick one?".into())
-        .await
-        .unwrap();
-    crate::factory_api::close_discussion(racing.clone())
-        .await
-        .unwrap();
-    let racing = factory_core::PlanId::new(racing);
-    let deadline = Instant::now() + Duration::from_secs(20);
-    while crate::turns::is_running(&racing) {
-        assert!(Instant::now() < deadline, "the halted turn ends");
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    assert_eq!(
-        lock().unwrap().plan(&racing).unwrap().status,
-        factory_core::PlanStatus::Archived,
-        "a late turn must not reopen a closed discussion"
-    );
-
-    // A verdict closes a discussion still open, before its worktree goes.
-    let reopened = crate::factory_api::start_discussion(id.to_string(), "And this?".into())
-        .await
-        .unwrap();
     engine::apply(
         &id,
         Event::Verdict(factory_core::Verdict::Scrap {
@@ -570,24 +457,21 @@ async fn a_discussion_at_qc_leaves_the_item_alone() {
         }),
     )
     .unwrap();
-    {
-        let k = lock().unwrap();
-        assert!(!k
-            .plan(&factory_core::PlanId::new(reopened))
+    let k = lock().unwrap();
+    assert!(!k.plan(&talk).unwrap().is_live(), "the verdict closed it");
+    assert!(!crate::factory_api::can_discuss(k.item(&id).unwrap()));
+    assert_eq!(
+        k.plan(waiting.run.as_ref().unwrap())
             .unwrap()
-            .is_live());
-        // Settled: the Discuss tab offers no new conversation.
-        assert!(!crate::factory_api::can_discuss(k.item(&id).unwrap()));
-    }
-    // And the server refuses one, whatever the page offers.
-    assert!(
-        crate::factory_api::start_discussion(id.to_string(), "Too late?".into())
-            .await
-            .is_err(),
-        "no conversation opens after the verdict"
+            .transcript
+            .len(),
+        run_log,
+        "the logbook is untouched"
     );
 }
 
+/// A report for another attempt is refused, so a run cannot move an item on
+/// with an answer to a question it was not asked; the right one is taken.
 #[tokio::test]
 async fn a_report_for_another_attempt_is_refused() {
     let _gate = GLOBAL_KINGDOM.lock().await;
@@ -835,7 +719,7 @@ async fn dispatch_survives_a_failed_request_write_and_retry() {
 #[tokio::test]
 async fn edits_are_applied_once_and_measured_against_the_original_estimate() {
     use factory_core::intake::Estimate;
-    use factory_core::{Size, Timestamp};
+    use factory_core::Size;
     let _gate = GLOBAL_KINGDOM.lock().await;
     let floor = floor();
     sources(&floor, "");
@@ -893,18 +777,11 @@ async fn edits_are_applied_once_and_measured_against_the_original_estimate() {
     let other = intake::order(&CityId::new("c1"), "New menu [[triage:unsure]]").unwrap();
     intake::triage(&other.id).await;
     intake::decline(&other.id, "not needed").unwrap();
-    let today = factory_core::range::iso(factory_core::range::day_of(Timestamp::now().unwrap()));
-    let stats = crate::factory_api::factory_metrics("c1".into(), today.clone(), today)
-        .await
-        .unwrap()
-        .triage;
-    assert_eq!(stats.actions[&IntakeAction::Decline], 1);
-    assert_eq!(stats.actions[&IntakeAction::Retriage], 1);
-    assert_eq!(stats.actions[&IntakeAction::Dispatch], 1);
-    assert_eq!((stats.as_suggested, stats.adjusted), (0, 1));
+    let declined = intake::request(&other.id).unwrap();
     assert_eq!(
-        (stats.risk_changed, stats.size_changed, stats.line_changed),
-        (1, 1, 1)
+        declined.decisions.last().map(|d| d.action),
+        Some(IntakeAction::Decline),
+        "every decision is kept on the request"
     );
 }
 
@@ -1484,7 +1361,7 @@ async fn a_skipped_test_is_caught_by_the_guard() {
     );
     let waiting = until(&item.id, "QC", |i| matches!(i.state, ItemState::Waiting(_))).await;
     assert!(
-        waiting.risk >= factory_core::Risk::Medium,
+        waiting.risk >= Risk::Medium,
         "a waived guard still raises the risk QC sees: {:?}",
         waiting.risk
     );
@@ -2119,11 +1996,11 @@ fn overruling_a_repeat_covers_every_request_triage_named() {
     r.state = RequestState::NeedsYou {
         why: "May repeat RQ-1.".into(),
     };
-    assert_eq!(super::intake::claimed_repeats(&r), vec!["RQ-1", "RQ-2"]);
+    assert_eq!(intake::claimed_repeats(&r), vec!["RQ-1", "RQ-2"]);
     r.state = RequestState::Duplicate { of: "RQ-2".into() };
-    assert_eq!(super::intake::claimed_repeats(&r), vec!["RQ-2", "RQ-1"]);
+    assert_eq!(intake::claimed_repeats(&r), vec!["RQ-2", "RQ-1"]);
     r.state = RequestState::Ready;
-    assert!(super::intake::claimed_repeats(&r).is_empty());
+    assert!(intake::claimed_repeats(&r).is_empty());
 }
 
 /// WO-138: a pull request's review that reports its stage done without ever

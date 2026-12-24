@@ -36,10 +36,9 @@ pub(crate) fn watch_items(state: KingdomState) {
             });
         };
         refresh();
-        if let Ok(handle) = leptos::leptos_dom::helpers::set_interval_with_handle(
-            refresh,
-            std::time::Duration::from_millis(POLL_MS),
-        ) {
+        if let Ok(handle) =
+            set_interval_with_handle(refresh, std::time::Duration::from_millis(POLL_MS))
+        {
             on_cleanup(move || handle.clear());
         }
     }
@@ -277,10 +276,9 @@ fn NowDoing(item: WorkItem) -> impl IntoView {
 pub(crate) fn ticking_clock() -> RwSignal<i64> {
     let now = RwSignal::new(clock());
     #[cfg(feature = "hydrate")]
-    if let Ok(handle) = leptos::leptos_dom::helpers::set_interval_with_handle(
-        move || now.set(clock()),
-        std::time::Duration::from_secs(1),
-    ) {
+    if let Ok(handle) =
+        set_interval_with_handle(move || now.set(clock()), std::time::Duration::from_secs(1))
+    {
         on_cleanup(move || handle.clear());
     }
     now

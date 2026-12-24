@@ -318,7 +318,8 @@ impl MountPlan {
     /// plan's workspace is a worktree under `<city>/.kingdom/`, and its `.git`
     /// lives back in the city. Both are needed, and the city's git directory is
     /// the one that is easy to forget and fatal to omit.
-    pub fn built_in(plan: &str, workspace: &Path, city_root: Option<&Path>) -> Self {
+    #[cfg(test)]
+    pub(crate) fn built_in(plan: &str, workspace: &Path, city_root: Option<&Path>) -> Self {
         Self::with_allowed(plan, workspace, city_root, &[])
     }
 

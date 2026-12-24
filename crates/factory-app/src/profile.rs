@@ -699,7 +699,7 @@ mod tests {
     fn isolation_is_folder_scoped_and_a_failed_edit_preserves_saved_choices() {
         use factory_core::{CityId, Isolation};
         let dir = tempfile::tempdir().unwrap();
-        let _profile = testing::Profile::at(dir.path());
+        let _profile = Profile::at(dir.path());
         let first = dir.path().join("a/dev");
         let second = dir.path().join("b/dev");
         let project = CityId::new("wsldocs");

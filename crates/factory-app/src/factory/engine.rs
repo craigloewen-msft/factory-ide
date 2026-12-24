@@ -120,6 +120,8 @@ struct Engine {
     in_flight: Mutex<HashMap<Slot, SlotKind>>,
     /// Signalled whenever a slot is released or changes pool.
     freed: Notify,
+    // Read only by `start`, which tests never call; see there.
+    #[cfg_attr(test, allow(dead_code))]
     started: AtomicBool,
 }
 
@@ -198,6 +200,10 @@ fn try_shift(held: &mut HashMap<Slot, SlotKind>, key: &Slot, kind: SlotKind, mos
 
 /// Starts the engine, once. Safe to call from anywhere on the server; outside
 /// a tokio runtime it does nothing.
+///
+/// Its one caller, `api::open`, is `#[cfg(not(test))]` -- tests drive the
+/// engine by hand -- so a test build sees no caller.
+#[cfg_attr(test, allow(dead_code))]
 pub fn start() {
     let Ok(runtime) = tokio::runtime::Handle::try_current() else {
         return;
@@ -375,9 +381,7 @@ pub fn note_waiting(id: &WorkItemId, waiting_on: Option<String>) {
 }
 
 fn now_ms() -> i64 {
-    factory_core::Timestamp::now()
-        .map(|t| t.0)
-        .unwrap_or_default()
+    Timestamp::now().map(|t| t.0).unwrap_or_default()
 }
 
 /// Records that a station started running `cmd` for an item. Not an event.
@@ -1029,7 +1033,7 @@ pub fn edit_feedback(
 ) -> Result<WorkItem, String> {
     let mut refused = None;
     let saved = amend(id, |i| {
-        let at_gate = matches!(i.state, factory_core::ItemState::Waiting(_));
+        let at_gate = matches!(i.state, ItemState::Waiting(_));
         let Some(feedback) = i.feedback.as_ref().filter(|_| at_gate) else {
             refused = Some(format!("{id} is not waiting with feedback to answer."));
             return None;
@@ -1147,10 +1151,10 @@ pub(crate) fn close_discussions(k: &mut factory_core::Kingdom, item: &WorkItemId
 }
 
 /// Halts and files one discussion, leaving the item's others open.
-pub(crate) fn close_discussion(k: &mut factory_core::Kingdom, plan: &factory_core::PlanId) {
+pub(crate) fn close_discussion(k: &mut factory_core::Kingdom, plan: &PlanId) {
     crate::turns::halt(plan);
     crate::api::update(k, plan, |p| {
-        p.status = factory_core::PlanStatus::Archived;
+        p.status = PlanStatus::Archived;
         p.working_on = None;
     });
 }
@@ -1187,7 +1191,7 @@ mod tests {
             None,
         );
         {
-            let mut k = crate::api::lock().unwrap();
+            let mut k = lock().unwrap();
             k.root = dir.path().to_string_lossy().into_owned();
             k.plans.push(run.clone());
             k.plans.push(tester.clone());
@@ -1197,7 +1201,7 @@ mod tests {
         note_usage(&run.id, "build-model", 100, 10);
         note_usage(&tester.id, "browser-model", 40, 4);
 
-        let k = crate::api::lock().unwrap();
+        let k = lock().unwrap();
         let item = k.items.iter().find(|i| i.id == item_id).unwrap();
         assert_eq!(item.cost.tokens(), 154, "the helper's tokens count too");
         assert!(

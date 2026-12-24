@@ -3,20 +3,17 @@
 //! A check is a command run in the item's workspace; its exit code is the
 //! verdict and its output is kept as evidence. Nothing here asks a model.
 
-use factory_core::{
-    CheckOutcome, CheckResult, CityKind, Isolation, PlanId, WorkItem, WorkItemId, Workspace,
-};
+use factory_core::{CheckOutcome, CheckResult, Isolation, PlanId, WorkItem, WorkItemId, Workspace};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 /// How long one check may run before it is counted as failed.
 pub const CHECK_PATIENCE: Duration = Duration::from_secs(20 * 60);
 
-/// Where an item's checks run, and what stack they are guessed for.
+/// Where an item's checks run.
 pub struct Bench {
     pub item: WorkItemId,
     pub dir: PathBuf,
-    pub kind: CityKind,
     pub workspace: Option<Workspace>,
     pub evidence: PathBuf,
     /// The run whose namespaces the checks enter, when it is walled off.
@@ -44,7 +41,6 @@ impl Bench {
         Ok(Self {
             item: item.id.clone(),
             dir,
-            kind: city.kind,
             workspace,
             evidence: super::store::evidence_dir(&root, &item.id),
             run: item.run.clone(),
@@ -185,7 +181,7 @@ fn keep(dir: &Path, name: &str, body: &str) -> Option<String> {
 }
 
 /// Reads a kept log back, for the item page.
-pub fn read_log(root: &Path, item: &factory_core::WorkItemId, name: &str) -> Option<String> {
+pub fn read_log(root: &Path, item: &WorkItemId, name: &str) -> Option<String> {
     if name.contains('/') || name.contains("..") {
         return None;
     }

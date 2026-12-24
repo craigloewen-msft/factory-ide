@@ -338,7 +338,7 @@ pub fn SharedResourcesView() -> impl IntoView {
 fn watch_wells(revision: RwSignal<u32>) {
     #[cfg(feature = "hydrate")]
     {
-        if let Ok(handle) = leptos::leptos_dom::helpers::set_interval_with_handle(
+        if let Ok(handle) = set_interval_with_handle(
             move || revision.update(|r| *r += 1),
             std::time::Duration::from_millis(LEDGER_POLL_MS),
         ) {

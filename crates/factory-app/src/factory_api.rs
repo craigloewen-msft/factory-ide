@@ -332,16 +332,6 @@ pub async fn stop_item(id: String, why: Option<String>) -> Result<WorkItem, Serv
     .map_err(fail)
 }
 
-/// Starts a stopped item again, at the stage it stopped in.
-#[server(ResumeItem, "/api")]
-pub async fn resume_item(id: String) -> Result<WorkItem, ServerFnError> {
-    crate::factory::engine::apply(
-        &factory_core::WorkItemId::new(id),
-        factory_core::flow::Event::Resume,
-    )
-    .map_err(fail)
-}
-
 /// Starts every named stopped item again, each at the stage it stopped in.
 /// Returns the items that moved; one that would not resume is skipped, not fatal.
 #[server(ResumeAll, "/api")]
@@ -573,7 +563,7 @@ pub async fn submit_request(project: String, text: String) -> Result<Request, Se
 }
 
 /// Dispatch also confirms that an untrusted request may be worked.
-#[server(name = DispatchRequest, prefix = "/api", input = leptos::server_fn::codec::Json)]
+#[server(name = DispatchRequest, prefix = "/api", input = server_fn::codec::Json)]
 pub async fn dispatch_request(
     id: String,
     revision: usize,
@@ -651,33 +641,6 @@ pub struct LineCard {
     pub in_flight: usize,
 }
 
-/// One guidance file on the way into an agent's prompt.
-#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
-pub struct RecipeFile {
-    pub path: String,
-    pub bytes: usize,
-    /// `read`, `duplicate` or `over the limit`.
-    pub used: String,
-    pub body: String,
-}
-
-/// Everything an agent working in a project is given, in order.
-#[derive(Debug, Clone, PartialEq, Default, serde::Serialize, serde::Deserialize)]
-pub struct Recipe {
-    pub base_bytes: usize,
-    pub guidance_limit: usize,
-    pub guidance: Vec<RecipeFile>,
-    pub skills: Vec<(String, String)>,
-    pub charter_path: String,
-    pub charter: Option<String>,
-    /// What risk treats as sensitive here: the defaults and the charter's.
-    pub sensitive: Vec<String>,
-    /// Each agent stage's brief, by stage name.
-    pub stages: Vec<(String, String)>,
-    /// The remit each permission level is given, by level.
-    pub remits: Vec<(String, String)>,
-}
-
 /// Reads a "YYYY-MM-DD" pair into a range, put right against today.
 #[cfg(feature = "ssr")]
 fn date_range(
@@ -692,32 +655,6 @@ fn date_range(
         to: read(to)?,
     }
     .clamp(day_of(now)))
-}
-
-/// How the factory is doing over a range of days, for one project or all.
-#[server(FactoryMetrics, "/api")]
-pub async fn factory_metrics(
-    project: String,
-    from: String,
-    to: String,
-) -> Result<factory_core::Metrics, ServerFnError> {
-    let project = factory_core::ProjectFilter::from_query(&project);
-    let now = factory_core::Timestamp::now().ok_or_else(|| fail("The clock is unreadable."))?;
-    let range = date_range(&from, &to, now)?;
-    let (start, end) = (range.start(), range.end(now));
-    let k = crate::api::lock()?;
-    let items: Vec<_> = k
-        .items
-        .iter()
-        .filter(|i| project.includes(&i.project))
-        .cloned()
-        .collect();
-    let triage = factory_core::metrics::triage_between(&k.requests, &project, start, end);
-    drop(k);
-    Ok(factory_core::Metrics {
-        triage,
-        ..factory_core::metrics::compute_between(&items, start, end, range.days())
-    })
 }
 
 /// Shared metrics snapshot for all tabs, including references to contributing orders.
@@ -851,6 +788,7 @@ pub struct StageDefault {
 }
 
 /// The agent stage kinds a model can be chosen for, in line order.
+#[cfg(feature = "ssr")]
 pub const MODEL_STAGE_KINDS: [factory_core::StageKind; 6] = [
     factory_core::StageKind::Triage,
     factory_core::StageKind::Reproduce,
@@ -933,182 +871,10 @@ pub async fn report_escape(id: String, signal: String) -> Result<WorkItem, Serve
     crate::factory::watch::escape(&factory_core::WorkItemId::new(id), &signal).map_err(fail)
 }
 
-/// What an agent working in `project` reads, in the order it reads it.
-#[server(AgentRecipe, "/api")]
-pub async fn agent_recipe(project: String) -> Result<Recipe, ServerFnError> {
-    use crate::llm::system_prompt::{self as sp, GuidanceUse};
-    use factory_core::charter::{sensitive, CHARTER_FILE};
-    use factory_core::{Executor, Permissions};
-    let root = project_root(&factory_core::CityId::new(project))?;
-    let factory_root = std::path::PathBuf::from(&crate::api::lock()?.root);
-    let charter = std::fs::read_to_string(root.join(CHARTER_FILE)).ok();
-    let (lines, _) = crate::factory::lines::all();
-    let mut stages: Vec<(String, String)> = Vec::new();
-    for stage in lines.iter().flat_map(|l| &l.stages) {
-        let label = stage.kind.label().to_string();
-        if stage.kind.executor() == Executor::Agent && !stages.iter().any(|(l, _)| *l == label) {
-            stages.push((label, stage.kind.brief().to_string()));
-        }
-    }
-    Ok(Recipe {
-        base_bytes: sp::base_size(),
-        guidance_limit: sp::GUIDANCE_LIMIT,
-        guidance: sp::guidance_report(&root, &factory_root)
-            .into_iter()
-            .map(|(g, used)| RecipeFile {
-                bytes: g.body.len(),
-                used: match used {
-                    GuidanceUse::Read => "read",
-                    GuidanceUse::Duplicate => "duplicate",
-                    GuidanceUse::OverLimit => "over the limit",
-                }
-                .into(),
-                path: g.path,
-                body: g.body,
-            })
-            .collect(),
-        skills: crate::skills::discover(&root)
-            .into_iter()
-            .map(|s| (s.name, s.description))
-            .collect(),
-        charter_path: CHARTER_FILE.into(),
-        sensitive: sensitive(charter.as_deref()),
-        charter,
-        stages,
-        remits: [
-            Permissions::ReadOnly,
-            Permissions::Review,
-            Permissions::Full,
-        ]
-        .into_iter()
-        .map(|p| (format!("{p:?}"), sp::remit(p)))
-        .collect(),
-    })
-}
-
-/// "New conversation" on a work item's Discuss tab: a fresh side conversation
-/// about it. An item may have several at once. Returns its plan id.
-///
-/// The conversation reads the item's run worktree and can change nothing --
-/// see [`factory_core::Plan::discussing`]. `question` is the user's first
-/// words.
-#[server(StartDiscussion, "/api")]
-pub async fn start_discussion(id: String, question: String) -> Result<String, ServerFnError> {
-    let item_id = factory_core::WorkItemId::new(id);
-    // What the run changed, read before the lock: it is a git call.
-    let workspace = {
-        let kingdom = crate::api::lock()?;
-        kingdom
-            .item(&item_id)
-            .and_then(|i| i.run.as_ref())
-            .and_then(|r| kingdom.plan(r))
-            .map(|p| {
-                let mut w = p.workspace.clone();
-                w.path = std::path::Path::new(&kingdom.root)
-                    .join(&w.path)
-                    .to_string_lossy()
-                    .into_owned();
-                w
-            })
-    };
-    let changed = match workspace {
-        Some(w) => crate::review::changes(&w)
-            .await
-            .files
-            .into_iter()
-            .map(|f| f.path)
-            .collect(),
-        None => Vec::new(),
-    };
-    let mut kingdom = crate::api::lock()?;
-    let question = question.trim();
-    if question.is_empty() {
-        return Err(fail("Ask something to start the discussion."));
-    }
-    let item = kingdom
-        .item(&item_id)
-        .cloned()
-        .ok_or_else(|| fail("That work order is not in this factory."))?;
-    if !can_discuss(&item) {
-        return Err(fail(
-            "Conversations open only while the work order waits for your verdict.",
-        ));
-    }
-    let run = item
-        .run
-        .as_ref()
-        .and_then(|r| kingdom.plan(r))
-        .cloned()
-        .ok_or_else(|| fail("No agent has worked on this yet, so there is nothing to discuss."))?;
-    let plan_id = factory_core::PlanId::new(format!("plan-{}", crate::api::next_plan_number()));
-    let mut plan = factory_core::Plan::discussing(
-        plan_id.clone(),
-        &run,
-        &item_id,
-        &item.title,
-        discussion_brief(&item, &changed, question),
-    );
-    let root = std::path::PathBuf::from(&kingdom.root);
-    crate::api::remember(&root, &mut plan);
-    crate::events::pulse(&plan);
-    kingdom.plans.push(plan);
-    drop(kingdom);
-    // The first answer: the same entry point the conversation view uses for
-    // an unstarted plan, run in the background so Ask returns at once.
-    let first = plan_id.to_string();
-    tokio::spawn(async move {
-        if let Err(e) = crate::api::draft_plan(first).await {
-            leptos::logging::warn!("discussion did not start: {e}");
-        }
-    });
-    Ok(plan_id.to_string())
-}
-
-/// Whether a new conversation may open about `item`: only while its finished
-/// work waits for the user's verdict, so it never reads a retired worktree.
+/// Whether "Ask Copilot" is offered on `item`: only while its finished work
+/// waits for the user's verdict, so it never opens on a retired worktree.
 pub fn can_discuss(item: &WorkItem) -> bool {
     item.run.is_some() && matches!(&item.state, factory_core::ItemState::Waiting(g) if !g.before)
-}
-
-/// "Close" on one discussion: it alone is filed as history; the item and its
-/// other discussions are untouched.
-#[server(CloseDiscussion, "/api")]
-pub async fn close_discussion(plan: String) -> Result<(), ServerFnError> {
-    let plan_id = factory_core::PlanId::new(plan);
-    let mut kingdom = crate::api::lock()?;
-    if !kingdom.plan(&plan_id).is_some_and(|p| p.is_discussion()) {
-        return Err(fail("That is not a discussion."));
-    }
-    crate::factory::engine::close_discussion(&mut kingdom, &plan_id);
-    Ok(())
-}
-
-/// The first message of a discussion: what the work order is, where it
-/// stands, and the user's question. The model reads the worktree for the rest.
-#[cfg(feature = "ssr")]
-pub(crate) fn discussion_brief(item: &WorkItem, changed: &[String], question: &str) -> String {
-    let mut brief = format!(
-        "I am reviewing work order {} at quality control and want to discuss it \
-         before I decide. Nothing you say here changes the work order.\n\n\
-         The request was:\n\n{}\n",
-        item.id, item.request
-    );
-    if let Some(r) = &item.report {
-        brief.push_str(&format!("\nThe last stage reported:\n\n{}\n", r.summary));
-        for e in &r.evidence {
-            brief.push_str(&format!("- {e}\n"));
-        }
-    }
-    if !changed.is_empty() {
-        brief.push_str("\nThe files it changed:\n");
-        for f in changed {
-            brief.push_str(&format!("- {f}\n"));
-        }
-    }
-    brief.push_str(&format!(
-        "\nThe work is in this workspace; read those files to answer.\n\nMy question: {question}"
-    ));
-    brief
 }
 
 /// A tool is identified by its owning run and call. Stations run one check
@@ -1186,7 +952,7 @@ pub async fn active_commands(item: String) -> Result<Vec<ActiveCommand>, ServerF
 
 /// Only read a command or a saved result that belongs to this work order.
 /// `None` means the preview is gone for good, unlike a failed request.
-#[server(name = ToolOutput, prefix = "/api", input = leptos::server_fn::codec::Json)]
+#[server(name = ToolOutput, prefix = "/api", input = server_fn::codec::Json)]
 pub async fn tool_output(
     item: String,
     source: OutputSource,

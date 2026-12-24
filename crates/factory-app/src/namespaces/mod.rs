@@ -250,7 +250,7 @@ pub fn enter_prefix(plan: &PlanId) -> Vec<String> {
 /// vector, and for the same reason: there is nothing of the plan's own to
 /// compare against. A subagent answers with its parent's, so that a thing
 /// started in the borrowed namespace is recognised as belonging there.
-pub fn holder_ns(plan: &PlanId) -> Option<std::path::PathBuf> {
+pub fn holder_ns(plan: &PlanId) -> Option<PathBuf> {
     let owner = owner_of(plan);
     let registry = lock();
     let namespace = registry.get(&owner)?;
@@ -322,9 +322,10 @@ pub struct Request {
     pub allowed: Vec<factory_core::services::MountSpec>,
 }
 
+#[cfg(test)]
 impl Request {
     /// What an ordinary isolated plan asks for: a network, and nothing else.
-    pub fn network_only() -> Self {
+    pub(crate) fn network_only() -> Self {
         Self {
             isolation: factory_core::Isolation::Isolated,
             workspace: PathBuf::from("/"),

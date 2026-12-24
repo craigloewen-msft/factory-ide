@@ -164,13 +164,6 @@ impl ScreencastBroker {
         let url = self.last_url.lock().await.clone();
         (self.tx.subscribe(), url)
     }
-
-    /// How many viewers are attached. For diagnostics only -- the lifecycle is
-    /// governed by `Arc` strong counts, not by this.
-    #[must_use]
-    pub fn viewers(&self) -> usize {
-        self.tx.receiver_count()
-    }
 }
 
 impl Drop for ScreencastBroker {

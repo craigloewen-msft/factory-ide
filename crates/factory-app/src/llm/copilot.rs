@@ -1993,10 +1993,8 @@ mod tests {
                     name: "Testburg".into(),
                     path: "/dev/testburg".into(),
                     stack: "Rust".into(),
-                    file_count: 1,
                     has_git: false,
                     dirty_files: 0,
-                    notable_paths: Vec::new(),
                 },
                 ..Default::default()
             },
@@ -2804,9 +2802,9 @@ mod tests {
     /// the user's turn dies on a gateway rejection.
     #[test]
     fn vision_is_recognised_wherever_the_catalogue_declares_it() {
-        let seeing = |model: serde_json::Value| parse_one(&model).expect("a usable model").can_see;
+        let seeing = |model: Value| parse_one(&model).expect("a usable model").can_see;
 
-        let base = |supports: serde_json::Value, extra: serde_json::Value| {
+        let base = |supports: Value, extra: Value| {
             let mut capabilities = serde_json::json!({
                 "type": "chat",
                 "limits": {"max_context_window_tokens": 1000},
@@ -3528,7 +3526,7 @@ mod tests {
         let offered = |reasons: bool| {
             let model = CopilotModel::new("t".into(), "copilot/m", None, true, true, 0, None)
                 .reasoning(reasons);
-            crate::llm::ToolSpec::for_model(&model, crate::tools::Permissions::Full)
+            ToolSpec::for_model(&model, crate::tools::Permissions::Full)
                 .into_iter()
                 .map(|t| t.name)
                 .collect::<Vec<_>>()

@@ -1344,7 +1344,7 @@ mod tests {
     /// `ensure_network` finds no free subnet at all.
     #[test]
     fn sweeping_a_plans_resource_removes_its_network() {
-        let root = std::path::Path::new("/tmp/city");
+        let root = Path::new("/tmp/city");
         let plan = factory_core::PlanId::new("p1");
         let key = crate::services::plan_key(root, &plan);
         let service = RunningService {
@@ -1877,7 +1877,7 @@ mod real_docker {
             let _ = docker(&["rm", "-f", handle]).await;
         }
         for plan in [&one, &two] {
-            let scope = crate::services::Scope::Plan(root.clone(), plan.clone());
+            let scope = Scope::Plan(root.clone(), plan.clone());
             let _ = docker(&[
                 "volume",
                 "rm",
@@ -1999,7 +1999,7 @@ mod real_docker {
         let _ = docker(&["rm", "-f", &service.handle]).await;
         let _ = docker(&["rm", "-f", &container_name(&plan_key(&root, &bob), "cache")]).await;
         for plan in [&alice, &bob] {
-            let scope = crate::services::Scope::Plan(root.clone(), plan.clone());
+            let scope = Scope::Plan(root.clone(), plan.clone());
             let _ = docker(&[
                 "volume",
                 "rm",
@@ -2153,12 +2153,12 @@ mod five_agents {
     #[tokio::test]
     #[ignore = "needs a running Docker daemon and the seeded `shopfront` realm"]
     async fn five_agents_get_five_databases() {
-        let _serial = super::real_docker::ONE_AT_A_TIME.lock().await;
+        let _serial = real_docker::ONE_AT_A_TIME.lock().await;
         let Ok(city) = std::env::var("SHOPFRONT_CITY") else {
             eprintln!("set SHOPFRONT_CITY to the seeded shopfront city directory");
             return;
         };
-        let root = std::path::PathBuf::from(city);
+        let root = PathBuf::from(city);
         let plans: Vec<PlanId> = (1..=5).map(|n| PlanId::new(format!("agent-{n}"))).collect();
         let population: Vec<(PlanId, PathBuf)> = plans
             .iter()
@@ -2207,7 +2207,7 @@ mod host_scope {
     #[tokio::test]
     #[ignore = "needs a running Docker daemon"]
     async fn a_host_well_serves_two_projects() {
-        let _serial = super::real_docker::ONE_AT_A_TIME.lock().await;
+        let _serial = real_docker::ONE_AT_A_TIME.lock().await;
         let home = tempfile::tempdir().expect("a temporary profile");
         let _profile = crate::profile::testing::Profile::at(home.path());
 

@@ -16,7 +16,7 @@
 //! # Why this is safe to run in parallel
 //!
 //! Because subagents cannot write. They are run under
-//! [`Permissions::Browse`], so the tools they have are `think`, `read_file`,
+//! [`super::Permissions::Browse`], so the tools they have are `think`, `read_file`,
 //! `search`, `read_image`, `skill` and the `browser_*` family. Several agents
 //! writing to one worktree at once is exactly the collision this product exists
 //! to prevent, and nothing in Kingdom arbitrates yet -- so rather than detect
@@ -28,7 +28,7 @@
 //! working in (`namespaces::owner_of`) -- so it can open the app its parent
 //! started without steering the session the user is watching.
 
-use super::{Permissions, Refusal, Sandbox, Tool};
+use super::{Refusal, Sandbox, Tool};
 use factory_core::{ModelChoice, ToolOutcome};
 use serde_json::{json, Value};
 
@@ -267,15 +267,6 @@ fn subagent_tasks(input: &Value, served: &[String]) -> Result<Vec<SubagentTask>,
     Ok(tasks)
 }
 
-/// The permissions a subagent works under. Named here rather than at the call
-/// site so the reason travels with the tool that depends on it.
-///
-/// [`Permissions::Browse`] rather than `ReadOnly`: a subagent is sent to find
-/// something out, and whether the page actually does what it should is one of
-/// the things worth finding out. It still cannot write -- see the module docs
-/// for why that is what makes running several at once safe.
-pub const SUBAGENT_PERMISSIONS: Permissions = Permissions::Browse;
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -401,11 +392,6 @@ mod tests {
         assert_eq!(
             sent[1].choice.as_ref().map(|c| c.model.as_str()),
             Some("copilot/claude-opus-5")
-        );
-        assert_eq!(
-            SUBAGENT_PERMISSIONS,
-            Permissions::Browse,
-            "both of them hold a browser -- that is not a per-task choice"
         );
     }
 }

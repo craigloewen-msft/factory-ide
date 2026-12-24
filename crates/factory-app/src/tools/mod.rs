@@ -638,17 +638,6 @@ impl Sandbox {
         Path::new(&self.workspace.path)
     }
 
-    /// True when this plan works in a worktree of its own.
-    ///
-    /// False means the user chose to work directly in the city, so the boundary
-    /// below is the project itself and gives no isolation from his own
-    /// checkout. That is a choice he made knowingly and the tools honour it --
-    /// but it must be a *visible* weaker guarantee rather than an accident,
-    /// which is why this is exposed rather than hidden.
-    pub fn is_isolated(&self) -> bool {
-        self.workspace.is_isolated()
-    }
-
     /// Turns a path from a model into one a tool may actually use.
     ///
     /// Relative paths are taken as relative to the workspace; absolute paths
@@ -854,7 +843,7 @@ fn which(program: &str) -> bool {
         .is_some_and(|p| std::env::split_paths(&p).any(|d| d.join(program).is_file()))
 }
 
-pub(crate) fn plan_cargo_target(root: &Path) -> Option<std::path::PathBuf> {
+pub(crate) fn plan_cargo_target(root: &Path) -> Option<PathBuf> {
     if !root.join("Cargo.toml").is_file() {
         return None;
     }
@@ -1632,7 +1621,7 @@ mod tests {
     /// What a subagent is actually born as: reads, plus a browser, and nothing
     /// that can change anything.
     ///
-    /// This is the level every subagent runs under -- see `SUBAGENT_PERMISSIONS`
+    /// This is the level every subagent runs under -- see `Plan::spawned`
     /// -- so it carries the invariant the read-only test above carries: several
     /// subagents share one worktree, and that is only safe while none of them can
     /// write. A browser does not write, which is the whole argument for
