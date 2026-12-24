@@ -140,6 +140,8 @@ Otherwise the request waits in **Needs you** with a drafted action: dispatch,
 merge as a duplicate, decline with a drafted reply, or ask the reporter. When
 triage declines a request, citing the project charter, it drafts a reply but
 never posts it unasked.
+A request triage files as a duplicate on its own is unread until the user opens
+it, and counts on the Intake badge beside the ones that need him.
 
 ### 4.3 Lines
 

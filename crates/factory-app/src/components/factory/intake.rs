@@ -178,8 +178,37 @@ pub fn IntakePage() -> impl IntoView {
     });
     let current = Memo::new(move |_| {
         let chosen = chosen.get();
-        mine.with(|all| chosen.and_then(|c| all.iter().find(|r| r.id == c).cloned()))
+        mine.with(|all| chosen.and_then(|c| opened(all, &c)))
     });
+
+    // Opening a duplicate, by a click or a link, is what marks it read.
+    let unread = Memo::new(move |_| {
+        let chosen = chosen.get()?;
+        mine.with(|all| {
+            all.iter()
+                .any(|r| r.id == chosen && r.is_unread_duplicate())
+        })
+        .then_some(chosen)
+    });
+    let mark_read = Action::new(move |id: &RequestId| {
+        let id = id.clone();
+        async move {
+            match crate::factory_api::mark_request_read(id.as_str().to_string()).await {
+                Ok(()) => state.requests.update(|all| {
+                    if let Some(r) = all.iter_mut().find(|r| r.id == id) {
+                        r.unread = false;
+                    }
+                }),
+                Err(e) => state.error.set(Some(e.to_string())),
+            }
+        }
+    });
+    Effect::new(move |_| {
+        if let Some(id) = unread.get() {
+            mark_read.dispatch(id);
+        }
+    });
+
     let tab = active_tab(preferred, current);
     let shown = Memo::new(move |_| {
         let tab = tab.get();
@@ -218,6 +247,13 @@ pub fn IntakePage() -> impl IntoView {
             .map(|(key, label)| {
                 let key = *key;
                 let count = move || mine.with(|all| all.iter().filter(|r| in_tab(r, key)).count());
+                let new = move || {
+                    mine.with(|all| {
+                        all.iter()
+                            .filter(|r| in_tab(r, key) && r.is_unread_duplicate())
+                            .count()
+                    })
+                };
                 view! {
                     <a class:active=move || tab.get() == key on:click=move |_| {
                         if tab.get_untracked() != key {
@@ -227,6 +263,10 @@ pub fn IntakePage() -> impl IntoView {
                     }>
                         {*label}
                         <span class="count">{count}</span>
+                        {move || {
+                            let n = new();
+                            (n > 0).then(|| view! { <span class="count new">{n}" new"</span> })
+                        }}
                     </a>
                 }
             })
@@ -253,6 +293,7 @@ pub fn IntakePage() -> impl IntoView {
                 };
                 let triage = r.triage.clone();
                 let received = r.received_at;
+                let unread = r.is_unread_duplicate();
                 let detail = {
                     let sel = sel.clone();
                     move || {
@@ -264,7 +305,7 @@ pub fn IntakePage() -> impl IntoView {
                     }
                 };
                 view! {
-                    <tr class:sel=sel.clone() on:click=move |_| {
+                    <tr class:sel=sel.clone() class:unread=unread on:click=move |_| {
                         let again = chosen.get_untracked().as_ref() == Some(&id);
                         set_tab.set(tab.get_untracked());
                         set_chosen.set((!again).then(|| id.clone()));
@@ -272,8 +313,12 @@ pub fn IntakePage() -> impl IntoView {
                         <td class="faint">{source_icon(r.kind)}</td>
                         <td>
                             <div>
+                                {unread.then(|| view! {
+                                    <span class="dot amber" role="img" aria-label="New duplicate"
+                                        title="New duplicate"></span>
+                                })}
                                 <span class="faint tiny">{r.id.as_str().to_string()}" "</span>
-                                {r.title.clone()}
+                                <span class="request-title">{r.title.clone()}</span>
                             </div>
                             <div class="tiny muted">
                                 {r.source.clone()}
@@ -894,6 +939,42 @@ fn RequestDetail(request: Request, draft: RwSignal<Option<Estimate>>) -> impl In
     }
 }
 
+/// The request `id` as the page shows it open. It leaves `unread` out, so
+/// that marking it read is not a change that discards unsubmitted edits.
+fn opened(requests: &[Request], id: &RequestId) -> Option<Request> {
+    let mut request = requests.iter().find(|r| &r.id == id)?.clone();
+    request.unread = false;
+    Some(request)
+}
+
+/// How many duplicates the user has not opened, under the project filter.
+pub(crate) fn unread_duplicates(
+    requests: &[Request],
+    project: &factory_core::ProjectFilter,
+) -> usize {
+    requests
+        .iter()
+        .filter(|r| project.includes(&r.project) && r.is_unread_duplicate())
+        .count()
+}
+
+/// What the nav's Intake badge is made of, in words.
+pub(crate) fn badge_title(needing_you: usize, unread: usize) -> String {
+    let asking = (needing_you > 0).then(|| {
+        let verb = if needing_you == 1 { "needs" } else { "need" };
+        format!("{needing_you} {verb} you")
+    });
+    let new = (unread > 0).then(|| {
+        let s = if unread == 1 { "" } else { "s" };
+        format!("{unread} new duplicate{s}")
+    });
+    asking
+        .into_iter()
+        .chain(new)
+        .collect::<Vec<_>>()
+        .join(" \u{b7} ")
+}
+
 /// How many requests are waiting on the user, under the project filter.
 pub(crate) fn needing_you(requests: &[Request], project: &factory_core::ProjectFilter) -> usize {
     requests
@@ -1038,6 +1119,7 @@ mod tests {
             decisions: Vec::new(),
             confirmed: false,
             not_duplicate_of: Vec::new(),
+            unread: false,
             trouble: None,
             received_at: None,
             updated_at: None,
@@ -1066,6 +1148,41 @@ mod tests {
             poll.set(Some(request(RequestState::Triaging)));
             assert_eq!(tab.get_untracked(), "needs-you");
         });
+    }
+
+    #[test]
+    fn the_badge_counts_unread_duplicates_under_the_filter() {
+        use factory_core::ProjectFilter;
+        let duplicate = |project: &str, unread: bool| {
+            let mut r = request(RequestState::Duplicate { of: "WO-2".into() });
+            r.project = CityId::new(project);
+            r.unread = unread;
+            r
+        };
+        let all = [
+            duplicate("p", true),
+            duplicate("p", false),
+            duplicate("q", true),
+            request(RequestState::NeedsYou { why: "w".into() }),
+        ];
+        assert_eq!(unread_duplicates(&all, &ProjectFilter::default()), 2);
+        assert_eq!(
+            unread_duplicates(&all, &ProjectFilter([CityId::new("p")].into())),
+            1
+        );
+        assert_eq!(badge_title(2, 1), "2 need you \u{b7} 1 new duplicate");
+        assert_eq!(badge_title(1, 0), "1 needs you");
+        assert_eq!(badge_title(0, 2), "2 new duplicates");
+    }
+
+    #[test]
+    fn marking_the_open_request_read_does_not_change_it() {
+        let mut r = request(RequestState::Duplicate { of: "WO-2".into() });
+        r.unread = true;
+        let before = opened(std::slice::from_ref(&r), &r.id);
+        assert!(before.is_some());
+        r.unread = false;
+        assert_eq!(before, opened(std::slice::from_ref(&r), &r.id));
     }
 
     #[test]

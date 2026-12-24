@@ -255,16 +255,29 @@ pub fn Shell() -> impl IntoView {
                     let here = location.pathname.get();
                     here == path || (path == "/floor" && here.starts_with("/order/"))
                 };
+                // Needing the user, and duplicates he has not opened.
+                let intake = move || {
+                    let project = state.project.get();
+                    state.requests.with(|rs| {
+                        (
+                            super::intake::needing_you(rs, &project),
+                            super::intake::unread_duplicates(rs, &project),
+                        )
+                    })
+                };
+                let title = move || {
+                    (path == "/intake").then(|| {
+                        let (asking, unread) = intake();
+                        super::intake::badge_title(asking, unread)
+                    })
+                };
                 let count = move || {
                     let t = tally.get();
-                    let asking = move || {
-                        let project = state.project.get();
-                        state
-                            .requests
-                            .with(|rs| super::intake::needing_you(rs, &project))
-                    };
                     match path {
-                        "/intake" => Some((asking(), "hot")),
+                        "/intake" => {
+                            let (asking, unread) = intake();
+                            Some((asking + unread, "hot"))
+                        }
                         "/floor" => Some((
                             t.working + t.awaiting + t.stopped + t.plans_awaiting + t.plans_stopped,
                             "",
@@ -285,7 +298,7 @@ pub fn Shell() -> impl IntoView {
                         {move || {
                             count()
                                 .map(|(n, tint)| {
-                                    view! { <span class=format!("count {tint}")>{n}</span> }
+                                    view! { <span class=format!("count {tint}") title=title>{n}</span> }
                                 })
                         }}
                     </a>

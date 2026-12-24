@@ -953,6 +953,25 @@ async fn an_untrusted_issue_waits_for_the_user_and_then_runs_high() {
         matches!(&second.state, RequestState::Duplicate { of } if of == first.id.as_str()),
         "the same title again is held as a repeat of the first: {second:#?}"
     );
+    // Filed as a repeat without being asked, it is unread until opened.
+    assert!(second.is_unread_duplicate());
+    assert!(!first.unread, "only a duplicate is unread");
+    intake::mark_read(&second.id).unwrap();
+    intake::mark_read(&second.id).expect("reading it twice is harmless");
+    let root = PathBuf::from(&lock().unwrap().root);
+    let read = intake::load(&root, &[])
+        .into_iter()
+        .find(|r| r.id == second.id)
+        .unwrap();
+    assert!(!read.is_unread_duplicate(), "it stays read on disk");
+    assert_eq!(
+        read.updated_at, second.updated_at,
+        "looking is not an update"
+    );
+    // Triaged again and still a repeat: a new decision, so unread again.
+    intake::retriage(&second.id).unwrap();
+    let second = settled(&second.id).await;
+    assert!(second.is_unread_duplicate(), "{second:#?}");
     // The user says it is not a repeat: triage never names that one again.
     let back = intake::overrule_duplicate(&second.id).unwrap();
     assert_eq!(back.state, RequestState::Triaging);
@@ -962,8 +981,13 @@ async fn an_untrusted_issue_waits_for_the_user_and_then_runs_high() {
         !matches!(second.state, RequestState::Duplicate { .. }),
         "an overruled repeat is not held as one again: {second:#?}"
     );
+    assert!(!second.unread);
 
-    assert_eq!(back.decisions[0].action, IntakeAction::NotDuplicate);
+    let actions: Vec<_> = back.decisions.iter().map(|d| d.action).collect();
+    assert_eq!(
+        actions,
+        [IntakeAction::Retriage, IntakeAction::NotDuplicate]
+    );
     let proposed = first.triage.as_ref().unwrap().estimate();
     let item = intake::confirm(&first.id, 0, proposed.clone()).unwrap();
     let record = &intake::request(&first.id).unwrap().decisions[0];

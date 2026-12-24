@@ -592,6 +592,12 @@ pub async fn overrule_duplicate(id: String) -> Result<Request, ServerFnError> {
     crate::factory::intake::overrule_duplicate(&request_id(id)).map_err(fail)
 }
 
+/// The user has opened a request, so its duplicate badge can go.
+#[server(MarkRequestRead, "/api")]
+pub async fn mark_request_read(id: String) -> Result<(), ServerFnError> {
+    crate::factory::intake::mark_read(&request_id(id)).map_err(fail)
+}
+
 /// Sends a request through triage again.
 #[server(RetriageRequest, "/api")]
 pub async fn retriage_request(id: String) -> Result<Request, ServerFnError> {

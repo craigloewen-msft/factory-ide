@@ -11,6 +11,10 @@
 
 .intake table.t tr { cursor: pointer; }
 .intake table.t tr.sel td { background: var(--panel-2); }
+// A duplicate triage filed that the user has not opened yet.
+.intake table.t tr.unread .request-title { font-weight: 700; }
+.intake table.t tr.unread .dot { margin: 0 8px 0 3px; }
+.intake .tabs a .count.new { color: var(--amber); font-weight: 700; }
 
 .request-detail h2 { margin: 0; flex: 1; }
 .request-detail h3 { margin: 14px 0 4px; }

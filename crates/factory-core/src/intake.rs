@@ -545,6 +545,11 @@ pub struct Request {
     /// Triage never names them as its duplicate again.
     #[serde(default)]
     pub not_duplicate_of: Vec<String>,
+    /// Triage held it as a duplicate and the user has not opened it since.
+    /// Read it through [`Request::is_unread_duplicate`]: it means nothing in
+    /// any other state.
+    #[serde(default)]
+    pub unread: bool,
     /// Why triage itself failed last, if it did.
     #[serde(default)]
     pub trouble: Option<String>,
@@ -555,6 +560,11 @@ pub struct Request {
 }
 
 impl Request {
+    /// Whether triage held this as a duplicate without the user having looked.
+    pub fn is_unread_duplicate(&self) -> bool {
+        self.unread && matches!(self.state, RequestState::Duplicate { .. })
+    }
+
     /// PR-only lines need a pull request, and feedback on one's own PR
     /// enters separately from requests to review someone else's work.
     pub fn can_use(&self, line: &Pipeline) -> bool {
@@ -923,6 +933,7 @@ mod tests {
             decisions: Vec::new(),
             confirmed: false,
             not_duplicate_of: Vec::new(),
+            unread: false,
             trouble: None,
             received_at: None,
             updated_at: None,
@@ -931,6 +942,21 @@ mod tests {
         assert!(brief.contains("<<<untrusted"));
         assert_eq!(brief.matches("untrusted>>>").count(), 1);
         assert!(brief.trim_end().ends_with("untrusted>>>"));
+    }
+
+    #[test]
+    fn a_saved_request_is_read_and_only_a_duplicate_can_be_unread() {
+        let mut r: Request = serde_json::from_value(serde_json::json!({
+            "id": "RQ-1", "project": "p", "source": "typed", "kind": "manual",
+            "title": "t", "body": "b", "trust": "trusted",
+            "state": { "Duplicate": { "of": "WO-1" } },
+        }))
+        .expect("a request saved before `unread` existed");
+        assert!(!r.is_unread_duplicate());
+        r.unread = true;
+        assert!(r.is_unread_duplicate());
+        r.state = RequestState::Declined { reason: "x".into() };
+        assert!(!r.is_unread_duplicate());
     }
 
     #[test]
@@ -961,6 +987,7 @@ mod tests {
             decisions: Vec::new(),
             confirmed: false,
             not_duplicate_of: Vec::new(),
+            unread: false,
             trouble: None,
             received_at: None,
             updated_at: None,

@@ -144,6 +144,19 @@ fn change(
     id: &RequestId,
     f: impl FnOnce(&mut Request) -> Result<(), String>,
 ) -> Result<Request, String> {
+    edit(id, |r| {
+        f(r)?;
+        r.updated_at = Timestamp::now();
+        Ok(())
+    })
+}
+
+/// [`change`] without the new `updated_at`, for what is not news about the
+/// request. Writes nothing when nothing changed.
+fn edit(
+    id: &RequestId,
+    f: impl FnOnce(&mut Request) -> Result<(), String>,
+) -> Result<Request, String> {
     let mut k = lock().map_err(|e| e.to_string())?;
     let root = PathBuf::from(&k.root);
     let request = k
@@ -153,10 +166,21 @@ fn change(
         .ok_or_else(|| format!("{} is not in this factory.", id.as_str()))?;
     let mut saved = request.clone();
     f(&mut saved)?;
-    saved.updated_at = Timestamp::now();
+    if saved == *request {
+        return Ok(saved);
+    }
     save(&root, &saved).map_err(|e| format!("Could not record {}: {e}", id.as_str()))?;
     *request = saved.clone();
     Ok(saved)
+}
+
+/// The user has opened this request, so it is no longer an unread duplicate.
+pub fn mark_read(id: &RequestId) -> Result<(), String> {
+    edit(id, |r| {
+        r.unread = false;
+        Ok(())
+    })
+    .map(|_| ())
 }
 
 pub fn request(id: &RequestId) -> Option<Request> {
@@ -311,6 +335,7 @@ pub fn receive(arrival: Arrival) -> Result<Option<Request>, String> {
             decisions: Vec::new(),
             confirmed: false,
             not_duplicate_of: Vec::new(),
+            unread: false,
             trouble: None,
             received_at: at,
             updated_at: at,
@@ -577,6 +602,7 @@ pub async fn fix_line(project: &CityId, pr: &External, title: &str, findings: &s
         line_hint: None,
         fixes: Some(pr.clone()),
         not_duplicate_of: Vec::new(),
+        unread: false,
         since: None,
         state: RequestState::Triaging,
         triage: None,
@@ -1140,6 +1166,7 @@ pub async fn triage(id: &RequestId) {
                 )
             }
         };
+        r.unread = matches!(decision, Decision::Duplicate { .. });
         r.state = match decision {
             Decision::Dispatch => RequestState::Ready,
             Decision::Duplicate { of } => RequestState::Duplicate { of },
