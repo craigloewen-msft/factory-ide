@@ -160,8 +160,8 @@ fn follow<'a>(on: &str, items: &'a [WorkItem], requests: &'a [Request]) -> Found
     Found::Lost(format!("{on} leads back to itself."))
 }
 
-/// How `dep` stands. `running_since` is when the server started, for a fix
-/// that must be running.
+/// How `dep` stands. `running_since` is for a fix that must be running: one
+/// that shipped after it is not in the server's build.
 pub fn standing(
     dep: &Dependency,
     items: &[WorkItem],

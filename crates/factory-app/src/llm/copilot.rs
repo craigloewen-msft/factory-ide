@@ -868,13 +868,18 @@ impl Shedding {
 const SETTLED_REPLAYED: usize = 1024;
 
 /// The reply number at which the latest request from the user begins: every
-/// reply before it served a request that has since been answered.
+/// reply before it served a request that has since been answered. Being told to
+/// carry on after a restart is not a new request.
 fn settled_before(blocks: &[Block<'_>]) -> usize {
     let mut replies = 0;
     let mut settled = 0;
     for block in blocks {
         match block {
-            Block::Said(u) if u.speaker == Speaker::User => settled = replies,
+            Block::Said(u)
+                if u.speaker == Speaker::User && !crate::factory::runs::is_carry_on(&u.body) =>
+            {
+                settled = replies
+            }
             Block::Said(_) => {}
             Block::Acted(_) => replies += 1,
         }
@@ -2555,6 +2560,13 @@ mod tests {
             result("new") > SETTLED_REPLAYED * 4,
             "the current stage keeps its results"
         );
+
+        // A restart in the middle of a stage does not end it.
+        let carry_on = crate::factory::runs::carry_on_prompt(1);
+        let turns = vec![ask("build"), call("before"), ask(&carry_on), call("after")];
+        let out = messages(&brief_with(turns), false);
+        let before = out.iter().find(|m| m["tool_call_id"] == "before").unwrap();
+        assert!(before["content"].as_str().unwrap().len() > SETTLED_REPLAYED * 4);
     }
 
     /// Multi-byte text must not be cut mid-character.

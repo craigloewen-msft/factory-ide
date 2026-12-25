@@ -872,6 +872,109 @@ async fn an_orphaned_effect_is_picked_up_after_a_restart() {
     .unwrap();
 }
 
+/// A restart in the middle of a stage: the attempt goes on with everything it
+/// had done still in front of the model, rather than from its opening prompt.
+#[tokio::test]
+async fn a_stage_a_restart_cut_off_carries_on() {
+    use factory_core::{Entry, Speaker, ToolCall, ToolOutcome, Turn};
+    const MOCK: &str = crate::llm::mock::MODEL_ID;
+    let _gate = GLOBAL_KINGDOM.lock().await;
+    let floor = floor();
+
+    let item = engine::create(&CityId::new("c1"), "Add a greeting", line()).unwrap();
+    let running = engine::apply(&item.id, Event::Dispatched).unwrap();
+    let run = super::runs::ensure(&running).await.unwrap();
+    {
+        let mut k = lock().unwrap();
+        crate::api::update(&mut k, &run, |p| {
+            p.say(
+                Speaker::User,
+                super::runs::stage_prompt(&running, 0, 1, None, true),
+            );
+            let call = |id: &str| ToolCall::started(id, "think", serde_json::json!({})).by(MOCK);
+            p.begin_tool_call(call("before"));
+            p.settle_tool_call("before", ToolOutcome::done("what it found"));
+            p.begin_tool_call(call("cut"));
+        });
+        // The server starts again, and reads its records.
+        k.plans = crate::store::load(floor.project.parent().unwrap());
+    }
+
+    let done = until(&item.id, "QC", |i| matches!(i.state, ItemState::Waiting(_))).await;
+    assert_eq!(done.run.as_ref(), Some(&run));
+    assert_eq!(done.report.as_ref().map(|r| r.attempt), Some(1));
+    let plan = crate::api::snapshot(&run).unwrap();
+    let told: Vec<&str> = plan
+        .transcript
+        .iter()
+        .filter_map(|e| match e {
+            Entry::Message(m) if m.speaker == Speaker::User => Some(m.body.as_str()),
+            _ => None,
+        })
+        .collect();
+    let prompts = told.iter().filter(|b| b.contains("-- Build, attempt"));
+    assert_eq!(prompts.count(), 1, "not told the stage again: {told:#?}");
+    assert!(
+        told.last()
+            .is_some_and(|b| super::runs::is_carry_on(b) && b.contains("attempt 1")),
+        "{told:#?}"
+    );
+    let shown = super::runs::briefed(plan.turns().collect(), &item.id, MOCK);
+    for id in ["before", "cut"] {
+        assert!(
+            shown
+                .iter()
+                .any(|t| matches!(t, Turn::Tool(c) if c.id == id)),
+            "the model still sees the call `{id}`"
+        );
+    }
+    finish(&item.id).await;
+}
+
+/// A restart after Build reported and before its guards were done: the report
+/// is taken up again, and still goes past them.
+#[tokio::test]
+async fn a_report_found_after_a_restart_still_meets_the_guards() {
+    let _gate = GLOBAL_KINGDOM.lock().await;
+    let floor = floor();
+
+    let item = engine::create(&CityId::new("c1"), "Add a greeting", line()).unwrap();
+    let running = engine::apply(&item.id, Event::Dispatched).unwrap();
+    let run = super::runs::ensure(&running).await.unwrap();
+    let tree = PathBuf::from(crate::api::snapshot(&run).unwrap().workspace.path);
+    std::fs::create_dir_all(tree.join("tests")).unwrap();
+    std::fs::write(tree.join("tests/a.test.js"), "it.only('x', () => {});\n").unwrap();
+    let report = crate::tools::report_stage::Report {
+        attempt: 1,
+        status: ReportStatus::Done,
+        summary: "done".into(),
+        evidence: vec!["x".into()],
+        repro: None,
+        fixes: vec![],
+        issue: None,
+        finding: None,
+        feedback: Vec::new(),
+        screenshots: Vec::new(),
+    };
+    engine::accept_report(&run, report).unwrap();
+    lock().unwrap().plans = crate::store::load(floor.project.parent().unwrap());
+
+    let after = until(&item.id, "a stop or QC", |i| {
+        stopped_as(i).is_some() || matches!(i.state, ItemState::Waiting(_))
+    })
+    .await;
+    assert_eq!(
+        stopped_as(&after),
+        Some(StopKind::TestWeakened),
+        "{:#?}",
+        after.trail
+    );
+    let scrap = factory_core::Verdict::Scrap {
+        reason: "test over".into(),
+    };
+    engine::apply(&item.id, Event::Verdict(scrap)).unwrap();
+}
+
 // ------------------------------------------------------------------ intake --
 
 use super::intake;
@@ -2734,16 +2837,9 @@ async fn a_pull_request_review_cannot_report_done_without_findings() {
     assert_eq!(engine::accept_report(&run, report()), Ok(()));
 }
 
-/// WO-141: two orders that each rebase cleanly can still break the build
-/// together. WO-139 and WO-140 added the same field line a few lines apart;
-/// git replayed one onto the other without a conflict and the landed tree
-/// did not compile. Ship must not land work that was rebased onto commits it
-/// was never checked against without compiling it first.
-#[tokio::test]
-async fn a_clean_rebase_that_breaks_the_build_is_not_shipped() {
-    let _gate = GLOBAL_KINGDOM.lock().await;
-    let floor = floor();
-    let project = &floor.project;
+/// An order at QC whose work rebases cleanly onto its project's base and does
+/// not compile there, and its worktree.
+async fn clashing_order(project: &Path) -> (WorkItemId, PathBuf) {
     let body = |extra_top: &str, extra_bottom: &str| {
         format!(
             "pub fn one() -> u32 {{ 1 }}\n{extra_top}\n// a\n// b\n// c\n// d\n// e\n// f\n\
@@ -2773,9 +2869,12 @@ async fn a_clean_rebase_that_breaks_the_build_is_not_shipped() {
     // ...and meanwhile another order landed the same `extra` near the bottom.
     std::fs::write(project.join("src/lib.rs"), body("", "pub fn extra() {}")).unwrap();
     git(project, &["commit", "-qam", "extra at the bottom"]);
+    (id, tree)
+}
 
-    engine::apply(&id, Event::Verdict(factory_core::Verdict::Accept)).unwrap();
-    let after = until(&id, "shipped or sent back", |i| {
+/// Ship `id` ends without landing, and the project still compiles.
+async fn is_not_shipped(project: &Path, id: &WorkItemId) {
+    let after = until(id, "shipped or sent back", |i| {
         i.state.is_settled() || matches!(i.state, ItemState::Waiting(_))
     })
     .await;
@@ -2796,6 +2895,40 @@ async fn a_clean_rebase_that_breaks_the_build_is_not_shipped() {
         !matches!(after.state, ItemState::Shipped { .. }),
         "work that does not compile on the new base was shipped"
     );
+}
+
+/// WO-141: two orders that each rebase cleanly can still break the build
+/// together. WO-139 and WO-140 added the same field line a few lines apart;
+/// git replayed one onto the other without a conflict and the landed tree
+/// did not compile. Ship must not land work that was rebased onto commits it
+/// was never checked against without compiling it first.
+#[tokio::test]
+async fn a_clean_rebase_that_breaks_the_build_is_not_shipped() {
+    let _gate = GLOBAL_KINGDOM.lock().await;
+    let floor = floor();
+    let (id, _) = clashing_order(&floor.project).await;
+    engine::apply(&id, Event::Verdict(factory_core::Verdict::Accept)).unwrap();
+    is_not_shipped(&floor.project, &id).await;
+}
+
+/// The same when a restart cut Ship off after the rebase and before it had
+/// compiled the work: the next try finds nothing left to rebase.
+#[tokio::test]
+async fn a_ship_cut_off_after_its_rebase_still_compiles_the_work() {
+    let _gate = GLOBAL_KINGDOM.lock().await;
+    let floor = floor();
+    let (id, tree) = clashing_order(&floor.project).await;
+    engine::apply(&id, Event::Verdict(factory_core::Verdict::Accept)).unwrap();
+    // Started, with nobody performing it any more.
+    let cut = engine::apply(&id, Event::Dispatched).unwrap();
+    assert!(matches!(
+        cut.pending_effect,
+        Some(factory_core::Effect::Ship { .. })
+    ));
+    git(&tree, &["add", "-A"]);
+    git(&tree, &["commit", "-qm", "the rest", "--allow-empty"]);
+    git(&tree, &["rebase", "-q", "main"]);
+    is_not_shipped(&floor.project, &id).await;
 }
 
 /// Ship must not approve a pull request on GitHub that cannot merge: an

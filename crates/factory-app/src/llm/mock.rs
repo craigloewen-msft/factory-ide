@@ -716,6 +716,8 @@ impl MockModel {
 /// - `[[scenario:weaken-tests]]` -- Build also adds a test that keeps the others from running.
 /// - `[[scenario:loop]]` -- makes the same call over and over, never reporting.
 /// - `[[scenario:loop-once]]` -- the same, until it is told it went in circles.
+/// - `[[scenario:slow-build]]` -- Build runs one command for two minutes after
+///   its first, so there is something for a restart to cut off.
 /// - `[[scenario:factory-request]]` -- files a request about the factory first,
 ///   where the run is offered the tool.
 /// - `[[scenario:file-request]]` -- the same, about the project it works on.
@@ -754,9 +756,13 @@ fn managed_reply(brief: &Brief, prompt: &str) -> Reply {
         .turns
         .iter()
         .rev()
-        .take_while(|t| !matches!(t, Turn::Message(u) if u.speaker == Speaker::User))
+        .take_while(|t| {
+            !matches!(t, Turn::Message(u)
+                if u.speaker == Speaker::User && !crate::factory::runs::is_carry_on(&u.body))
+        })
         .filter_map(|t| match t {
-            Turn::Tool(d) if !d.in_flight() => Some(d),
+            // A call a restart cut off is made again.
+            Turn::Tool(d) if d.outcome.as_ref().is_some_and(|o| !o.is_interrupted()) => Some(d),
             _ => None,
         })
         .collect();
@@ -959,6 +965,18 @@ fn managed_reply(brief: &Brief, prompt: &str) -> Reply {
         return Reply::Acts(Acts::plain(vec![act]));
     }
 
+    if building && marker == "slow-build" && !since.iter().any(|d| d.id == "mock-slow-1") {
+        return Reply::Acts(Acts::plain(vec![Act {
+            id: "mock-slow-1".to_string(),
+            tool: "bash".to_string(),
+            input: serde_json::json!({
+                "op": "run",
+                "cmd": "sleep 120; echo finished",
+                "wait_seconds": 180,
+            }),
+        }]));
+    }
+
     let evidence = since
         .iter()
         .filter(|d| d.tool != "report_stage")
@@ -1141,7 +1159,11 @@ fn latest_prompt(brief: &Brief) -> String {
         .iter()
         .rev()
         .find_map(|t| match t {
-            Turn::Message(u) if u.speaker == Speaker::User && u.body != factory_core::APPROVAL => {
+            Turn::Message(u)
+                if u.speaker == Speaker::User
+                    && u.body != factory_core::APPROVAL
+                    && !crate::factory::runs::is_carry_on(&u.body) =>
+            {
                 Some(u.body.clone())
             }
             _ => None,

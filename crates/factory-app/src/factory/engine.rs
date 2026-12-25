@@ -147,11 +147,6 @@ pub fn busy(root: &str, kind: SlotKind) -> usize {
         .count()
 }
 
-/// How many items are being worked on now, in any folder.
-pub fn in_hand() -> usize {
-    in_flight().len()
-}
-
 /// The slot each of the factory at `root`'s running items holds now.
 pub fn holding(root: &str) -> Vec<(WorkItemId, SlotKind)> {
     in_flight()
@@ -248,8 +243,8 @@ pub fn project_root(project: &CityId) -> Option<std::path::PathBuf> {
 
 /// One pass: dispatch what can be, and pick up anything orphaned.
 pub fn tick() {
-    // The server is about to restart into a newer build: what is running may
-    // finish, and nothing new starts until it is back.
+    // The server is about to restart into a newer build: nothing new starts
+    // until it is back.
     let held = crate::self_update::holds_work();
     if !held {
         super::intake::tick();
@@ -553,7 +548,7 @@ async fn perform(id: &WorkItemId, effect: Effect, resumed: bool) -> Option<Event
         Effect::StartRun { stage, attempt } => {
             if resumed {
                 if let Some(event) = reported(&item, stage, attempt) {
-                    return Some(event);
+                    return past_the_guards(&item, event).await;
                 }
                 if super::dependencies::turn_ended_to_wait(&item) {
                     return Some(Event::AwaitFix);
@@ -586,25 +581,7 @@ async fn perform(id: &WorkItemId, effect: Effect, resumed: bool) -> Option<Event
                     why: why_silent(&after),
                 });
             };
-            // A builder's change is read by the guards before it moves on: a
-            // change that weakens the tests stops here, and its risk is
-            // scored for QC.
-            if after.stage_kind().is_some_and(|k| k.builds()) {
-                let bench = match super::executors::Bench::for_item(&after) {
-                    Ok(b) => b,
-                    Err(why) => return Some(fault(why)),
-                };
-                match guard(&after, &bench).await {
-                    Ok(true) => {}
-                    Ok(false) => return None,
-                    Err(why) => {
-                        return Some(fault(format!(
-                            "The change could not be read, so its guards did not run: {why}"
-                        )))
-                    }
-                }
-            }
-            Some(event)
+            past_the_guards(&after, event).await
         }
         Effect::Ship { .. } => {
             if resumed {
@@ -615,7 +592,7 @@ async fn perform(id: &WorkItemId, effect: Effect, resumed: bool) -> Option<Event
             if let Err(why) = super::leases::hold_ports(&item).await {
                 return Some(collision(why));
             }
-            Some(super::ship::ship(&item).await)
+            Some(super::ship::ship(&item, resumed).await)
         }
         Effect::ConfirmRed { attempt, .. } => {
             let Some(cmd) = item.repro.clone() else {
@@ -654,6 +631,26 @@ fn collision(why: String) -> Event {
              work a network of its own, or try again once it is free."
         ),
         kind: StopKind::ResourceCollision,
+    }
+}
+
+/// `report`, once the guards have read a builder's change: one that weakens the
+/// tests stops here, and its risk is scored for QC. Also for a report found
+/// after a restart, which may have come before the guards were done.
+async fn past_the_guards(item: &WorkItem, report: Event) -> Option<Event> {
+    if !item.stage_kind().is_some_and(|k| k.builds()) {
+        return Some(report);
+    }
+    let bench = match super::executors::Bench::for_item(item) {
+        Ok(b) => b,
+        Err(why) => return Some(fault(why)),
+    };
+    match guard(item, &bench).await {
+        Ok(true) => Some(report),
+        Ok(false) => None,
+        Err(why) => Some(fault(format!(
+            "The change could not be read, so its guards did not run: {why}"
+        ))),
     }
 }
 

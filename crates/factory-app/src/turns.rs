@@ -113,23 +113,6 @@ pub fn is_running(plan: &PlanId) -> bool {
         .unwrap_or(false)
 }
 
-/// How many turns are running for the user's own plans. A managed run is
-/// counted by the engine, and a subagent by the turn that sent it.
-pub fn unmanaged() -> usize {
-    let plans: Vec<PlanId> = running()
-        .lock()
-        .map(|r| r.keys().cloned().collect())
-        .unwrap_or_default();
-    let Ok(kingdom) = crate::api::lock() else {
-        return plans.len();
-    };
-    plans
-        .iter()
-        .filter_map(|id| kingdom.plan(id))
-        .filter(|p| p.managed_by.is_none() && !p.is_subagent())
-        .count()
-}
-
 /// Asks a running turn to stop, and reports whether there was one to ask.
 ///
 /// False is not an error: it means the plan's busy mark has outlived its turn,

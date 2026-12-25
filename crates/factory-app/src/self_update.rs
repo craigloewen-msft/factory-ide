@@ -12,16 +12,14 @@
 //! [`Updater`] decides; [`Steps`] is what it needs done, so the decisions are
 //! tested without compiling anything.
 
-use factory_core::{RunningVersion, UpdatePhase, UpdateStatus};
+use factory_core::{RunningVersion, Timestamp, UpdatePhase, UpdateStatus};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Mutex, MutexGuard, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tokio::process::Command;
 use tokio::sync::Notify;
 
-/// How long running work is given to finish before the restart cuts it off.
-const PATIENCE: Duration = Duration::from_secs(15 * 60);
 const BEAT: Duration = Duration::from_secs(1);
 /// How long a new build has to serve its first page.
 const TRY_OUT: Duration = Duration::from_secs(90);
@@ -31,6 +29,7 @@ const TRIAL: &str = "UPDATE_TRIAL";
 
 const COMMIT_FLAG: &str = "--updated-to";
 const SITE_FLAG: &str = "--site-root";
+const TAKEN_FLAG: &str = "--taken-at";
 
 /// A finished build: the program and the site it serves.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -38,6 +37,9 @@ pub struct Build {
     pub commit: String,
     pub exe: PathBuf,
     pub site: PathBuf,
+    /// Just before `commit` was read from the checkout. Work that shipped
+    /// later may not be in it, however long before the restart that was.
+    pub taken_at: Option<Timestamp>,
 }
 
 impl Build {
@@ -45,12 +47,16 @@ impl Build {
     /// environment, which every agent's command inherits: a `LEPTOS_SITE_ROOT`
     /// naming the live site would have an agent's own build write into it.
     pub fn args(&self) -> Vec<std::ffi::OsString> {
-        vec![
+        let mut args: Vec<std::ffi::OsString> = vec![
             COMMIT_FLAG.into(),
             self.commit.clone().into(),
             SITE_FLAG.into(),
             self.site.clone().into(),
-        ]
+        ];
+        if let Some(at) = self.taken_at {
+            args.extend([TAKEN_FLAG.into(), at.0.to_string().into()]);
+        }
+        args
     }
 }
 
@@ -63,6 +69,21 @@ fn argument(args: &[String], flag: &str) -> Option<String> {
 /// The site folder this process was told to serve, if an update started it.
 pub fn site_root() -> Option<String> {
     argument(&std::env::args().collect::<Vec<_>>(), SITE_FLAG)
+}
+
+/// When the commit this process was built from was read, if an update started
+/// it.
+pub(crate) fn taken_at() -> Option<Timestamp> {
+    taken_at_in(&std::env::args().collect::<Vec<_>>())
+}
+
+/// When the checkout was last seen to hold nothing newer than this server.
+pub(crate) fn up_to_date_at() -> Option<Timestamp> {
+    updater().state().up_to_date_at
+}
+
+fn taken_at_in(args: &[String]) -> Option<Timestamp> {
+    argument(args, TAKEN_FLAG)?.parse().ok().map(Timestamp)
 }
 
 // --------------------------------------------------------------- deciding --
@@ -78,19 +99,19 @@ trait Steps: Send + Sync {
     async fn build(&self, commit: &str) -> Result<Build, String>;
     /// `commit` did not build or start, and nothing newer is there to try.
     fn gave_up(&self, commit: &str, why: &str);
-    /// How many pieces of work a restart would cut off now.
-    fn running(&self) -> usize;
 }
 
 #[derive(Default)]
 struct State {
     /// The commit this server was built from.
     current: String,
+    /// When the checkout was last seen to be at `current`: everything that had
+    /// shipped by then is in this server.
+    up_to_date_at: Option<Timestamp>,
     phase: UpdatePhase,
     /// An update is being driven; another request only sets `again`.
     driving: bool,
     again: bool,
-    restart_now: bool,
     /// Steps that must not be cut off: a landing, a push, a post to GitHub.
     unbreakable: usize,
     /// The restart is decided, so no new such step may begin.
@@ -99,23 +120,13 @@ struct State {
 
 struct Updater {
     state: Mutex<State>,
-    patience: Duration,
     beat: Duration,
 }
 
-enum Waited {
-    Restart,
-    /// More work landed meanwhile.
-    Newer,
-    /// Switched off.
-    Off,
-}
-
 impl Updater {
-    fn new(patience: Duration, beat: Duration) -> Self {
+    fn new(beat: Duration) -> Self {
         Self {
             state: Mutex::default(),
-            patience,
             beat,
         }
     }
@@ -146,17 +157,26 @@ impl Updater {
 
     /// Takes the checkout's commit to a build ready to restart into, or
     /// `None` when there is nothing to restart into.
+    ///
+    /// Work landing during a build does not discard it: the new server looks
+    /// for newer work as it starts, and a steady run of landings would
+    /// otherwise put the restart off for ever.
     async fn drive(&self, steps: &dyn Steps) -> Option<Build> {
-        // Kept across a rebuild, so a steady run of landings cannot put the
-        // restart off for ever.
-        let mut since = None;
         loop {
             self.state().again = false;
             let failed = |commit: &str, why| UpdatePhase::Failed {
                 commit: commit.to_string(),
                 why,
             };
-            let commit = match steps.head().await {
+            let taken_at = Timestamp::now();
+            let head = steps.head().await;
+            {
+                let mut s = self.state();
+                if head.as_ref() == Ok(&s.current) {
+                    s.up_to_date_at = taken_at;
+                }
+            }
+            let commit = match head {
                 Ok(c) if steps.on() && c != self.state().current => c,
                 Ok(_) => {
                     if self.finish(UpdatePhase::Idle) {
@@ -184,56 +204,33 @@ impl Updater {
                     continue;
                 }
             };
-            if self.state().again {
-                continue;
+            if self.close(steps, &commit).await {
+                return Some(Build { taken_at, ..build });
             }
-            let since = *since.get_or_insert_with(Instant::now);
-            match self.wait(steps, &commit, since).await {
-                Waited::Restart => return Some(build),
-                Waited::Newer => continue,
-                Waited::Off => {
-                    if self.finish(UpdatePhase::Idle) {
-                        return None;
-                    }
-                }
+            if self.finish(UpdatePhase::Idle) {
+                return None;
             }
         }
     }
 
-    /// Holds new work until the running work is done, the patience is spent
-    /// or the user says now -- and never while a landing is under way.
-    async fn wait(&self, steps: &dyn Steps, commit: &str, since: Instant) -> Waited {
-        self.state().restart_now = false;
+    /// Decides the restart into `commit`, whatever is running: work that is cut
+    /// off carries on afterwards. Only an unbreakable step is waited for, with
+    /// new work held meanwhile. `false` when the user switched updates off.
+    async fn close(&self, steps: &dyn Steps, commit: &str) -> bool {
         loop {
-            let left = self.patience.saturating_sub(since.elapsed());
-            let waiting = |running| UpdatePhase::Waiting {
-                commit: commit.to_string(),
-                running,
-                minutes_left: left.as_secs().div_ceil(60),
-            };
-            // Held before counting, so nothing starts between the two.
-            if !self.state().phase.holds_work() {
-                self.state().phase = waiting(0);
-            }
-            let running = steps.running();
             let on = steps.on();
             {
                 let mut s = self.state();
                 if !on {
-                    return Waited::Off;
+                    return false;
                 }
-                if s.again {
-                    return Waited::Newer;
-                }
-                let due = running == 0 || left.is_zero() || s.restart_now;
-                if due && s.unbreakable == 0 {
+                s.phase = UpdatePhase::Restarting {
+                    commit: commit.to_string(),
+                };
+                if s.unbreakable == 0 {
                     s.closing = true;
-                    s.phase = UpdatePhase::Restarting {
-                        commit: commit.to_string(),
-                    };
-                    return Waited::Restart;
+                    return true;
                 }
-                s.phase = waiting(running);
             }
             tokio::time::sleep(self.beat).await;
         }
@@ -268,7 +265,7 @@ impl Drop for Unbreakable<'_> {
 
 fn updater() -> &'static Updater {
     static UPDATER: OnceLock<Updater> = OnceLock::new();
-    UPDATER.get_or_init(|| Updater::new(PATIENCE, BEAT))
+    UPDATER.get_or_init(|| Updater::new(BEAT))
 }
 
 /// The checkout this server was started from. Unset when it cannot update
@@ -361,7 +358,7 @@ pub fn stop_work() -> Frozen {
 
 /// The restart could not be made: says so and lets work start again.
 pub fn restart_failed(build: &Build, why: String) {
-    {
+    let newer = {
         let mut s = updater().state();
         s.closing = false;
         s.driving = false;
@@ -369,8 +366,13 @@ pub fn restart_failed(build: &Build, why: String) {
             commit: build.commit.clone(),
             why,
         };
-    }
+        s.again
+    };
     crate::factory::engine::nudge();
+    // More landed while this one was built.
+    if newer {
+        check();
+    }
 }
 
 /// Work landed in the project at `project`; updates if that is this server's
@@ -459,11 +461,6 @@ pub(crate) fn running_build() -> String {
     updater().state().current.clone()
 }
 
-/// Stops waiting for running work.
-pub(crate) fn restart_now() {
-    updater().state().restart_now = true;
-}
-
 pub(crate) fn switch(on: bool) -> std::io::Result<()> {
     let mut settings = crate::profile::settings();
     settings.self_update_off = !on;
@@ -500,12 +497,6 @@ impl Steps for Machine {
         if let Err(e) = crate::factory::intake::file_failed_update(&self.source, commit, why) {
             leptos::logging::warn!("the failed update to {commit} was not filed: {e}");
         }
-    }
-
-    fn running(&self) -> usize {
-        crate::factory::engine::in_hand()
-            + crate::factory::intake::triaging()
-            + crate::turns::unmanaged()
     }
 }
 
@@ -601,6 +592,7 @@ async fn compile(source: &Path, dir: &Path, commit: &str) -> Result<Build, Strin
         commit: commit.to_string(),
         exe: kept.join("factory-app"),
         site: kept.join("site"),
+        taken_at: None,
     };
     // A retry of the running commit's folder must not write over its program.
     let _ = std::fs::remove_dir_all(&kept);
@@ -701,7 +693,7 @@ async fn try_out(build: &Build, source: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
     use std::sync::Arc;
 
     /// A checkout and a builder that only pretend.
@@ -709,7 +701,6 @@ mod tests {
     struct Fake {
         head: Mutex<String>,
         off: AtomicBool,
-        running: AtomicUsize,
         /// Building this commit fails.
         bad: Option<&'static str>,
         slow: bool,
@@ -749,6 +740,7 @@ mod tests {
                 commit: commit.into(),
                 exe: "exe".into(),
                 site: "site".into(),
+                taken_at: None,
             })
         }
         fn gave_up(&self, commit: &str, why: &str) {
@@ -757,18 +749,13 @@ mod tests {
                 .unwrap()
                 .push(format!("{commit}: {why}"));
         }
-        fn running(&self) -> usize {
-            self.running.load(SeqCst)
-        }
     }
 
-    fn updater(patience: Duration) -> Arc<Updater> {
-        let u = Updater::new(patience, Duration::from_millis(5));
+    fn updater() -> Arc<Updater> {
+        let u = Updater::new(Duration::from_millis(5));
         u.state().current = "old".into();
         Arc::new(u)
     }
-
-    const LONG: Duration = Duration::from_secs(600);
 
     fn drive(u: &Arc<Updater>, f: &Arc<Fake>) -> tokio::task::JoinHandle<Option<Build>> {
         assert!(u.request());
@@ -782,14 +769,14 @@ mod tests {
 
     #[tokio::test]
     async fn a_new_commit_is_built_and_restarted_into() {
-        let (u, f) = (updater(LONG), Fake::at("new"));
+        let (u, f) = (updater(), Fake::at("new"));
         assert_eq!(drive(&u, &f).await.unwrap().unwrap().commit, "new");
         assert!(u.state().phase.holds_work());
     }
 
     #[tokio::test]
     async fn an_unmoved_checkout_or_the_switch_off_builds_nothing() {
-        let (u, f) = (updater(LONG), Fake::at("old"));
+        let (u, f) = (updater(), Fake::at("old"));
         assert_eq!(drive(&u, &f).await.unwrap(), None);
         let f2 = Fake::at("new");
         f2.off.store(true, SeqCst);
@@ -798,9 +785,23 @@ mod tests {
         assert_eq!(u.state().phase, UpdatePhase::Idle);
     }
 
+    /// Work can be in the build and yet be recorded as shipped only after its
+    /// commit was read. Seeing nothing newer in the checkout settles that.
     #[tokio::test]
-    async fn work_landing_during_a_build_becomes_one_more_build() {
-        let u = updater(LONG);
+    async fn everything_shipped_is_running_once_the_checkout_has_nothing_newer() {
+        let u = updater();
+        let off = Fake::at("new");
+        off.off.store(true, SeqCst);
+        assert_eq!(drive(&u, &off).await.unwrap(), None);
+        assert_eq!(u.state().up_to_date_at, None, "there is something newer");
+        let before = Timestamp::now();
+        assert_eq!(drive(&u, &Fake::at("old")).await.unwrap(), None);
+        assert!(u.state().up_to_date_at >= before);
+    }
+
+    #[tokio::test]
+    async fn work_landing_during_a_build_does_not_put_the_restart_off() {
+        let u = updater();
         let f = Arc::new(Fake {
             head: Mutex::new("one".into()),
             slow: true,
@@ -808,15 +809,44 @@ mod tests {
         });
         let run = drive(&u, &f);
         pause().await;
-        *f.head.lock().unwrap() = "three".into();
-        assert!(!u.request() && !u.request());
-        assert_eq!(run.await.unwrap().unwrap().commit, "three");
-        assert_eq!(f.built(), ["one", "three"]);
+        *f.head.lock().unwrap() = "two".into();
+        assert!(!u.request());
+        let landed = Timestamp::now();
+        let build = run.await.unwrap().unwrap();
+        assert_eq!(build.commit, "one");
+        assert_eq!(f.built(), ["one"], "the new server builds the newer one");
+
+        // The new server does not take what landed meanwhile for running.
+        use factory_core::dependency::{standing, Dependency, Standing};
+        let args: Vec<String> = build
+            .args()
+            .into_iter()
+            .map(|a| a.into_string().unwrap())
+            .collect();
+        let since = taken_at_in(&args);
+        assert!(since.is_some() && since < landed);
+        let mut fix = factory_core::WorkItem::new(
+            factory_core::WorkItemId::numbered(1),
+            factory_core::CityId::new("factory"),
+            "fix it",
+            factory_core::Pipeline::bug_fix(),
+            None,
+        );
+        fix.state = factory_core::ItemState::Shipped {
+            commit: "two".into(),
+            into: "main".into(),
+        };
+        fix.finished_at = landed;
+        let wait = Dependency::on_fix("WO-1", true);
+        assert!(matches!(
+            standing(&wait, &[fix], &[], since),
+            Standing::Waiting(_)
+        ));
     }
 
     #[tokio::test]
     async fn a_failed_build_keeps_the_server_and_can_be_retried() {
-        let u = updater(LONG);
+        let u = updater();
         let f = Arc::new(Fake {
             head: Mutex::new("bad".into()),
             bad: Some("bad"),
@@ -833,7 +863,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_failure_is_not_reported_when_something_newer_landed_meanwhile() {
-        let u = updater(LONG);
+        let u = updater();
         let f = Arc::new(Fake {
             head: Mutex::new("bad".into()),
             bad: Some("bad"),
@@ -849,41 +879,25 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn running_work_is_waited_for_and_new_work_held() {
-        let (u, f) = (updater(LONG), Fake::at("new"));
-        f.running.store(2, SeqCst);
+    async fn switching_off_during_a_build_or_the_wait_prevents_the_restart() {
+        let u = updater();
+        let f = Arc::new(Fake {
+            head: Mutex::new("new".into()),
+            slow: true,
+            ..Default::default()
+        });
         let run = drive(&u, &f);
         pause().await;
-        assert!(!run.is_finished());
-        assert!(matches!(
-            u.state().phase,
-            UpdatePhase::Waiting { running: 2, .. }
-        ));
-        assert!(u.state().phase.holds_work());
-        f.running.store(0, SeqCst);
-        assert!(run.await.unwrap().is_some());
-    }
+        f.off.store(true, SeqCst);
+        assert_eq!(run.await.unwrap(), None);
+        assert_eq!(f.built(), ["new"]);
+        assert!(!u.state().phase.holds_work());
 
-    #[tokio::test]
-    async fn the_wait_ends_when_the_patience_does_or_the_user_says_now() {
         let f = Fake::at("new");
-        f.running.store(1, SeqCst);
-        let impatient = updater(Duration::from_millis(20));
-        assert!(drive(&impatient, &f).await.unwrap().is_some());
-
-        let u = updater(LONG);
+        let _landing = u.unbreakable().await;
         let run = drive(&u, &f);
         pause().await;
-        u.state().restart_now = true;
-        assert!(run.await.unwrap().is_some());
-    }
-
-    #[tokio::test]
-    async fn switching_off_while_waiting_lets_work_go_on() {
-        let (u, f) = (updater(LONG), Fake::at("new"));
-        f.running.store(1, SeqCst);
-        let run = drive(&u, &f);
-        pause().await;
+        assert!(u.state().phase.holds_work());
         f.off.store(true, SeqCst);
         assert_eq!(run.await.unwrap(), None);
         assert!(!u.state().phase.holds_work());
@@ -891,12 +905,12 @@ mod tests {
 
     #[tokio::test]
     async fn a_landing_is_never_cut_off_and_none_begins_once_decided() {
-        let (u, f) = (updater(Duration::ZERO), Fake::at("new"));
-        f.running.store(1, SeqCst);
+        let (u, f) = (updater(), Fake::at("new"));
         let landing = u.unbreakable().await;
         let run = drive(&u, &f);
         pause().await;
-        assert!(!run.is_finished(), "a landing outlasts the patience");
+        assert!(!run.is_finished(), "a landing is waited for");
+        assert!(u.state().phase.holds_work(), "and nothing new starts");
         drop(landing);
         assert!(run.await.unwrap().is_some());
 
@@ -945,6 +959,7 @@ mod tests {
             commit: "abc".into(),
             exe: "exe".into(),
             site: "/a site".into(),
+            taken_at: Some(Timestamp(7)),
         };
         let args: Vec<String> = build
             .args()
@@ -953,6 +968,7 @@ mod tests {
             .collect();
         assert_eq!(argument(&args, COMMIT_FLAG).as_deref(), Some("abc"));
         assert_eq!(argument(&args, SITE_FLAG).as_deref(), Some("/a site"));
+        assert_eq!(taken_at_in(&args), Some(Timestamp(7)));
         assert_eq!(argument(&args[..1], COMMIT_FLAG), None);
     }
 

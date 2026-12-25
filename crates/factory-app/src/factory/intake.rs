@@ -529,8 +529,9 @@ const MOST_FAILED_UPDATES: usize = 2;
 /// to, on the project at `source`. One at a time: while a fix is on its way,
 /// another failure is most likely the same one. `None` when nothing was filed.
 ///
-/// Only what was filed since the server started counts. An update that succeeds
-/// restarts it, which ends a row of failures; so does the user restarting it.
+/// Only what was filed since the running build was begun counts. An update that
+/// succeeds ends a row of failures, and none fails while it is being built; the
+/// user restarting the server ends one too.
 pub(crate) fn file_failed_update(
     source: &Path,
     commit: &str,
@@ -912,11 +913,14 @@ fn reads_a_strangers_text(item: &WorkItem, requests: &[Request]) -> bool {
     about_a_pull || item.fixes.is_some() || item.feedback.is_some() || untrusted_source
 }
 
-/// When this server started looking after the factory: what shipped since is
-/// not in the running binary.
+/// Since when what ships may not be in the running binary: when the commit it
+/// was built from was read, or for a server the user started, when it started.
+/// Not the start after an update: work can land while that is being built. It
+/// moves on when the checkout is seen to hold nothing newer than the server.
 pub(super) fn running_since() -> Option<Timestamp> {
     static SINCE: OnceLock<Option<Timestamp>> = OnceLock::new();
-    *SINCE.get_or_init(Timestamp::now)
+    let started = SINCE.get_or_init(|| crate::self_update::taken_at().or_else(Timestamp::now));
+    crate::self_update::up_to_date_at().max(*started)
 }
 
 /// Whether `item` is work a new request might repeat: open work, or -- for one an
@@ -1243,11 +1247,6 @@ pub(crate) fn pick_fix_line(lines: &[Pipeline], chosen: Option<&str>) -> Pipelin
 }
 
 // ------------------------------------------------------------------- tick --
-
-/// How many requests are being triaged now.
-pub fn triaging() -> usize {
-    desk().triaging.len()
-}
 
 /// One pass: poll if it is time, triage what is waiting, dispatch what is
 /// cleared. Called from the engine's tick; the slow parts are spawned.

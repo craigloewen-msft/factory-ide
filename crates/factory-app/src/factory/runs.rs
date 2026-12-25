@@ -58,6 +58,9 @@ async fn open(item: &WorkItem) -> Result<PlanId, String> {
         crate::namespaces::availability().map_err(|e| e.to_string())?;
     }
 
+    // A restart between cutting the workspace and recording it would leave a
+    // checkout nobody owns.
+    let _whole = crate::self_update::unbreakable().await;
     let id = PlanId::new(format!("plan-{}", crate::api::next_plan_number()));
     let mut plan = match (pull_request_of(item), &item.fixes) {
         (Some(number), _) => open_on_pull_request(&id, item, &city_root, number, &choice).await?,
@@ -299,6 +302,51 @@ fn is_stage_prompt(item: &WorkItemId, body: &str) -> bool {
     })
 }
 
+const RESTARTED: &str = "The factory restarted in the middle of this stage.";
+
+/// What the run is told when a restart cut its stage attempt off. Not a stage
+/// prompt: the attempt goes on, so [`briefed`] must keep all of it.
+pub(crate) fn carry_on_prompt(attempt: u32) -> String {
+    format!(
+        "{RESTARTED} Your files and this conversation are as you left them. Commands, servers, \
+         helpers and browsers you had running may be gone, and a git command may have been cut \
+         off part-way. Check, then carry on from where you were.\n\nThis is still attempt \
+         {attempt}: when the stage's job is done, call report_stage with attempt {attempt}, as \
+         you were asked."
+    )
+}
+
+/// Whether `body` is a [`carry_on_prompt`], which begins no new request.
+pub(crate) fn is_carry_on(body: &str) -> bool {
+    body.starts_with(RESTARTED)
+}
+
+/// Whether the server's end cut `plan` off in the attempt `item` is on, with
+/// `model` taking it. Another model's words are not replayed to this one as
+/// its own; see [`briefed`].
+fn was_cut_off(plan: &Plan, item: &WorkItem, model: &str) -> bool {
+    if plan.status != factory_core::PlanStatus::Failed || plan.summary != crate::store::INTERRUPTED
+    {
+        return false;
+    }
+    let dispatched = item
+        .trail
+        .iter()
+        .rfind(|t| t.kind == factory_core::TrailKind::Dispatched)
+        .and_then(|t| t.at);
+    let prompt = plan.transcript.iter().rposition(|e| {
+        matches!(e, Entry::Message(m)
+            if m.speaker == Speaker::User && is_stage_prompt(&item.id, &m.body))
+    });
+    let Some(at) = prompt else { return false };
+    // An older prompt opened an attempt that is over.
+    matches!(&plan.transcript[at], Entry::Message(m) if m.at >= dispatched)
+        && plan.transcript[at..].iter().all(|e| match e {
+            Entry::Tool(c) => c.model.as_deref().is_none_or(|m| m == model),
+            _ => true,
+        })
+}
+
 /// What a run's model is shown of its conversation so far.
 ///
 /// One run carries every stage of an item -- spec, build, review, build again,
@@ -394,7 +442,8 @@ fn accepted_report(call: &ToolCall) -> bool {
 /// Runs one attempt at an agent stage, to the end of its turn.
 ///
 /// `Ok` means the turn ran; whether it reported is for the caller to read off
-/// the item. `Err` is a stage that could not even start.
+/// the item. `Err` is a stage that could not even start. An attempt a restart
+/// cut off carries on where it was.
 pub async fn run_stage(id: &WorkItemId, stage: usize, attempt: u32) -> Result<(), String> {
     let item = super::engine::item(id).ok_or_else(|| format!("{id} is gone."))?;
     let run = ensure(&item).await?;
@@ -435,6 +484,7 @@ pub async fn run_stage(id: &WorkItemId, stage: usize, attempt: u32) -> Result<()
             .cloned()
             .ok_or_else(|| format!("{id}'s project is gone."))?;
         let brief = crate::llm::CityBrief::from_city(&city, &plan.workspace);
+        let choice = model_override.unwrap_or_else(|| plan.choice());
         let request_told = plan
             .transcript
             .iter()
@@ -469,6 +519,9 @@ pub async fn run_stage(id: &WorkItemId, stage: usize, attempt: u32) -> Result<()
                  the fix is running.",
             );
         }
+        if was_cut_off(&plan, &item, &choice.model) {
+            prompt = carry_on_prompt(attempt);
+        }
         update(&mut kingdom, &run, |p| {
             p.permissions = spec.permissions;
             p.hear_queued();
@@ -481,7 +534,7 @@ pub async fn run_stage(id: &WorkItemId, stage: usize, attempt: u32) -> Result<()
             brief,
             plan.workspace.clone(),
             city.name,
-            model_override.unwrap_or_else(|| plan.choice()),
+            choice,
         )
     };
 
@@ -591,6 +644,8 @@ pub async fn retire(item: &WorkItem) {
     let Some((workspace, city_root, root)) = found else {
         return;
     };
+    // Nothing would archive it again.
+    let _whole = crate::self_update::unbreakable().await;
     if crate::turns::is_running(run) {
         crate::turns::halt(run);
     }
@@ -669,5 +724,44 @@ mod tests {
             .unwrap_or(choice);
         lock().unwrap().plans.retain(|p| p.id != run);
         assert_eq!(retry.model, opus);
+    }
+
+    /// Only the attempt a restart cut off, and only on the model that was
+    /// taking it, carries on; anything else is told the stage in full.
+    #[test]
+    fn only_the_attempt_a_restart_cut_off_carries_on() {
+        use factory_core::{PlanStatus, Timestamp, TrailEntry, TrailKind};
+        let line = factory_core::Pipeline::bug_fix();
+        let id = WorkItemId::new("WO-7");
+        let mut item = WorkItem::new(id, CityId::new("c1"), "x", line, None);
+        let dispatched = |at| TrailEntry {
+            at: Some(Timestamp(at)),
+            stage: 0,
+            kind: TrailKind::Dispatched,
+            note: String::new(),
+            stop: None,
+        };
+        item.trail.push(dispatched(1));
+        let mut plan = Plan::opened(
+            PlanId::new("plan-7"),
+            CityId::new("c1"),
+            "x",
+            &ModelChoice::new("a", None),
+            Workspace::in_place("/x"),
+            Isolation::Shared,
+        );
+        plan.say(Speaker::User, stage_prompt(&item, 0, 1, None, true));
+        plan.begin_tool_call(ToolCall::started("c", "bash", serde_json::json!({})).by("a"));
+        plan.status = PlanStatus::Failed;
+        plan.summary = "The model failed.".into();
+        assert!(!was_cut_off(&plan, &item, "a"), "it failed by itself");
+        plan.summary = crate::store::INTERRUPTED.into();
+        assert!(was_cut_off(&plan, &item, "a"));
+        assert!(!was_cut_off(&plan, &item, "b"), "the model has changed");
+        plan.say(Speaker::User, carry_on_prompt(1));
+        assert!(was_cut_off(&plan, &item, "a"), "cut off a second time");
+        // Sent back meanwhile: attempt 1 again, but not that attempt 1.
+        item.trail.push(dispatched(i64::MAX));
+        assert!(!was_cut_off(&plan, &item, "a"));
     }
 }

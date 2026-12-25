@@ -275,6 +275,9 @@ pub fn load(root: &Path) -> Vec<Plan> {
     plans
 }
 
+/// The summary [`reconcile`] leaves on a plan whose turn the server's end cut off.
+pub(crate) const INTERRUPTED: &str = "Interrupted when the server stopped.";
+
 /// Repairs a plan whose turn died with the process that was taking it.
 ///
 /// A plan is marked `Drafting` for as long as the model is working, and the
@@ -334,12 +337,18 @@ fn reconcile(mut plan: Plan) -> Plan {
 
     plan.working_on = None;
     plan.status = PlanStatus::Failed;
-    plan.summary = "Interrupted when the server stopped.".to_string();
+    plan.summary = INTERRUPTED.to_string();
+    let next = if plan.managed_by.is_some() {
+        "It carries on by itself."
+    } else {
+        "Say something to set it going again."
+    };
     plan.note(
         NoteKind::Failed,
-        "This work order was mid-turn when the server stopped, so the agent never \
-         finished. Anything it had already done is still in its workspace. Say \
-         something to set it going again.",
+        format!(
+            "This work order was mid-turn when the server stopped, so the agent never \
+             finished. Anything it had already done is still in its workspace. {next}"
+        ),
     );
 
     plan
@@ -712,8 +721,16 @@ mod tests {
         interrupted.begin_tool_call(ToolCall::started("call-1", "bash", serde_json::json!({})));
         interrupted.working_on = Some("bash: cargo test".into());
 
-        save_all(root, &[unstarted, interrupted]).unwrap();
+        // The same on a line, which sets it going again by itself.
+        let mut managed = interrupted.clone();
+        managed.id = PlanId::new("plan-3");
+        managed.managed_by = Some(factory_core::WorkItemId::new("WO-3"));
+
+        save_all(root, &[unstarted, interrupted, managed]).unwrap();
         let loaded = load(root);
+        let note = |p: &Plan| format!("{:?}", p.transcript);
+        assert!(note(&loaded[1]).contains("Say something to set it going again."));
+        assert!(note(&loaded[2]).contains("It carries on by itself."));
 
         assert_eq!(
             loaded[0].status,

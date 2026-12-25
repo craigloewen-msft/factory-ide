@@ -644,13 +644,6 @@ pub async fn retry_update() -> Result<(), ServerFnError> {
     Ok(())
 }
 
-/// Restarts into the waiting build without waiting for running work.
-#[server(RestartNow, "/api")]
-pub async fn restart_now() -> Result<(), ServerFnError> {
-    crate::self_update::restart_now();
-    Ok(())
-}
-
 /// Polls every source now rather than at the next interval.
 #[server(PollSources, "/api")]
 pub async fn poll_sources() -> Result<usize, ServerFnError> {

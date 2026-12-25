@@ -11,14 +11,8 @@ pub enum UpdatePhase {
     Idle,
     /// Compiling and trying out `commit`.
     Building { commit: String },
-    /// Built. New stages are held while `running` pieces of work finish; the
-    /// restart happens anyway after `minutes_left`.
-    Waiting {
-        commit: String,
-        running: usize,
-        minutes_left: u64,
-    },
-    /// About to be replaced.
+    /// Built, and about to be replaced: at once, or as soon as a landing or a
+    /// push under way is over.
     Restarting { commit: String },
     /// `commit` did not build or did not start. The old build keeps running.
     Failed { commit: String, why: String },
@@ -27,7 +21,7 @@ pub enum UpdatePhase {
 impl UpdatePhase {
     /// Whether new work is held back because a restart is coming.
     pub fn holds_work(&self) -> bool {
-        matches!(self, Self::Waiting { .. } | Self::Restarting { .. })
+        matches!(self, Self::Restarting { .. })
     }
 }
 

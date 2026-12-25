@@ -820,13 +820,20 @@ replaces the running server with a build of it. In order:
    mock model, and must serve its page. A failure here or in the build leaves
    the old server running, shows why in the top bar, and is filed as a bug on
    the factory's project: one at a time, and at most two in a row.
-3. The engine starts nothing new while running work finishes, for 15 minutes at
-   most. Landings, pushes and posts to GitHub hold `self_update::unbreakable`,
-   which the restart always waits for.
+3. The restart follows at once, whatever is running. Only the steps that hold
+   `self_update::unbreakable` are waited for, with nothing new started
+   meanwhile: a landing and the rebase before it, a push, a post to GitHub, and
+   opening or archiving a workspace. Work that landed during the build does not
+   discard it; the new server looks for newer work as it starts. It is told when
+   its commit was read, so a fix that shipped after that does not count as
+   running (`intake::running_since`).
 4. The records are frozen, the agents' commands and browsers are stopped, and
    `main` execs the new program. Their networks and `tmux` windows are kept.
    The process id does not change, so `cargo leptos serve` goes on waiting for
-   it. A stage that was cut off is started again.
+   it. A stage that was cut off carries on at the same attempt with its
+   conversation kept (`factory::runs::was_cut_off`), or starts again if its
+   model has changed. A ship that was cut off compiles the work again before it
+   lands.
 5. Each tab hears the new build's id on the factory-wide socket and reloads, or
    offers to when it holds text the user has typed. That text is kept across
    the reload (`unsent.rs`), and so is what was picked beside it on a new order.

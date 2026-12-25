@@ -39,11 +39,6 @@ fn line(phase: &UpdatePhase) -> Option<String> {
     Some(match phase {
         UpdatePhase::Idle => return None,
         UpdatePhase::Building { commit } => format!("Building update {}", short(commit)),
-        UpdatePhase::Waiting {
-            running,
-            minutes_left,
-            ..
-        } => format!("Update ready · waiting for {running} running, {minutes_left} min at most"),
         UpdatePhase::Restarting { .. } => "Restarting into the update".into(),
         UpdatePhase::Failed { .. } => "Update failed".into(),
     })
@@ -102,17 +97,6 @@ pub fn UpdateNotice() -> impl IntoView {
                 </details>
             }
             .into_any(),
-            UpdatePhase::Waiting { .. } => view! {
-                <span class="stat update-notice" title="New stages are held until the factory has restarted.">
-                    <span class="dot amber pulse"></span>
-                    {said}
-                    <button
-                        title="Stages cut off start again, with their files kept."
-                        on:click=move |_| send(state, crate::factory_api::restart_now())
-                    >"Restart now"</button>
-                </span>
-            }
-            .into_any(),
             _ => view! {
                 <span class="stat update-notice">
                     <span class="dot amber pulse"></span>
@@ -140,7 +124,7 @@ pub fn UpdateSwitch() -> impl IntoView {
                     " Update the factory when its own work ships"
                 </label>
                 <p class="small sub">
-                    "Builds the new version in the background, lets running work finish for up to 15 minutes, then restarts and reloads your tabs."
+                    "Builds the new version in the background, then restarts into it straight away and reloads your tabs. Work in progress carries on where it was."
                 </p>
             </div>
         </Show>
@@ -176,13 +160,8 @@ mod tests {
             "Building update 0123456"
         );
         assert_eq!(
-            line(&UpdatePhase::Waiting {
-                commit,
-                running: 2,
-                minutes_left: 14
-            })
-            .unwrap(),
-            "Update ready · waiting for 2 running, 14 min at most"
+            line(&UpdatePhase::Restarting { commit }).unwrap(),
+            "Restarting into the update"
         );
     }
 }
