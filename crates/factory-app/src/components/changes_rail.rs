@@ -49,9 +49,16 @@ pub fn ChangesRail(
 
     Effect::new({
         let plan = plan.clone();
-        move |_| {
-            activity.track();
+        // Holds the entry count last fetched for. `looking` is read as well, so
+        // an entry that lands during a fetch is fetched for once it is done.
+        move |fetched: Option<Option<usize>>| {
+            let fetched = fetched.flatten();
+            let now = Some(activity.get());
+            if looking.get() || fetched == now {
+                return fetched;
+            }
             fetch_changes(plan.clone(), summary, looking);
+            now
         }
     });
 

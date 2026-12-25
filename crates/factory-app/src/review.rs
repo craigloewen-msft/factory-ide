@@ -205,15 +205,17 @@ pub async fn diff(workspace: &Workspace, path: &str) -> FileDiff {
         hunks: Vec::new(),
         old_lines: 0,
         new_lines: 0,
+        endings_rewritten: false,
         verdict,
     };
 
-    let (base, before, after) = match versions(workspace, path).await {
+    let (base, before, after, endings_rewritten) = match versions(workspace, path).await {
         Versions::Read {
             base,
             before,
             after,
-        } => (base, before, after),
+            endings_rewritten,
+        } => (base, before, after, endings_rewritten),
         Versions::Refused { base, verdict } => return refused(base, verdict),
     };
 
@@ -225,6 +227,7 @@ pub async fn diff(workspace: &Workspace, path: &str) -> FileDiff {
         hunks: paired.hunks,
         old_lines: paired.old_lines,
         new_lines: paired.new_lines,
+        endings_rewritten,
         verdict: paired.verdict,
     }
 }
@@ -324,8 +327,11 @@ enum Versions {
     Read {
         /// What the comparison is against, in the drawer's words.
         base: String,
+        /// Both with LF endings, whatever the file has: see [`with_lf`].
         before: String,
         after: String,
+        /// See [`FileDiff::endings_rewritten`].
+        endings_rewritten: bool,
     },
     Refused {
         base: String,
@@ -353,10 +359,8 @@ async fn versions(workspace: &Workspace, path: &str) -> Versions {
         verdict,
     };
 
-    let before = match blob(root, &against.commit, path).await {
-        // A file absent from the base is not an error: it is a new file, and
-        // its whole content is the insertion.
-        Ok(found) => found.unwrap_or_default(),
+    let (before, old_path) = match before(root, &against.commit, path).await {
+        Ok(found) => found,
         Err(why) => return refused(DiffVerdict::Unreadable(why)),
     };
 
@@ -376,10 +380,75 @@ async fn versions(workspace: &Workspace, path: &str) -> Versions {
         return refused(DiffVerdict::Binary);
     }
 
+    let endings_rewritten = (before.contains(&b'\r') || after.contains(&b'\r'))
+        && endings_rewritten(root, &against.commit, &old_path, path).await;
+
     Versions::Read {
         base: against.label,
-        before: String::from_utf8_lossy(&before).into_owned(),
-        after: String::from_utf8_lossy(&after).into_owned(),
+        before: with_lf(&before),
+        after: with_lf(&after),
+        endings_rewritten,
+    }
+}
+
+/// The base's version of a file, and the name it had there.
+///
+/// A file absent from the base is not an error. It was either renamed, and is
+/// compared with what it was renamed from, or it is new, and its whole content
+/// is the insertion. Git is asked which, in the same words [`tracked`] uses, so
+/// the panel and the list cannot disagree about it.
+async fn before(root: &Path, base: &str, path: &str) -> Result<(Vec<u8>, String), String> {
+    if let Some(found) = blob(root, base, path).await? {
+        return Ok((found, path.to_string()));
+    }
+    let renames = git(
+        root,
+        &[
+            "diff",
+            "--numstat",
+            "-z",
+            "-M",
+            "--diff-filter=R",
+            "--relative",
+            base,
+        ],
+    )
+    .await?;
+    let old_path = numstat_rows(&renames)
+        .into_iter()
+        .find(|row| row.path == path)
+        .and_then(|row| row.old_path);
+    match old_path {
+        Some(old) => Ok((blob(root, base, &old).await?.unwrap_or_default(), old)),
+        None => Ok((Vec::new(), path.to_string())),
+    }
+}
+
+/// Text with LF line endings, for comparing.
+///
+/// A Windows checkout has CRLF on disk and LF in the commit, so comparing the
+/// bytes makes every line of the file a change.
+fn with_lf(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).replace("\r\n", "\n")
+}
+
+/// Whether git itself counts lines of this file as changed only because their
+/// endings differ.
+///
+/// Asked of git rather than read off the bytes, because which endings a file
+/// is meant to have on disk is `core.autocrlf` and `.gitattributes`' business.
+/// If git cannot say, nothing is claimed.
+async fn endings_rewritten(root: &Path, base: &str, old_path: &str, path: &str) -> bool {
+    let (old, new) = (format!(":(literal){old_path}"), format!(":(literal){path}"));
+    let counts = async |ignoring: &[&str]| {
+        let mut args = vec!["diff", "--numstat", "-z", "-M"];
+        args.extend_from_slice(ignoring);
+        args.extend([base, "--", &old, &new]);
+        git(root, &args).await
+    };
+    match (counts(&[]).await, counts(&["--ignore-cr-at-eol"]).await) {
+        (Ok(with), Ok(without)) => with != without,
+        _ => false,
     }
 }
 
@@ -1495,6 +1564,172 @@ mod tests {
         assert_eq!(kinds.get("new.rs"), Some(&ChangeKind::Renamed));
         assert_eq!(kinds.get("fresh.rs"), Some(&ChangeKind::Added));
         assert_eq!(kinds.get("gone.rs"), Some(&ChangeKind::Deleted));
+    }
+
+    /// The panel does its own comparison and the Changes list uses git's, so
+    /// these hold the two to the same answer. Sixty lines, one really changed.
+    mod the_panel_agrees_with_git {
+        use super::*;
+
+        fn sixty_lines(ending: &str) -> String {
+            (1..=60).map(|i| format!("line {i}{ending}")).collect()
+        }
+
+        fn edited(text: &str) -> String {
+            text.replace("line 30", "line thirty")
+        }
+
+        /// (removed, added, unchanged) lines, as the panel draws them.
+        fn drawn(diff: &FileDiff) -> (usize, usize, usize) {
+            let rows = || diff.hunks.iter().flat_map(|h| &h.rows);
+            let changed = || rows().filter(|r| !r.is_context());
+            (
+                changed().filter(|r| r.old.is_some()).count(),
+                changed().filter(|r| r.new.is_some()).count(),
+                rows().filter(|r| r.is_context()).count(),
+            )
+        }
+
+        /// The list must say +1 -1, and the panel must draw exactly that, with
+        /// three unchanged lines on each side.
+        async fn assert_one_line_changed(root: &Path, path: &str) {
+            let space = workspace(root);
+            let summary = changes(&space).await;
+            let listed = find(&summary, path);
+            assert_eq!((listed.removed, listed.added), (1, 1), "git's own count");
+
+            let diff = diff(&space, path).await;
+            assert_eq!(diff.verdict, DiffVerdict::Shown);
+            assert_eq!(
+                drawn(&diff),
+                (1, 1, 6),
+                "the panel's (removed, added, unchanged) lines for {path}"
+            );
+            assert!(!diff.endings_rewritten, "git sees no rewritten endings");
+        }
+
+        /// A repository set up as Git for Windows sets one up: LF in the
+        /// commit, CRLF on disk.
+        async fn windows_checkout() -> tempfile::TempDir {
+            let dir = repo().await;
+            let root = dir.path();
+            git(root, &["config", "core.autocrlf", "true"])
+                .await
+                .unwrap();
+            std::fs::write(root.join("long.rs"), sixty_lines("\r\n")).unwrap();
+            commit(root, "a long file").await;
+            let stored = blob(root, "HEAD", "long.rs").await.unwrap().unwrap();
+            assert!(!stored.contains(&b'\r'), "the commit holds LF");
+            dir
+        }
+
+        #[tokio::test]
+        async fn for_a_file_with_the_same_endings_on_both_sides() {
+            let dir = repo().await;
+            let root = dir.path();
+            std::fs::write(root.join("long.rs"), sixty_lines("\n")).unwrap();
+            commit(root, "a long file").await;
+            std::fs::write(root.join("long.rs"), edited(&sixty_lines("\n"))).unwrap();
+
+            assert_one_line_changed(root, "long.rs").await;
+        }
+
+        #[tokio::test]
+        async fn for_a_windows_checkout() {
+            let dir = windows_checkout().await;
+            let root = dir.path();
+            std::fs::write(root.join("long.rs"), edited(&sixty_lines("\r\n"))).unwrap();
+
+            assert_one_line_changed(root, "long.rs").await;
+        }
+
+        #[tokio::test]
+        async fn for_a_windows_checkout_with_mixed_endings() {
+            let dir = windows_checkout().await;
+            let root = dir.path();
+            let mixed = edited(&sixty_lines("\r\n"))
+                .replace("line 10\r\n", "line 10\n")
+                .replace("line 50\r\n", "line 50\n");
+            std::fs::write(root.join("long.rs"), mixed).unwrap();
+
+            assert_one_line_changed(root, "long.rs").await;
+        }
+
+        /// `long.rs`, renamed to `moved.rs` with one line edited.
+        async fn renamed() -> tempfile::TempDir {
+            let dir = repo().await;
+            let root = dir.path();
+            std::fs::write(root.join("long.rs"), sixty_lines("\n")).unwrap();
+            commit(root, "a long file").await;
+            git(root, &["mv", "long.rs", "moved.rs"]).await.unwrap();
+            std::fs::write(root.join("moved.rs"), edited(&sixty_lines("\n"))).unwrap();
+            dir
+        }
+
+        #[tokio::test]
+        async fn for_a_renamed_file() {
+            let dir = renamed().await;
+            assert_one_line_changed(dir.path(), "moved.rs").await;
+        }
+
+        /// `.gitattributes` keeps this one LF on disk in a CRLF checkout.
+        #[tokio::test]
+        async fn for_an_lf_file_in_a_windows_checkout() {
+            let dir = windows_checkout().await;
+            let root = dir.path();
+            std::fs::write(root.join(".gitattributes"), "unix.rs text eol=lf\n").unwrap();
+            std::fs::write(root.join("unix.rs"), sixty_lines("\n")).unwrap();
+            commit(root, "an LF file").await;
+            std::fs::write(root.join("unix.rs"), edited(&sixty_lines("\n"))).unwrap();
+
+            assert_one_line_changed(root, "unix.rs").await;
+        }
+
+        #[tokio::test]
+        async fn for_a_renamed_file_in_a_windows_checkout() {
+            let dir = windows_checkout().await;
+            let root = dir.path();
+            git(root, &["mv", "long.rs", "moved.rs"]).await.unwrap();
+            std::fs::write(root.join("moved.rs"), edited(&sixty_lines("\r\n"))).unwrap();
+
+            assert_one_line_changed(root, "moved.rs").await;
+        }
+
+        /// Here git does count every line, so the panel says why it does not.
+        #[tokio::test]
+        async fn except_that_rewritten_line_endings_are_said_once() {
+            let dir = repo().await;
+            let root = dir.path();
+            std::fs::write(root.join("long.rs"), sixty_lines("\n")).unwrap();
+            commit(root, "a long file").await;
+            std::fs::write(root.join("long.rs"), edited(&sixty_lines("\r\n"))).unwrap();
+
+            let space = workspace(root);
+            let summary = changes(&space).await;
+            assert_eq!(find(&summary, "long.rs").added, 60, "git's own count");
+            let edited_too = diff(&space, "long.rs").await;
+            assert_eq!(drawn(&edited_too), (1, 1, 6));
+            assert!(edited_too.endings_rewritten);
+
+            std::fs::write(root.join("long.rs"), sixty_lines("\r\n")).unwrap();
+            let endings_only = diff(&space, "long.rs").await;
+            assert_eq!(drawn(&endings_only), (0, 0, 0));
+            assert!(endings_only.endings_rewritten);
+        }
+
+        #[tokio::test]
+        async fn for_the_hidden_lines_of_a_renamed_file() {
+            let dir = renamed().await;
+            let above = Gap {
+                old_from: 1,
+                new_from: 1,
+                count: 26,
+            };
+            let rows = context(&workspace(dir.path()), "moved.rs", above)
+                .await
+                .expect("the lines above the change");
+            assert_eq!(rows.len(), 26, "every line above the change is unchanged");
+        }
     }
 
     // -- Seeing further than the diff shows -----------------------------------

@@ -954,7 +954,7 @@ fn ConversationBody(
 
     // What the plan has changed. Held here rather than in the rail because two
     // views read it: the drawer's rows and its badge, and the diff panel, which
-    // uses a file's line counts as a version stamp to know when to refetch.
+    // fetches its file again whenever this is set.
     let summary = RwSignal::new(None::<factory_core::ChangeSummary>);
     let looking = RwSignal::new(false);
 
@@ -968,20 +968,6 @@ fn ConversationBody(
     // every transcript entry. `app::watch_city_works` owns that signal, keyed
     // on the city rather than on whichever conversation happens to be open, and
     // it is fed by the same pulse socket at no extra cost.
-
-    // The open file's counts, as a stamp. When the agent edits the file the
-    // user is reading, these move and the panel fetches again -- at no cost,
-    // because the rail has already asked the question.
-    let diff_version = Memo::new(move |_| {
-        let Some(path) = diff_file.get() else {
-            return (0, 0);
-        };
-        summary
-            .get()
-            .and_then(|s| s.files.into_iter().find(|f| f.path == path))
-            .map(|f| (f.added, f.removed))
-            .unwrap_or((0, 0))
-    });
 
     // What the user has written against lines of code, read live off the plan
     // so a note written in another tab appears here, and so the margin empties
@@ -1665,7 +1651,7 @@ fn ConversationBody(
                     <DiffView
                         plan=id.get_value()
                         path=diff_file
-                        version=diff_version
+                        summary=summary
                         notes=notes_on_diff
                         width=diff_width
                         focused=focused_now

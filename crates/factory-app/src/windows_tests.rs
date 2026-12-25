@@ -269,6 +269,26 @@ async fn windows_project_review_does_not_count_line_endings_as_changes() {
     );
 }
 
+/// WO-404: the panel compared the LF commit with the CRLF file, so one edited
+/// line made every line of the file red and green.
+#[tokio::test]
+#[ignore = "needs WSL, Git for Windows and a Windows Rust toolchain"]
+async fn windows_project_diff_marks_only_the_edited_line() {
+    let repo = windows_repo();
+    std::fs::write(
+        repo.path().join("src/main.rs"),
+        MAIN_RS.replace("hello", "goodbye"),
+    )
+    .unwrap();
+
+    let space = Workspace::in_place(repo.path().display().to_string());
+    let diff = crate::review::diff(&space, "src/main.rs").await;
+    let rows: Vec<_> = diff.hunks.iter().flat_map(|h| &h.rows).collect();
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows.iter().filter(|r| !r.is_context()).count(), 1);
+    assert!(!diff.endings_rewritten);
+}
+
 /// The checkout is CRLF. An edit must not leave the file half LF, which on
 /// Windows is a whole-file diff to any tool that does not normalise.
 #[tokio::test]

@@ -58,10 +58,10 @@
 //!
 //! # Why it holds still while a note is being written
 //!
-//! The panel refetches when the file's counts move, so an open diff follows the
-//! agent's edits. That is right while the user is only reading and wrong the
-//! moment he is typing against a line: the rows would shift under him. So an
-//! open composer suspends the refetch, exactly as it does in the source view.
+//! The panel refetches whenever the list of changes does, so an open diff
+//! follows the agent's edits. That is right while the user is only reading and
+//! wrong the moment he is typing against a line: the rows would shift under
+//! him. So an open composer suspends the refetch, and closing it catches up.
 //!
 //! # Seeing further than the diff shows
 //!
@@ -81,7 +81,7 @@
 use crate::api::{plan_diff, plan_diff_context};
 use crate::components::note_composer::NoteComposer;
 use crate::components::resizer::{restore_flag, store_flag};
-use factory_core::{DiffLine, DiffRow, FileDiff, NoteSide, PlanId, ReviewNote};
+use factory_core::{ChangeSummary, DiffLine, DiffRow, FileDiff, NoteSide, PlanId, ReviewNote};
 use leptos::prelude::*;
 use leptos::server_fn::ServerFnError;
 use std::collections::HashSet;
@@ -120,10 +120,9 @@ pub fn DiffView(
     /// fetches the new file -- the panel is not remounted, so the scroll
     /// position of a file the user comes back to is deliberately not kept.
     path: Memo<Option<String>>,
-    /// A stamp that changes when the file's own line counts do, so an open diff
-    /// follows the agent's edits. Cheap: it is read off the summary the rail
-    /// has already fetched, rather than costing a request of its own.
-    version: Memo<(u32, u32)>,
+    /// What the list of changes last fetched. Not read for its value: each time
+    /// it is set, the file may have changed too, even if its counts have not.
+    summary: RwSignal<Option<ChangeSummary>>,
     /// The notes already standing against this file, so a line that carries one
     /// can say so.
     notes: Memo<Vec<ReviewNote>>,
@@ -158,6 +157,10 @@ pub fn DiffView(
     // Which cell has a composer open. One at a time, as the proposal's blocks
     // and the source view's lines are.
     let (writing, set_writing) = signal(None::<Cell>);
+    let composing = Memo::new(move |_| writing.get().is_some());
+
+    // Counts the fetches, so a slow answer cannot replace a newer one.
+    let latest = StoredValue::new(0_u32);
 
     Effect::new({
         let plan = plan.clone();
@@ -166,21 +169,30 @@ pub fn DiffView(
                 set_diff.set(None);
                 return;
             };
-            // Tracked, not read: a file whose counts moved is a file worth
-            // fetching again.
-            version.track();
+            summary.track();
 
-            // ...unless a note is being written against a row right now. See
-            // the module note: re-reading under an open composer moves the rows
-            // out from under it.
-            if writing.get_untracked().is_some() {
-                return;
+            // Not while a note is being written against a row. See the module
+            // note: re-reading under an open composer moves the rows out from
+            // under it. A composer left open on another file is simply closed.
+            if composing.get() {
+                let same_file = diff.with_untracked(|d| d.as_ref().is_some_and(|d| d.path == path));
+                if same_file {
+                    return;
+                }
+                set_writing.set(None);
             }
 
             let plan = plan.to_string();
             set_failed.set(None);
+            latest.update_value(|n| *n += 1);
+            let this = latest.get_value();
             leptos::task::spawn_local(async move {
-                match plan_diff(plan, path).await {
+                let answer = plan_diff(plan, path).await;
+                // Gone with the panel, overtaken, or a note was begun meanwhile.
+                if latest.try_get_value() != Some(this) || composing.get_untracked() {
+                    return;
+                }
+                match answer {
                     Ok(fetched) => {
                         set_diff.set(Some(fetched));
                         set_failed.set(None);
@@ -217,6 +229,7 @@ pub fn DiffView(
     // A verdict is what the panel says *instead of*, or beneath, the rows: a
     // binary file, a truncated one, one that could not be read at all.
     let verdict = Memo::new(move |_| shown.get().and_then(|d| d.verdict.tell()));
+    let endings = Memo::new(move |_| shown.get().and_then(|d| d.endings_note()));
     let waiting = Memo::new(move |_| shown.get().is_none() && failed.get().is_none());
 
     // Which cells already carry a note. A set rather than a scan per row: a
@@ -298,8 +311,15 @@ pub fn DiffView(
                     <p class="diff-verdict">{move || verdict.get().unwrap_or_default()}</p>
                 </Show>
 
+                <Show when=move || endings.get().is_some()>
+                    <p class="diff-verdict">{move || endings.get()}</p>
+                </Show>
+
                 <Show when=move || {
-                    shown.get().is_some() && hunks.get().is_empty() && verdict.get().is_none()
+                    shown.get().is_some()
+                        && hunks.get().is_empty()
+                        && verdict.get().is_none()
+                        && endings.get().is_none()
                 }>
                     <p class="diff-empty">"This file matches the base exactly."</p>
                 </Show>
@@ -310,15 +330,10 @@ pub fn DiffView(
                     <For
                         each={move || hunks.get().into_iter().enumerate().collect::<Vec<_>>()}
                         key=|(i, hunk): &(usize, factory_core::Hunk)| {
-                            // Keyed on the shape of the hunk, not its index
-                            // alone: a refetch after an edit gives the same
-                            // index a different run of lines.
-                            (
-                                *i,
-                                hunk.rows.len(),
-                                hunk.rows.first().and_then(|r| r.old.as_ref().map(|l| l.number)),
-                                hunk.rows.first().and_then(|r| r.new.as_ref().map(|l| l.number)),
-                            )
+                            // Keyed on what the hunk says, not its index or
+                            // shape alone: an edit can change the text of a
+                            // line and move nothing.
+                            (*i, hunk.fingerprint())
                         }
                         let:entry
                     >

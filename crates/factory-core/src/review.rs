@@ -18,6 +18,7 @@
 
 use crate::model::Language;
 use serde::{Deserialize, Serialize};
+use std::hash::{DefaultHasher, Hash, Hasher};
 
 /// Everything a plan has changed against its city's default branch.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -137,6 +138,13 @@ pub struct FileDiff {
     /// these say how much file lies before the first and after the last.
     pub old_lines: u32,
     pub new_lines: u32,
+    /// Whether git counts lines here as changed for their line endings alone.
+    ///
+    /// The rows never show that, because CRLF against LF looks like nothing at
+    /// all, so it is said once instead -- see [`FileDiff::endings_note`]. False
+    /// for an ordinary Windows checkout, where git converts the endings itself
+    /// and nothing was rewritten.
+    pub endings_rewritten: bool,
     pub verdict: DiffVerdict,
 }
 
@@ -162,6 +170,14 @@ pub struct Hunk {
 }
 
 impl Hunk {
+    /// Changes whenever anything this hunk draws does, so a view can tell a
+    /// hunk that was edited in place from one that did not move.
+    pub fn fingerprint(&self) -> u64 {
+        let mut hasher = DefaultHasher::new();
+        self.rows.hash(&mut hasher);
+        hasher.finish()
+    }
+
     /// One past the last old line this hunk covers, 1-based.
     fn old_end(&self) -> u32 {
         self.old_start + self.old_len
@@ -252,6 +268,19 @@ impl FileDiff {
         matches!(self.verdict, DiffVerdict::Shown)
     }
 
+    /// What the panel says when the line endings were rewritten, so the counts
+    /// in the list and the rows drawn here do not seem to disagree.
+    pub fn endings_note(&self) -> Option<&'static str> {
+        match (self.endings_rewritten, self.hunks.is_empty()) {
+            (false, _) => None,
+            (true, true) => Some("Only the line endings of this file changed."),
+            (true, false) => Some(
+                "The line endings of this file changed too. Lines where nothing else changed \
+                 are not marked.",
+            ),
+        }
+    }
+
     /// What is hidden immediately before hunk `index`.
     ///
     /// Hunk 0 included, and that is not an edge case being tolerated: a change
@@ -300,7 +329,7 @@ fn gap(old_from: u32, new_from: u32, old_until: u32, new_until: u32) -> Option<G
 ///
 /// Both sides present is context or a replacement; one side alone is a pure
 /// deletion or insertion, and the other column renders as empty.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct DiffRow {
     pub old: Option<DiffLine>,
     pub new: Option<DiffLine>,
@@ -318,7 +347,7 @@ impl DiffRow {
 }
 
 /// One side of one row.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct DiffLine {
     /// The line's number in its own file, 1-based, as an editor counts.
     pub number: u32,
@@ -337,7 +366,7 @@ impl DiffLine {
 }
 
 /// A run of text within a line, and whether it is one of the parts that differ.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Span {
     pub text: String,
     pub emphasis: bool,
@@ -482,8 +511,37 @@ mod tests {
             hunks,
             old_lines,
             new_lines,
+            endings_rewritten: false,
             verdict: DiffVerdict::Shown,
         }
+    }
+
+    /// The panel keys its hunks on this, and an unchanged key is not redrawn.
+    #[test]
+    fn a_hunk_edited_in_place_has_a_new_fingerprint() {
+        let one_line = |text| Hunk {
+            rows: vec![DiffRow {
+                old: Some(line(10, "let a = 1;", true)),
+                new: Some(line(10, text, true)),
+            }],
+            ..hunk(10, 1, 10, 1)
+        };
+
+        let before = one_line("let a = 2;").fingerprint();
+        assert_eq!(before, one_line("let a = 2;").fingerprint());
+        assert_ne!(before, one_line("let a = 3;").fingerprint());
+    }
+
+    #[test]
+    fn rewritten_line_endings_are_said_and_ordinary_ones_are_not() {
+        let mut diff = diff_of(vec![hunk(10, 1, 10, 1)], 20, 20);
+        assert_eq!(diff.endings_note(), None);
+
+        diff.endings_rewritten = true;
+        let with_edits = diff.endings_note().expect("a note");
+        diff.hunks.clear();
+        let alone = diff.endings_note().expect("a note");
+        assert_ne!(with_edits, alone);
     }
 
     /// The three places lines can hide, in one file: before the first hunk,
