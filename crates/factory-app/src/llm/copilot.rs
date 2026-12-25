@@ -5,16 +5,17 @@
 //! Copilot offers and how Copilot is called change together, and splitting them
 //! was what made "which provider" a concept separate from "which model".
 //!
-//! Drafting is non-streaming, single turn. Streaming is deliberately out of
-//! scope until the WebSocket layer exists -- without push, a streamed reply has
-//! nowhere to go.
+//! Chat replies are asked for as a stream, because Copilot cuts a Claude reply
+//! that is not streamed off at 16,000 tokens. The stream is read to its end and
+//! put back together by [`chat_from_stream`]; nothing is shown before then.
 
 use super::{
     credential, Act, Acts, Answer, Brief, Budget, Draft, Model, ModelError, Provider,
-    ProviderCatalogue, Reply, ToolSpec,
+    ProviderCatalogue, Reply, ToolSpec, CUT_OFF,
 };
 use factory_core::{CredentialState, ModelChoice, ModelEffort, ModelOption, Speaker, Turn};
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -459,6 +460,95 @@ impl CopilotModel {
             None => &self.id,
         }
     }
+
+    /// Sends one request to `url` and reads the reply.
+    async fn post(&self, url: &str, request: &Value) -> Result<Answer, ModelError> {
+        // Measured before it goes, so a 413 can say how big "too big" was. The
+        // gateway's own message never does, and "Request Entity Too Large" with
+        // no number attached is what made this failure feel unknowable.
+        let sent = serde_json::to_vec(request).map_or(0, |body| body.len());
+
+        let response = self
+            .http
+            .post(url)
+            .bearer_auth(&self.token)
+            .header("Copilot-Integration-Id", INTEGRATION_ID)
+            .header("Editor-Version", EDITOR_VERSION)
+            .json(request)
+            .send()
+            .await
+            .map_err(|e| ModelError::Transport(e.to_string()))?;
+
+        let status = response.status();
+        let body = response
+            .text()
+            .await
+            .map_err(|e| ModelError::Transport(e.to_string()))?;
+
+        if !status.is_success() {
+            let detail = format!(
+                "Copilot returned {}: {}",
+                status.as_u16(),
+                provider_message(&body).unwrap_or_else(|| truncate(&body, 300))
+            );
+
+            // A gateway having a bad minute is not the model refusing the work,
+            // and the difference decides whether the turn is retried. 5xx (and
+            // 429, which is the gateway asking us to come back) are worth asking
+            // again; a 400 or a 401 would fail identically however many times we
+            // tried, and retrying one only spends the user's afternoon.
+            if status.is_server_error() || status.as_u16() == 429 {
+                return Err(ModelError::Transport(detail));
+            }
+
+            // 413 is neither of those. The gateway did not consider the request
+            // and decline it -- it declined to *read* it, because it was too
+            // big. Retrying unchanged is futile, but the request is ours to
+            // shrink, so this gets a variant the turn loop can act on. Reported
+            // as a `Refused`, it killed a real plan three times in ninety
+            // seconds with nothing the user could do about it.
+            if status.as_u16() == 413 {
+                return Err(ModelError::TooLarge(format!(
+                    "{detail} (the request body was {} bytes)",
+                    sent
+                )));
+            }
+
+            // Surface the provider's own words. An opaque "request failed" here
+            // is the fastest way to waste the user's afternoon.
+            return Err(ModelError::Refused(detail));
+        }
+
+        let parsed = match self.wire {
+            Wire::Chat => chat_from_stream(&body),
+            Wire::Responses => serde_json::from_str(&body)
+                .map(|parsed| chat_from_responses(&parsed))
+                .map_err(|e| ModelError::Transport(format!("unreadable response: {e}"))),
+        };
+
+        parsed
+            .and_then(|parsed| answer_from(&parsed))
+            .map(|answer| answer.weighing(sent))
+            .inspect_err(|e| {
+                // The one place the raw reply is still in hand.
+                //
+                // This module logged nothing at all, and an empty reply cost a full
+                // investigation that ended in "unknowable": `answer_from` parses the
+                // body, returns an error naming a symptom, and the bytes that caused
+                // it are dropped on the way out. The next one should cost a log line.
+                //
+                // Bounded, and on stderr beside the server's other diagnostics --
+                // this crate has no `tracing`, and adding one for a single line is
+                // not the trade. It carries conversation content, so it is bounded
+                // hard and written only on the error path: a reply that parsed
+                // needs no forensics.
+                eprintln!(
+                    "  A reply from {} could not be read ({e}). The body began: {}",
+                    self.id,
+                    truncate(&body, 600)
+                );
+            })
+    }
 }
 
 /// Builds the chat completions payload.
@@ -479,6 +569,12 @@ fn request_body(
         "model": model,
         "messages": messages,
         "max_tokens": max_output_tokens.unwrap_or(FALLBACK_OUTPUT_TOKENS),
+        // Not for show: a Claude reply that is not streamed stops at 16,000
+        // tokens, whatever `max_tokens` says. The catalogue calls that limit
+        // `max_non_streaming_output_tokens`.
+        "stream": true,
+        // A stream reports no usage unless asked.
+        "stream_options": { "include_usage": true },
     });
     if let Some(effort) = effort {
         body["reasoning_effort"] = json!(effort.wire_name());
@@ -1207,91 +1303,7 @@ impl Model for CopilotModel {
             Wire::Chat => (request, ENDPOINT),
             Wire::Responses => (responses_body(&request), RESPONSES_URL),
         };
-
-        // Measured before it goes, so a 413 can say how big "too big" was. The
-        // gateway's own message never does, and "Request Entity Too Large" with
-        // no number attached is what made this failure feel unknowable.
-        let sent = serde_json::to_vec(&request).map_or(0, |body| body.len());
-
-        let response = self
-            .http
-            .post(url)
-            .bearer_auth(&self.token)
-            .header("Copilot-Integration-Id", INTEGRATION_ID)
-            .header("Editor-Version", EDITOR_VERSION)
-            .json(&request)
-            .send()
-            .await
-            .map_err(|e| ModelError::Transport(e.to_string()))?;
-
-        let status = response.status();
-        let body = response
-            .text()
-            .await
-            .map_err(|e| ModelError::Transport(e.to_string()))?;
-
-        if !status.is_success() {
-            let detail = format!(
-                "Copilot returned {}: {}",
-                status.as_u16(),
-                provider_message(&body).unwrap_or_else(|| truncate(&body, 300))
-            );
-
-            // A gateway having a bad minute is not the model refusing the work,
-            // and the difference decides whether the turn is retried. 5xx (and
-            // 429, which is the gateway asking us to come back) are worth asking
-            // again; a 400 or a 401 would fail identically however many times we
-            // tried, and retrying one only spends the user's afternoon.
-            if status.is_server_error() || status.as_u16() == 429 {
-                return Err(ModelError::Transport(detail));
-            }
-
-            // 413 is neither of those. The gateway did not consider the request
-            // and decline it -- it declined to *read* it, because it was too
-            // big. Retrying unchanged is futile, but the request is ours to
-            // shrink, so this gets a variant the turn loop can act on. Reported
-            // as a `Refused`, it killed a real plan three times in ninety
-            // seconds with nothing the user could do about it.
-            if status.as_u16() == 413 {
-                return Err(ModelError::TooLarge(format!(
-                    "{detail} (the request body was {} bytes)",
-                    sent
-                )));
-            }
-
-            // Surface the provider's own words. An opaque "request failed" here
-            // is the fastest way to waste the user's afternoon.
-            return Err(ModelError::Refused(detail));
-        }
-
-        let parsed: Value = serde_json::from_str(&body)
-            .map_err(|e| ModelError::Transport(format!("unreadable response: {e}")))?;
-        let parsed = match self.wire {
-            Wire::Chat => parsed,
-            Wire::Responses => chat_from_responses(&parsed),
-        };
-
-        answer_from(&parsed)
-            .map(|answer| answer.weighing(sent))
-            .inspect_err(|e| {
-                // The one place the raw reply is still in hand.
-                //
-                // This module logged nothing at all, and an empty reply cost a full
-                // investigation that ended in "unknowable": `answer_from` parses the
-                // body, returns an error naming a symptom, and the bytes that caused
-                // it are dropped on the way out. The next one should cost a log line.
-                //
-                // Bounded, and on stderr beside the server's other diagnostics --
-                // this crate has no `tracing`, and adding one for a single line is
-                // not the trade. It carries conversation content, so it is bounded
-                // hard and written only on the error path: a reply that parsed
-                // needs no forensics.
-                eprintln!(
-                    "  A reply from {} could not be read ({e}). The body began: {}",
-                    self.id,
-                    truncate(&body, 600)
-                );
-            })
+        self.post(url, &request).await
     }
 
     fn id(&self) -> &str {
@@ -1483,6 +1495,140 @@ fn chat_from_responses(response: &Value) -> Value {
     chat
 }
 
+/// One choice of a streamed reply, as far as its pieces have arrived.
+#[derive(Default)]
+struct StreamedChoice {
+    message: serde_json::Map<String, Value>,
+    /// By the index the gateway gave each call, which need not start at 0.
+    calls: BTreeMap<u64, StreamedCall>,
+    finish: Option<String>,
+    filtered: Value,
+}
+
+#[derive(Default)]
+struct StreamedCall {
+    id: Option<String>,
+    name: Option<String>,
+    arguments: String,
+}
+
+/// Puts a finished chat-completions stream back together as the reply it would
+/// have been unstreamed, so [`answer_from`] reads both the same way.
+///
+/// A stream that reports an error, or stops before saying how the reply
+/// finished, is a failed connection: half a reply is never acted on.
+fn chat_from_stream(body: &str) -> Result<Value, ModelError> {
+    let mut choices: BTreeMap<u64, StreamedChoice> = BTreeMap::new();
+    let mut chat = json!({});
+    let mut done = false;
+
+    for data in body.lines().filter_map(|line| line.strip_prefix("data:")) {
+        let data = data.trim();
+        if data == "[DONE]" {
+            done = true;
+            break;
+        }
+        let chunk: Value = serde_json::from_str(data)
+            .map_err(|e| ModelError::Transport(format!("unreadable piece of a reply: {e}")))?;
+        if !chunk["error"].is_null() {
+            return Err(ModelError::Transport(format!(
+                "Copilot stopped partway through a reply: {}",
+                provider_message(data).unwrap_or_else(|| truncate(data, 300))
+            )));
+        }
+        // Repeated on later pieces by some models, each count replacing the last.
+        for key in ["usage", "prompt_filter_results"] {
+            if !chunk[key].is_null() {
+                chat[key] = chunk[key].clone();
+            }
+        }
+        for piece in chunk["choices"].as_array().into_iter().flatten() {
+            choices
+                .entry(piece["index"].as_u64().unwrap_or_default())
+                .or_default()
+                .add(piece);
+        }
+    }
+
+    if choices.values().any(|c| c.finish.is_none()) || (choices.is_empty() && !done) {
+        return Err(ModelError::Transport(
+            "Copilot's reply ended before it was finished.".to_string(),
+        ));
+    }
+    chat["choices"] = choices.into_values().map(StreamedChoice::whole).collect();
+    Ok(chat)
+}
+
+impl StreamedChoice {
+    fn add(&mut self, piece: &Value) {
+        if let Some(reason) = piece["finish_reason"].as_str() {
+            self.finish = Some(reason.to_string());
+        }
+        if !piece["content_filter_results"].is_null() {
+            self.filtered = piece["content_filter_results"].clone();
+        }
+        for (key, value) in piece["delta"].as_object().into_iter().flatten() {
+            match value {
+                Value::Array(calls) if key == "tool_calls" => {
+                    for call in calls {
+                        self.add_call(call);
+                    }
+                }
+                Value::Null => {}
+                Value::String(more) if more.is_empty() => {}
+                Value::String(more) => match self.message.get_mut(key) {
+                    // A signature arrives whole, and so does the role that is
+                    // repeated on every piece.
+                    Some(_) if key == "role" || OPAQUE_REASONING.contains(&key.as_str()) => {}
+                    Some(Value::String(so_far)) => so_far.push_str(more),
+                    _ => {
+                        self.message.insert(key.clone(), value.clone());
+                    }
+                },
+                other => {
+                    self.message
+                        .entry(key.clone())
+                        .or_insert_with(|| other.clone());
+                }
+            }
+        }
+    }
+
+    fn add_call(&mut self, piece: &Value) {
+        let call = self
+            .calls
+            .entry(piece["index"].as_u64().unwrap_or_default())
+            .or_default();
+        let said = |value: &Value| {
+            let text = value.as_str().filter(|text| !text.is_empty());
+            text.map(str::to_string)
+        };
+        call.id = call.id.take().or_else(|| said(&piece["id"]));
+        let function = &piece["function"];
+        call.name = call.name.take().or_else(|| said(&function["name"]));
+        call.arguments
+            .push_str(function["arguments"].as_str().unwrap_or_default());
+    }
+
+    fn whole(mut self) -> Value {
+        if !self.calls.is_empty() {
+            let calls = self.calls.into_values().map(|call| {
+                json!({
+                    "id": call.id,
+                    "type": "function",
+                    "function": { "name": call.name, "arguments": call.arguments },
+                })
+            });
+            self.message.insert("tool_calls".into(), calls.collect());
+        }
+        json!({
+            "message": self.message,
+            "finish_reason": self.finish,
+            "content_filter_results": self.filtered,
+        })
+    }
+}
+
 /// Reads one chat-completions response into an [`Answer`].
 ///
 /// Lifted out of `take_turn` so the shape can be tested without a gateway: the
@@ -1583,6 +1729,21 @@ fn answer_from(parsed: &Value) -> Result<Answer, ModelError> {
         }
     }
     let text = narrations.join("\n\n");
+
+    // The reply was cut off, so its last call may be missing its end even where
+    // what is left parses: Copilot sends `{}` for arguments it never finished.
+    // Marked here so `tools::invoke` refuses it and says why. Told only that an
+    // argument was missing, WO-391's agent wrote the same call out five times.
+    if finish == "length" {
+        if let Some(last) = calls.last_mut() {
+            let left = match &last.input {
+                // Already shortened by `parse_acts`.
+                Value::String(raw) => raw.clone(),
+                input => start_of_unreadable(&input.to_string()),
+            };
+            last.input = Value::String(format!("{CUT_OFF} {left}"));
+        }
+    }
 
     if !calls.is_empty() {
         return Ok(Answer {
@@ -1797,6 +1958,9 @@ fn flagged_categories(results: &Value) -> Vec<String> {
         .collect()
 }
 
+/// The fields a provider's signature or encrypted trace may arrive in.
+const OPAQUE_REASONING: [&str; 3] = ["reasoning_opaque", "encrypted_content", "signature"];
+
 /// Reads whatever thinking the gateway returned alongside a reply.
 ///
 /// Spelled several ways because the catalogue is not ours and this is a young
@@ -1818,11 +1982,11 @@ fn parse_reasoning(message: &Value) -> Option<factory_core::Reasoning> {
         .or_else(|| message["reasoning"]["content"].as_str())
         .map(str::to_string);
 
-    let mut opaque = std::collections::BTreeMap::new();
+    let mut opaque = BTreeMap::new();
     // Every opaque field present, not the first one found: a provider that
     // sends both a signature and an encrypted trace needs both back, and
     // stopping at the first would silently drop the rest.
-    for key in ["reasoning_opaque", "encrypted_content", "signature"] {
+    for key in OPAQUE_REASONING {
         let found = &message[key];
         if !found.is_null() {
             opaque.insert(key.to_string(), found.clone());
@@ -2066,7 +2230,7 @@ mod tests {
     }
 
     /// A signed thinking blob of `size` bytes, under the key a gateway sends.
-    fn signature(size: usize) -> std::collections::BTreeMap<String, Value> {
+    fn signature(size: usize) -> BTreeMap<String, Value> {
         [("signature".to_string(), json!("s".repeat(size)))]
             .into_iter()
             .collect()
@@ -3576,6 +3740,296 @@ mod tests {
             "a turn cut off by the output cap must be reported as that rather than as \
              an empty reply of unknown cause -- they have different fixes: {said}"
         );
+    }
+
+    /// A reply Copilot cut off at its output limit, in the shape it really
+    /// sends: the prose and the calls as separate choices, each marked `length`,
+    /// with whatever was left of the last call's arguments.
+    fn a_cut_off_reply(calls: &[(&str, Value)]) -> Vec<Act> {
+        let tool_calls: Vec<Value> = calls
+            .iter()
+            .enumerate()
+            .map(|(i, (name, arguments))| {
+                json!({
+                    "id": format!("toolu_{i}"),
+                    "type": "function",
+                    "function": {"name": name, "arguments": arguments.to_string()}
+                })
+            })
+            .collect();
+        let response = json!({
+            "choices": [
+                {
+                    "finish_reason": "length",
+                    "message": {"role": "assistant", "content": "Writing the change now."}
+                },
+                {
+                    "finish_reason": "length",
+                    "message": {"role": "assistant", "tool_calls": tool_calls}
+                }
+            ],
+            "usage": {"completion_tokens": 16000, "prompt_tokens": 611, "total_tokens": 16611}
+        });
+        match answer_from(&response).unwrap().reply {
+            Reply::Acts(acts) => acts.calls,
+            _ => panic!("expected tool calls"),
+        }
+    }
+
+    /// What the model is told about a call, when it is refused.
+    async fn refusal_of(act: Act) -> String {
+        let shop = crate::tools::Sandbox::new(factory_core::Workspace::in_place("/tmp"))
+            .under(factory_core::Permissions::Full);
+        match crate::tools::invoke(&act.tool, act.input, &shop).await {
+            factory_core::ToolOutcome::Refused { reason } => reason,
+            other => panic!("a call that was cut off must not run, got {other:?}"),
+        }
+    }
+
+    /// Copilot stops a whole reply from a Claude model at 16,000 tokens, far
+    /// below the `max_tokens` it was asked for. Only a streamed one may use the
+    /// model's full output limit.
+    #[test]
+    fn cut_off_reply_is_avoided_by_asking_chat_models_to_stream() {
+        let body = request_body("claude-opus-5.6", None, Vec::new(), &[], Some(128_000));
+        assert_eq!(
+            body["stream"],
+            json!(true),
+            "a reply that is not streamed is cut off at 16,000 tokens"
+        );
+        assert_eq!(
+            body["stream_options"]["include_usage"],
+            json!(true),
+            "a streamed reply reports no usage unless asked, and costs are read from it"
+        );
+    }
+
+    /// WO-391: each long command came back as `{}`, and the model was told only
+    /// that `cmd` was missing. So it wrote the same command again, five times.
+    #[tokio::test]
+    async fn cut_off_reply_tells_the_model_why_its_call_did_not_run() {
+        for (tool, left) in [
+            ("bash", json!({})),
+            (
+                "patch",
+                json!({"path": "crates/factory-app/src/self_update.rs"}),
+            ),
+        ] {
+            let act = a_cut_off_reply(&[(tool, left)]).remove(0);
+            let told = refusal_of(act).await;
+            assert!(
+                told.contains("output limit"),
+                "`{tool}` was cut off by the output limit, but the model was told: {told}"
+            );
+        }
+    }
+
+    /// Only the last call can be incomplete, and it can look whole when it is
+    /// not. The ones before it arrived in full and still run.
+    #[tokio::test]
+    async fn cut_off_reply_loses_only_its_last_call() {
+        let whole = json!({"path": "Cargo.toml"});
+        let mut calls = a_cut_off_reply(&[
+            ("read_file", whole.clone()),
+            ("read_file", json!({"path": "/tmp"})),
+        ]);
+        assert_eq!(calls.len(), 2);
+        let last = calls.pop().unwrap();
+        assert_eq!(calls[0].input, whole, "the first call arrived in full");
+        let told = refusal_of(last).await;
+        assert!(
+            told.contains("output limit"),
+            "the last call was cut off by the output limit, but the model was told: {told}"
+        );
+    }
+
+    /// A stream as Copilot sends one: each piece on its own `data:` line.
+    fn streamed(pieces: &[Value]) -> String {
+        let mut body: String = pieces.iter().map(|p| format!("data: {p}\n\n")).collect();
+        body.push_str("data: [DONE]\n\n");
+        body
+    }
+
+    /// One piece of the first choice.
+    fn piece(delta: Value, finish: Option<&str>) -> Value {
+        json!({ "choices": [{ "index": 0, "delta": delta, "finish_reason": finish }] })
+    }
+
+    /// Claude's pieces, in the order and shape Copilot really sent them:
+    /// thinking, its signature, prose, then two calls numbered from 2.
+    fn a_streamed_reply() -> Vec<Value> {
+        let call = |index: u64, function: Value| {
+            piece(
+                json!({"content": null, "tool_calls": [{"index": index, "function": function}]}),
+                None,
+            )
+        };
+        let opens = |index: u64, id: &str| {
+            piece(
+                json!({"content": null, "tool_calls": [
+                    {"index": index, "id": id, "type": "function", "function": {"name": "bash"}}
+                ]}),
+                None,
+            )
+        };
+        let mut last = piece(json!({"content": null}), Some("tool_calls"));
+        last["usage"] =
+            json!({"completion_tokens": 193, "prompt_tokens": 406, "total_tokens": 599});
+        vec![
+            piece(
+                json!({"content": null, "role": "assistant", "reasoning_text": ""}),
+                None,
+            ),
+            piece(
+                json!({"content": null, "role": "assistant", "reasoning_text": "Which "}),
+                None,
+            ),
+            piece(
+                json!({"content": null, "role": "assistant", "reasoning_text": "first?"}),
+                None,
+            ),
+            piece(
+                json!({"content": "", "role": "assistant", "reasoning_opaque": "c2ln"}),
+                None,
+            ),
+            piece(json!({"content": "I'll ", "role": "assistant"}), None),
+            piece(json!({"content": "look.", "role": "assistant"}), None),
+            opens(2, "toolu_a"),
+            call(2, json!({"arguments": ""})),
+            call(2, json!({"arguments": "{\"cmd\":"})),
+            call(2, json!({"arguments": " \"echo é\\nls\"}"})),
+            opens(3, "toolu_b"),
+            call(3, json!({"arguments": "{\"cmd\": \"pwd\"}"})),
+            last,
+        ]
+    }
+
+    fn assert_is_the_streamed_reply(answer: Answer) {
+        assert_eq!(answer.tokens, Some(599));
+        assert_eq!(answer.usage, Some((406, 193)));
+        let Reply::Acts(acts) = answer.reply else {
+            panic!("expected tool calls");
+        };
+        let calls: Vec<_> = acts
+            .calls
+            .iter()
+            .map(|c| (c.id.as_str(), c.tool.as_str(), c.input.clone()))
+            .collect();
+        assert_eq!(
+            calls,
+            [
+                ("toolu_a", "bash", json!({"cmd": "echo é\nls"})),
+                ("toolu_b", "bash", json!({"cmd": "pwd"})),
+            ]
+        );
+        assert_eq!(acts.narration.as_deref(), Some("I'll look."));
+        let reasoning = acts.reasoning.expect("the thinking is kept");
+        assert_eq!(reasoning.text.as_deref(), Some("Which first?"));
+        assert_eq!(reasoning.opaque["reasoning_opaque"], json!("c2ln"));
+    }
+
+    #[test]
+    fn streamed_reply_is_put_back_together() {
+        let whole = chat_from_stream(&streamed(&a_streamed_reply())).unwrap();
+        assert_is_the_streamed_reply(answer_from(&whole).unwrap());
+    }
+
+    /// Gemini opens and finishes a call in one piece, beside its prose.
+    #[test]
+    fn streamed_reply_may_carry_a_whole_call_in_one_piece() {
+        let body = streamed(&[
+            piece(
+                json!({"content": "Now.", "role": "assistant", "tool_calls": [{
+                    "index": 0, "id": "c1", "type": "function",
+                    "function": {"name": "bash", "arguments": "{\"cmd\":\"ls\"}"}
+                }]}),
+                None,
+            ),
+            piece(
+                json!({"content": null, "role": "assistant"}),
+                Some("tool_calls"),
+            ),
+        ]);
+        let Reply::Acts(acts) = answer_from(&chat_from_stream(&body).unwrap())
+            .unwrap()
+            .reply
+        else {
+            panic!("expected tool calls");
+        };
+        assert_eq!(acts.calls[0].input, json!({"cmd": "ls"}));
+        assert_eq!(acts.narration.as_deref(), Some("Now."));
+    }
+
+    /// Half a reply is a lost connection, to be asked for again. None of it may
+    /// be acted on, however complete the calls in it look.
+    #[test]
+    fn streamed_reply_that_breaks_is_asked_for_again() {
+        let mut pieces = a_streamed_reply();
+        pieces.pop();
+        let unfinished = streamed(&pieces);
+        let without_end = unfinished.replace("data: [DONE]\n\n", "");
+        let mid_piece = &without_end[..without_end.len() - 12];
+        let error = json!({"error": {"message": "upstream went away"}});
+        let failed = format!("{without_end}data: {error}\n\n");
+
+        for body in ["", &unfinished, &without_end, mid_piece, &failed] {
+            let err = chat_from_stream(body).expect_err("half a reply is not a reply");
+            assert!(err.is_transient(), "{err}");
+        }
+        let said = chat_from_stream(&failed).unwrap_err().to_string();
+        assert!(said.contains("upstream went away"), "{said}");
+    }
+
+    /// The model's full limit can still be reached, and is reported the same way.
+    #[tokio::test]
+    async fn streamed_reply_can_still_be_cut_off() {
+        let mut pieces = a_streamed_reply();
+        pieces.truncate(pieces.len() - 2);
+        pieces.push(piece(json!({"content": null}), Some("length")));
+        let whole = chat_from_stream(&streamed(&pieces)).unwrap();
+        let Reply::Acts(mut acts) = answer_from(&whole).unwrap().reply else {
+            panic!("expected tool calls");
+        };
+        let last = acts.calls.pop().unwrap();
+        assert_eq!(acts.calls[0].input, json!({"cmd": "echo é\nls"}));
+        assert!(refusal_of(last).await.contains("output limit"));
+    }
+
+    /// The whole road, against a server on this machine that sends the reply in
+    /// small writes, so pieces are split mid-line and mid-character.
+    #[tokio::test]
+    async fn streamed_reply_is_read_from_a_server() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            socket.set_nodelay(true).unwrap();
+            let mut request = Vec::new();
+            while !String::from_utf8_lossy(&request).contains("\"stream\":true") {
+                let read = socket.read_buf(&mut request).await.unwrap();
+                assert!(read > 0, "the request never asked for a stream");
+            }
+            socket
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\
+                      connection: close\r\n\r\n",
+                )
+                .await
+                .unwrap();
+            for part in streamed(&a_streamed_reply()).as_bytes().chunks(7) {
+                socket.write_all(part).await.unwrap();
+                tokio::task::yield_now().await;
+            }
+        });
+
+        let model = CopilotModel::new("t".into(), "copilot/m", None, true, false, 0, None);
+        let request = request_body("m", None, Vec::new(), &[], None);
+        let answer = model.post(&url, &request).await.unwrap();
+        server.await.unwrap();
+        assert!(answer.bytes > 0, "the request is still weighed");
+        assert_is_the_streamed_reply(answer);
     }
 
     /// A gateway reply with `"choices": []` is not a model that chose to say

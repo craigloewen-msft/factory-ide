@@ -309,9 +309,14 @@ pub struct Act {
     pub tool: String,
     /// The arguments as the model sent them. Already parsed where it sent valid
     /// JSON; the raw text as a JSON string where it did not, so that a
-    /// malformed call is still recorded as the thing that was attempted.
+    /// malformed call is still recorded as the thing that was attempted. That
+    /// text starts with [`CUT_OFF`] when the reply ran out of room.
     pub input: serde_json::Value,
 }
+
+/// How the recorded arguments of a call begin when the reply asking for it hit
+/// the model's output limit. [`crate::tools::invoke`] refuses such a call.
+pub const CUT_OFF: &str = "[cut off at the output limit]";
 
 #[derive(Debug, thiserror::Error)]
 pub enum ModelError {

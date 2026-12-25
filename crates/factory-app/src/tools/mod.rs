@@ -304,6 +304,15 @@ pub async fn invoke(tool: &str, input: Value, shop: &Sandbox) -> ToolOutcome {
         // Text where an object belongs is a call that did not parse. Refused
         // here so every tool says the same useful thing about it.
         if let Value::String(sent) = &input {
+            if sent.starts_with(crate::llm::CUT_OFF) {
+                return Refusal::Refused(format!(
+                    "`{tool}` was not run. Your reply hit the output limit and was cut off \
+                     during or after this call, so part of it may be missing. Any earlier \
+                     calls in the same reply were not affected. Do not send the same call \
+                     again: split the work into smaller calls, over several replies."
+                ))
+                .into();
+            }
             return Refusal::BadArguments {
                 tool: tool.to_string(),
                 detail: format!(

@@ -132,6 +132,15 @@ a string (now read), and a reply carrying only reasoning (named as that, since
 the fix is the effort setting). `answer_from` also logs a bounded slice of the
 body on any parse failure.
 
+**A reply can be cut off, and then its last call does not run.** Copilot stops a
+Claude reply at 16,000 tokens unless it is streamed, whatever `max_tokens` says,
+and sends `{}` for the arguments it never finished. So chat requests ask for a
+stream, which `chat_from_stream` puts back together before anything reads it; a
+stream that breaks is a `Transport` failure, and none of it is acted on. A reply
+that still ends in `length` has its last call marked `CUT_OFF`, which
+`tools::invoke` refuses, telling the model to split the work. The calls before it
+run as usual.
+
 ## What a request may weigh
 
 **A request too large to send is not the end of a plan either.** A plan died on
