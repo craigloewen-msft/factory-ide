@@ -254,6 +254,7 @@ pub fn tick() {
     if !held {
         super::intake::tick();
         super::dependencies::tick();
+        super::dependencies::retry_fixed();
     }
     watchdog();
     if held {

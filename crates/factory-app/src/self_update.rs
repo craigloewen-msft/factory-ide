@@ -76,6 +76,8 @@ trait Steps: Send + Sync {
     async fn head(&self) -> Result<String, String>;
     /// Builds `commit` and proves that it starts.
     async fn build(&self, commit: &str) -> Result<Build, String>;
+    /// `commit` did not build or start, and nothing newer is there to try.
+    fn gave_up(&self, commit: &str, why: &str);
     /// How many pieces of work a restart would cut off now.
     fn running(&self) -> usize;
 }
@@ -175,7 +177,8 @@ impl Updater {
             let build = match steps.build(&commit).await {
                 Ok(b) => b,
                 Err(why) => {
-                    if self.finish(failed(&commit, why)) {
+                    if self.finish(failed(&commit, why.clone())) {
+                        steps.gave_up(&commit, &why);
                         return None;
                     }
                     continue;
@@ -493,6 +496,12 @@ impl Steps for Machine {
         Ok(build)
     }
 
+    fn gave_up(&self, commit: &str, why: &str) {
+        if let Err(e) = crate::factory::intake::file_failed_update(&self.source, commit, why) {
+            leptos::logging::warn!("the failed update to {commit} was not filed: {e}");
+        }
+    }
+
     fn running(&self) -> usize {
         crate::factory::engine::in_hand()
             + crate::factory::intake::triaging()
@@ -705,6 +714,7 @@ mod tests {
         bad: Option<&'static str>,
         slow: bool,
         built: Mutex<Vec<String>>,
+        gave_up: Mutex<Vec<String>>,
     }
 
     impl Fake {
@@ -740,6 +750,12 @@ mod tests {
                 exe: "exe".into(),
                 site: "site".into(),
             })
+        }
+        fn gave_up(&self, commit: &str, why: &str) {
+            self.gave_up
+                .lock()
+                .unwrap()
+                .push(format!("{commit}: {why}"));
         }
         fn running(&self) -> usize {
             self.running.load(SeqCst)
@@ -809,8 +825,27 @@ mod tests {
         assert_eq!(drive(&u, &f).await.unwrap(), None);
         assert!(matches!(&u.state().phase, UpdatePhase::Failed { commit, .. } if commit == "bad"));
         assert!(!u.state().phase.holds_work());
+        assert_eq!(*f.gave_up.lock().unwrap(), ["bad: does not compile"]);
         *f.head.lock().unwrap() = "good".into();
         assert!(drive(&u, &f).await.unwrap().is_some());
+        assert_eq!(f.gave_up.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_failure_is_not_reported_when_something_newer_landed_meanwhile() {
+        let u = updater(LONG);
+        let f = Arc::new(Fake {
+            head: Mutex::new("bad".into()),
+            bad: Some("bad"),
+            slow: true,
+            ..Default::default()
+        });
+        let run = drive(&u, &f);
+        pause().await;
+        *f.head.lock().unwrap() = "good".into();
+        assert!(!u.request());
+        assert_eq!(run.await.unwrap().unwrap().commit, "good");
+        assert!(f.gave_up.lock().unwrap().is_empty());
     }
 
     #[tokio::test]

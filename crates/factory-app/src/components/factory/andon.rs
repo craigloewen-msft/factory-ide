@@ -352,11 +352,13 @@ fn investigation_of(
         // knew of it, and the factory is still running the build without it.
         let came_back =
             same_cause && filed_before && found.is_some_and(|i| before_this(i.finished_at));
+        // Tried again by itself once the fix is in: see `retry_fixed`.
+        let tried_again = factory_core::dependency::investigation(item, requests).is_some();
         let says = match found {
             Some(i) if came_back && matches!(i.state, ItemState::Shipped { .. }) => {
                 "shipped a fix, but this order stopped again for the same reason.".into()
             }
-            Some(i) => progress_of(i),
+            Some(i) => progress_of(i, tried_again),
             None => "is investigating.".into(),
         };
         return Some(Progress {
@@ -370,11 +372,15 @@ fn investigation_of(
     None
 }
 
-/// How the order looking into a stop stands, to follow its number.
-fn progress_of(found: &WorkItem) -> String {
+/// How the order looking into a stop stands, to follow its number. `tried_again`
+/// is whether the stopped order starts again by itself once the fix is in.
+fn progress_of(found: &WorkItem, tried_again: bool) -> String {
     let fixing = found.finding == Some(Finding::Fix) || !found.line.investigates();
     match &found.state {
         ItemState::Done { note } => format!("is done. {note}"),
+        ItemState::Shipped { .. } if tried_again => {
+            "fixed the problem. This order starts again once the fix is running.".into()
+        }
         ItemState::Shipped { .. } => "fixed the problem.".into(),
         ItemState::Scrapped { .. } => "was looking into it, and was scrapped.".into(),
         ItemState::Stopped { .. } => "was looking into it, and has stopped too.".into(),
@@ -382,6 +388,9 @@ fn progress_of(found: &WorkItem) -> String {
             "found a problem and proposes a fix. It waits for your approval.".into()
         }
         ItemState::Waiting(_) => "has a fix waiting for you.".into(),
+        ItemState::Running | ItemState::Queued if fixing && tried_again => {
+            "is fixing the problem. This order starts again once the fix is in.".into()
+        }
         ItemState::Running | ItemState::Queued if fixing => "is fixing the problem.".into(),
         ItemState::Running | ItemState::Queued => "is investigating.".into(),
     }
@@ -647,12 +656,13 @@ mod tests {
             let p = investigation_of(&item, &[r], std::slice::from_ref(&fixed), true).unwrap();
             (p.earlier, p.says)
         };
-        assert_eq!(told(5, 4), (false, "fixed the problem.".into()));
+        let again = "fixed the problem. This order starts again once the fix is running.";
+        assert_eq!(told(5, 4), (false, again.into()));
         let (earlier, says) = told(5, 9);
         assert!(earlier && says.contains("stopped again"), "{says}");
         assert_eq!(
             told(9, 9),
-            (false, "fixed the problem.".into()),
+            (false, again.into()),
             "joined to a fix that had already shipped"
         );
 

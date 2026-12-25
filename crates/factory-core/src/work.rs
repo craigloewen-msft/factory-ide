@@ -187,8 +187,9 @@ pub enum ItemState {
     Running,
     /// At a gate, waiting for the user.
     Waiting(Gate),
-    /// Stopped: something went wrong that the factory will not retry on its
-    /// own. Resumed by the user, through one of [`crate::stop::remedies`].
+    /// Stopped: something went wrong that needs a decision or a fix. Resumed
+    /// by the user, through one of [`crate::stop::remedies`], or once by the
+    /// factory when an investigation has shipped a fix.
     Stopped {
         why: String,
         #[serde(default)]
@@ -774,6 +775,11 @@ pub struct WorkItem {
     /// touches work that already exists. See [`crate::flow::auto_approvable`].
     #[serde(default)]
     pub auto_run: bool,
+    /// It was filed by an agent or a stop that worked from a stranger's text,
+    /// so the user approves its design himself, whatever the line and auto run
+    /// say. See [`crate::intake::Request::design_waits_for_the_user`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub design_needs_user: bool,
     /// Stronger isolation than its line's, when the item needs it: untrusted
     /// text, or a port it could not share.
     #[serde(default)]
@@ -912,6 +918,7 @@ impl WorkItem {
             waived: Vec::new(),
             project_isolation: None,
             auto_run: false,
+            design_needs_user: false,
             isolation: None,
             waiting_on: None,
             doing: None,

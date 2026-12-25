@@ -478,6 +478,13 @@ impl Pipeline {
             .then_some(prev)
     }
 
+    /// Whether the user can read a proposal before any agent changes the work:
+    /// a Design and its QC gate come before everything that builds.
+    pub fn designs_before_building(&self) -> bool {
+        let build = self.stages.iter().position(|s| s.kind.builds());
+        (0..build.unwrap_or(self.stages.len())).any(|i| self.spec_before_gate(i).is_some())
+    }
+
     /// How long shipped work on this line is watched for escapes, in
     /// milliseconds: its watch stage's window, or [`DEFAULT_WATCH`].
     pub fn watch_window(&self) -> i64 {
@@ -921,7 +928,7 @@ report_stage: `fix` when there is a real problem this project's code can fix, `o
 problem is real but the fix is not a change to this project (a setting, a machine, a service, \
 another project, a decision only the user can make), or `none` when nothing is wrong. For `fix`, \
 write the full proposal as markdown at `.kingdom/draft.md` -- the cause, what you will change and \
-how it will be tested -- and put a short version in your report; the user approves it before any \
+how it will be tested -- and put a short version in your report; it must be approved before any \
 code changes. For `outside` and `none` the order ends with your report: say in `summary`, in a \
 few plain sentences, what happened and what the user should do about the stopped order.";
 

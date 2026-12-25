@@ -15,11 +15,13 @@
 > **Auto run (WO-376):** the user can put a project on auto run on the Lines
 > screen. Orders created there afterwards are approved at Design QC and Ship QC
 > without him. Work tied to a pull request, and an issue Design advises
-> answering rather than fixing, still wait for him. So does the fix an
-> investigation of a stop proposes (§7), at Design QC. Since WO-382 auto run also
+> answering rather than fixing, still wait for him. Since WO-382 auto run also
 > passes triage's doubts (§4.2). Since WO-393 it also lets through work that
 > weakens tests, which stops any other order (§8): the order's record gives auto
-> run as the reason. Work tied to a pull request still stops.
+> run as the reason. Work tied to a pull request still stops. Since WO-383 it
+> approves the fix an investigation of a stop proposes (§7) too, but never the
+> design of a report filed by work that read a stranger's text: he approves that
+> himself.
 
 ## 1. The pivot in one paragraph
 
@@ -150,6 +152,10 @@ queue never holds work back (§6).
 In a project on auto run, low confidence, a large size, a high risk or a possible
 duplicate does not hold a request. A request triage declines, one it has no usable
 line for, and one from an untrusted source on a line that changes code still wait.
+The exception, on auto run or not, is a report an agent or a stop filed while
+working from a stranger's text: on a line with a Design and its QC gate before
+anything builds, it starts in a sealed workspace and waits for the user there.
+Its design waits for him even when he dispatched the report himself.
 If auto run is turned off before the request starts, its doubts hold it again.
 
 Otherwise the request waits in **Needs you** with a drafted action: dispatch,
@@ -316,13 +322,15 @@ diagnosis, and **one-click remedies** specific to its kind:
 | `MainRed` | Holds every Ship on the project until green; the integrator bisects |
 
 **A stop is investigated.** When an item stops on a problem, the factory files a
-request to find out what is behind it, and the stopped item goes on waiting for
-the user. The request takes the `investigate` line: the bug-fix stages, with a
-Design that first decides whether there is a problem at all. It files a
-`Finding`:
+request to find out what is behind it, and the stopped item goes on waiting.
+The request takes the `investigate` line: the bug-fix stages, with a Design that
+first decides whether there is a problem at all. It files a `Finding`:
 
-- `fix`: a real problem this project can fix. The proposal waits for the user,
-  then runs like any bug fix.
+- `fix`: a real problem this project can fix. The proposal waits for the user
+  or auto run, then runs like any bug fix. Once it has shipped, the stopped item
+  is tried again, once, and told what landed. For a fault in the factory that is
+  once the fix is running. An item the user has acted on since, or that
+  stops again for the same reason, is left to him.
 - `outside`: a real problem, but not one a change to this project fixes. The
   investigation ends and says what to do.
 - `none`: no problem. It ends and says why.
@@ -337,8 +345,13 @@ the reason names no cause ("the same call 5 times in a row"): then triage judges
 from the evidence. A later stop of a kind already investigated is not looked
 into, and its card says so. An
 investigation starts whatever its size or risk, because no code changes before
-the user approves; but it waits for him in Intake when the stopped item was
-working from a stranger's text, and for the switch when intake is off.
+its proposal is approved, by the user himself when the stopped item was working
+from a stranger's text. It waits for the switch when intake is off.
+
+**The factory reports on itself.** An agent files a fault in the factory with
+`file_factory_request`, or with `file_request` when it works on the factory's own
+project. A failed self-update is filed the same way, one at a time and at most
+two in a row. Work that was filed this way cannot file more.
 
 ## 8. Verification
 

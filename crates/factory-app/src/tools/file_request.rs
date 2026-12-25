@@ -26,7 +26,8 @@ impl Tool for FileRequest {
          straight to the factory's intake, where it is triaged and becomes a work order of its \
          own. Use it when the request you were given asks for problems to be filed, instead of \
          opening a GitHub issue, unless it asks for GitHub. Do not file what you were not asked \
-         to, except as below: mention that in your report. File each problem once, on its own.\n\n\
+         to, except as below or as your stage's instructions say: mention that in your report. \
+         File each problem once, on its own.\n\n\
          It will not be worked on during your stage. Carry on afterwards, and name what you \
          filed in your report.\n\n\
          Set `wait_for_fix` to true only when this stage cannot be finished until that bug is \

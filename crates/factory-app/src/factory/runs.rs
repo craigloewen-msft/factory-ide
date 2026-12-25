@@ -409,7 +409,9 @@ pub async fn run_stage(id: &WorkItemId, stage: usize, attempt: u32) -> Result<()
         None => None,
     };
     let may_file = super::intake::factory_project_for(&run).is_some();
-    let may_file_here = super::intake::own_project_for(&run).is_some();
+    let own_project = super::intake::own_project_for(&run);
+    let may_file_here = own_project.is_some();
+    let on_the_factory = own_project.is_some_and(|p| super::intake::is_the_factory(&p));
     let (brief, workspace, city_name, choice) = {
         let mut kingdom = lock().map_err(|e| e.to_string())?;
         let plan = kingdom
@@ -434,6 +436,16 @@ pub async fn run_stage(id: &WorkItemId, stage: usize, attempt: u32) -> Result<()
                  finished until a separate bug in this project is fixed, and fixing it is not part \
                  of this request, file that bug with wait_for_fix as true. This work order is then \
                  held until the fix has shipped.",
+            );
+        }
+        if on_the_factory {
+            prompt.push_str(
+                "\n\nThis project is the factory that is running you, so there is a second \
+                 exception: if the factory itself gets in your way -- a fault or a missing \
+                 feature in its tools, workspace, networking or stages -- file that with \
+                 file_request too, asked for or not, then carry on. Leave out what this request \
+                 is itself about. If you wait for the fix, this work order is held until the fix \
+                 is running.",
             );
         }
         if may_file {

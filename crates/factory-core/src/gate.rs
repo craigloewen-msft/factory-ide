@@ -18,6 +18,8 @@ pub enum ReviewReason {
     Doubt(String),
     /// A guard noticed something about the change that did not stop it.
     GuardWarning(String),
+    /// The design of work filed from a stranger's text.
+    StrangersText,
 }
 
 impl ReviewReason {
@@ -26,6 +28,9 @@ impl ReviewReason {
         match self {
             ReviewReason::Doubt(d) => format!("Not certain: {d}."),
             ReviewReason::GuardWarning(w) => format!("A guard noticed: {w}."),
+            ReviewReason::StrangersText => "It was filed by work that read a stranger's text, \
+                                            so nothing is built until you approve this."
+                .into(),
         }
     }
 
@@ -34,6 +39,7 @@ impl ReviewReason {
         match self {
             ReviewReason::Doubt(_) => "doubt",
             ReviewReason::GuardWarning(_) => "guard",
+            ReviewReason::StrangersText => "stranger",
         }
     }
 }
@@ -62,6 +68,9 @@ pub fn without_line_rule(text: &str) -> String {
 /// doubt and guard warning. Empty when there is nothing beyond the line's rule.
 pub fn review_reasons(item: &WorkItem) -> Vec<ReviewReason> {
     let mut reasons = Vec::new();
+    if item.design_needs_user && item.line.spec_before_gate(item.stage).is_some() {
+        reasons.push(ReviewReason::StrangersText);
+    }
     reasons.extend(item.doubts.iter().cloned().map(ReviewReason::Doubt));
     reasons.extend(
         guard_warnings(item)

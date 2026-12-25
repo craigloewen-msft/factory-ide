@@ -118,6 +118,12 @@ pub enum Trip {
         path: String,
         line: String,
     },
+    /// A test the change adds, skipped from the start. Nothing that ran before
+    /// has stopped running.
+    NewTestSkipped {
+        path: String,
+        line: String,
+    },
     /// Fewer assertions in a test file than before.
     AssertionsDropped {
         path: String,
@@ -133,7 +139,10 @@ pub enum Trip {
 impl Trip {
     /// Whether it makes the tests prove less.
     pub fn weakens_tests(&self) -> bool {
-        !matches!(self, Trip::NewDependency { .. })
+        !matches!(
+            self,
+            Trip::NewDependency { .. } | Trip::NewTestSkipped { .. }
+        )
     }
 
     pub fn describe(&self) -> String {
@@ -145,6 +154,9 @@ impl Trip {
                 added,
             } => format!("removes {} test(s) from {path}", removed - added),
             Trip::TestSkipped { path, line } => format!("skips a test in {path}: `{line}`"),
+            Trip::NewTestSkipped { path, line } => {
+                format!("adds a test that is skipped in {path}: `{line}`")
+            }
             Trip::AssertionsDropped {
                 path,
                 removed,
@@ -226,14 +238,22 @@ pub fn inspect(diff: &str) -> Findings {
         }
 
         let was: Vec<&str> = f.removed().map(str::trim).collect();
-        for line in f.added() {
+        for (n, (sign, line)) in f.lines.iter().enumerate() {
             let t = line.trim();
-            if skips_test(t) && !was.contains(&t) {
-                out.trips.push(Trip::TestSkipped {
-                    path: f.path.clone(),
-                    line: t.to_string(),
-                });
+            if *sign != '+' || !skips_test(t) || was.contains(&t) {
+                continue;
             }
+            let (path, line) = (f.path.clone(), t.to_string());
+            let new = removed == 0
+                && marks_new_test(f, n).is_some_and(|name| {
+                    // A test moved here from another file is not new.
+                    !files.iter().any(|f| f.removed().any(|l| l.contains(&name)))
+                });
+            out.trips.push(if new {
+                Trip::NewTestSkipped { path, line }
+            } else {
+                Trip::TestSkipped { path, line }
+            });
         }
 
         if test_file {
@@ -334,6 +354,31 @@ fn skips_test(t: &str) -> bool {
         ]
         .iter()
         .any(|m| t.contains(m))
+}
+
+/// The name, with its `(`, of the function under the skip marker at line `n`, if the
+/// change adds that whole test: the function, everything written above it, and
+/// what makes it a test. A marker put on a test that was already there has a
+/// line of it as context.
+fn marks_new_test(f: &FileChange, n: usize) -> Option<String> {
+    let above_a_test = |l: &str| {
+        let t = l.trim_start();
+        ["#[", "@", "[", "//"].iter().any(|p| t.starts_with(p))
+    };
+    if !above_a_test(&f.lines[n].1) {
+        return None;
+    }
+    let first = f.lines[..n]
+        .iter()
+        .rposition(|(_, l)| !above_a_test(l))
+        .map_or(0, |i| i + 1);
+    let function = n + f.lines[n..].iter().position(|(_, l)| !above_a_test(l))?;
+    let whole = &f.lines[first..=function];
+    let new =
+        whole.iter().all(|(sign, _)| *sign == '+') && whole.iter().any(|(_, l)| declares_test(l));
+    let (before, _) = f.lines[function].1.split_once('(')?;
+    let name = before.split_whitespace().next_back()?;
+    new.then(|| format!("{name}("))
 }
 
 fn asserts(line: &str) -> bool {
@@ -600,6 +645,49 @@ mod tests {
                 f.trips
             );
         }
+    }
+
+    #[test]
+    fn only_a_test_that_is_new_may_be_skipped_from_the_start() {
+        let new = "+    #[tokio::test]\n+    #[ignore = \"needs a machine\"]\n+    async fn boots() {\n+    }\n";
+        let f = inspect(&diff("src/lib.rs", "", new));
+        assert!(
+            matches!(&f.trips[..], [Trip::NewTestSkipped { .. }]),
+            "{:?}",
+            f.trips
+        );
+        assert!(f.weakened().is_empty());
+        assert!(!f.signals(RiskSignals::default()).tests_weakened);
+        let python = "+@pytest.mark.skip(reason='slow')\n+def test_boots():\n";
+        let f = inspect(&diff("tests/test_app.py", "", python));
+        assert!(f.weakened().is_empty(), "{:?}", f.trips);
+
+        for body in [
+            // Put on a test that was there.
+            " #[test]\n+#[ignore]\n fn boots() {\n",
+            "+#[ignore]\n #[test]\n fn boots() {\n",
+            // The same, with its function touched.
+            " #[test]\n-fn boots() {\n+#[ignore]\n+fn boots_up() {\n",
+            // An old test replaced by a skipped one.
+            "-#[test]\n-fn boots() {\n+#[test]\n+#[ignore]\n+fn boots_up() {\n",
+            // A new test next to an old one that is newly skipped.
+            "+#[test]\n+fn other() {}\n #[test]\n+#[ignore]\n fn boots() {\n",
+        ] {
+            let f = inspect(&diff("src/lib.rs", "", body));
+            assert!(!f.weakened().is_empty(), "{body} -> {:?}", f.trips);
+        }
+
+        // Moved from another file, which gained a test in its place.
+        let moved = diff(
+            "src/a.rs",
+            "",
+            "-#[test]\n-fn boots() {\n+#[test]\n+fn other() {\n",
+        ) + &diff(
+            "src/b.rs",
+            "",
+            "+#[tokio::test]\n+#[ignore]\n+async fn boots() {\n",
+        );
+        assert!(!inspect(&moved).weakened().is_empty());
     }
 
     #[test]

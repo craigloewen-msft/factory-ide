@@ -62,6 +62,11 @@ pub enum Event {
         kind: StopKind,
     },
     Resume,
+    /// The problem it stopped on was investigated and fixed, and the fix is in:
+    /// it is tried once more. `fix` is that finished wait.
+    Fixed {
+        fix: crate::Dependency,
+    },
     /// The user's way out of a stop. Only a remedy [`stop::remedies`] offers
     /// for the item is taken.
     Remedy(Remedy),
@@ -105,6 +110,7 @@ impl Event {
             }
             Event::Stop { .. } => "stop it",
             Event::Resume => "resume it",
+            Event::Fixed { .. } => "try it again",
             Event::Remedy(_) => "apply a remedy to it",
             Event::ReproChecked { .. } => "take a repro result",
             Event::Guarded { .. } => "take the guards' findings",
@@ -170,6 +176,21 @@ pub fn advance(item: &WorkItem, event: Event, at: Option<Timestamp>) -> Result<W
         (ItemState::Stopped { .. }, Event::Resume) => {
             next.pending_effect = None;
             next.log(at, TrailKind::Resumed, "Resumed.");
+            enter(&mut next, item.stage, at);
+        }
+
+        (ItemState::Stopped { .. }, Event::Fixed { fix }) => {
+            next.pending_effect = None;
+            next.log(
+                at,
+                TrailKind::Resumed,
+                format!(
+                    "{} fixed what stopped this. Trying {} again.",
+                    fix.describe(),
+                    item.stage_label()
+                ),
+            );
+            next.depends_on.push(fix.clone());
             enter(&mut next, item.stage, at);
         }
 
@@ -649,18 +670,18 @@ fn may_auto_run(item: &WorkItem) -> bool {
 
 /// Whether the QC gate `item` waits at may be passed by auto run: auto run
 /// may decide on it ([`may_auto_run`]), and Design did not advise answering
-/// its issue instead of building. Nor may an investigation's proposal: nobody
-/// asked for that fix, so the user approves it before any code changes. Once
-/// he has, it ships like the rest.
+/// its issue instead of building. Nor may the design of work that a stranger's
+/// text had filed: the user approves that before any code changes. Once he
+/// has, it ships like the rest.
 pub fn auto_approvable(item: &WorkItem) -> bool {
     let answer_instead = item.awaits_issue_decision()
         && item
             .issue_verdict
             .as_ref()
             .is_some_and(|v| v.recommendation == IssueRecommendation::Comment);
-    let unasked_fix = item.line.investigates() && item.line.spec_before_gate(item.stage).is_some();
+    let his_design = item.design_needs_user && item.line.spec_before_gate(item.stage).is_some();
     may_auto_run(item)
-        && !unasked_fix
+        && !his_design
         && matches!(&item.state, ItemState::Waiting(g) if !g.before)
         && !answer_instead
 }
@@ -778,9 +799,11 @@ pub fn enter(item: &mut WorkItem, s: usize, at: Option<Timestamp>) {
             Executor::Gate => {
                 // Answering an issue posts to GitHub, which only the user may
                 // say yes to: that choice stops even on a `never` gate. So does
-                // an investigation's fix, which nobody asked for.
+                // an investigation's fix, which nobody asked for, and a design
+                // that came of a stranger's text. Auto run may pass the first.
                 let users_choice = item.line.spec_before_gate(item.stage).is_some()
                     && (item.line.investigates()
+                        || item.design_needs_user
                         || (item.issue_verdict.is_some() && item.issue_number().is_some()));
                 if stage.gate == GatePolicy::Always || users_choice {
                     let reasons: Vec<String> = gate::review_reasons(item)
@@ -1676,10 +1699,13 @@ mod tests {
     }
 
     #[test]
-    fn auto_run_never_approves_what_an_investigation_proposes() {
+    fn auto_run_approves_an_investigations_fix_but_not_a_strangers() {
         let mut i = found(Pipeline::investigate(), Finding::Fix);
-        i.auto_run = true;
         assert!(matches!(i.state, ItemState::Waiting(_)), "{:?}", i.state);
+        assert!(advance(&i, Event::AutoApproved, AT).is_err());
+        i.auto_run = true;
+        assert!(advance(&i, Event::AutoApproved, AT).is_ok());
+        i.design_needs_user = true;
         assert!(advance(&i, Event::AutoApproved, AT).is_err());
 
         // The user has approved the fix, so the finished work may ship.
@@ -1690,6 +1716,37 @@ mod tests {
             .rposition(|s| s.kind == StageKind::Qc)
             .unwrap();
         assert!(advance(&i, Event::AutoApproved, AT).is_ok());
+    }
+
+    #[test]
+    fn a_design_from_a_strangers_text_stops_even_at_a_gate_that_never_does() {
+        let mut line = unreviewed_line();
+        line.stages[2].gate = GatePolicy::Never;
+        let mut i = WorkItem::new(WorkItemId::numbered(74), CityId::new("web"), "t", line, AT);
+        i.design_needs_user = true;
+        enter(&mut i, 0, AT);
+        let i = go(&i, Event::Dispatched);
+        let i = go(&i, report(&i, ReportStatus::Done));
+        assert!(matches!(i.state, ItemState::Waiting(_)), "{:?}", i.state);
+    }
+
+    #[test]
+    fn a_stopped_item_is_tried_again_once_its_cause_is_fixed() {
+        let i = at_spec_gate(unreviewed_line());
+        let fix = crate::Dependency::on("RQ-1");
+        let event = Event::Fixed { fix };
+        assert!(advance(&i, event.clone(), AT).is_err(), "it is not stopped");
+        let stopped = go(
+            &i,
+            Event::Stop {
+                why: "x".into(),
+                kind: StopKind::Fault,
+            },
+        );
+        let again = go(&stopped, event);
+        assert_eq!(again.stage, stopped.stage);
+        assert!(!matches!(again.state, ItemState::Stopped { .. }));
+        assert_eq!(again.depends_on.len(), 1);
     }
 
     #[test]

@@ -700,7 +700,7 @@ impl MockModel {
 /// - `[[scenario:no-report]]` -- ends the turn in prose, never reporting.
 /// - `[[scenario:no-repro]]` -- Reproduce reports without a repro.
 /// - `[[scenario:repro-green]]` -- Reproduce's repro passes before the fix.
-/// - `[[scenario:weaken-tests]]` -- Build also adds a test marked to be skipped.
+/// - `[[scenario:weaken-tests]]` -- Build also adds a test that keeps the others from running.
 /// - `[[scenario:loop]]` -- makes the same call over and over, never reporting.
 /// - `[[scenario:factory-request]]` -- files a request about the factory first,
 ///   where the run is offered the tool.
@@ -913,7 +913,7 @@ fn managed_reply(brief: &Brief, prompt: &str) -> Reply {
                 input: serde_json::json!({
                     "op": "run",
                     "cmd": format!(
-                        "mkdir -p .factory-demo && printf '%s\\n' 'Work for {item}.' > {file} && printf '%s\\n' '#[test]' '#[ignore]' 'fn still_broken() {{}}' > {test}"
+                        "mkdir -p .factory-demo && printf '%s\\n' 'Work for {item}.' > {file} && printf '%s\\n' 'it.only(\"still broken\", () => {{}});' > {test}"
                     ),
                     "wait_seconds": 30,
                 }),

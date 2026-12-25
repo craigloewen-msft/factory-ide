@@ -131,7 +131,8 @@ crates/
                     (file_on_own_project), or from another project about the
                     factory (file_from_run), on the floor's factory checkout.
                     And what a stop files (investigate): an order that finds
-                    out what is behind it
+                    out what is behind it; and a failed self-update
+                    (file_failed_update)
                     And the GitHub projects no source reads (uncovered)
     factory_api.rs  The work-item, intake, remedy and plant server fns the
                     factory screens use                  (both targets)
@@ -185,7 +186,8 @@ crates/
                     propose_plan does), spawn_agents, ask_user_question,
                     file_request (a bug in the project being worked on, into
                     intake; not for an order an agent filed; `wait_for_fix`
-                    ends the turn and blocks the order until the fix ships),
+                    ends the turn and blocks the order until the fix ships,
+                    and on the factory's own project until it is running),
                     file_factory_request (a problem with the factory itself;
                     only for a work order's run on another project, when the
                     factory's source is on the floor; its `wait_for_fix`
@@ -794,7 +796,8 @@ replaces the running server with a build of it. In order:
    empties the site folder the running server serves from.
 2. The new program is started on a spare port with an empty profile and the
    mock model, and must serve its page. A failure here or in the build leaves
-   the old server running and shows why in the top bar.
+   the old server running, shows why in the top bar, and is filed as a bug on
+   the factory's project: one at a time, and at most two in a row.
 3. The engine starts nothing new while running work finishes, for 15 minutes at
    most. Landings, pushes and posts to GitHub hold `self_update::unbreakable`,
    which the restart always waits for.

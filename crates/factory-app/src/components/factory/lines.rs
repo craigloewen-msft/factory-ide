@@ -160,7 +160,8 @@ fn AutoRun(on: RwSignal<BTreeSet<CityId>>) -> impl IntoView {
             </div>
             <p class="sub">
                 "New requests in these projects start even when triage has doubts, pass Design QC \
-                 and Ship QC without you, and ship on their own, even when they weaken tests."
+                 and Ship QC without you, and ship on their own, even when they weaken tests. That \
+                 includes problems agents report and fixes for orders that stopped."
             </p>
             {move || match choices.get() {
                 None => view! { <p class="sub">"Reading the projects\u{2026}"</p> }.into_any(),
@@ -177,8 +178,8 @@ fn AutoRun(on: RwSignal<BTreeSet<CityId>>) -> impl IntoView {
                         <b>"Still waits for you:"</b>
                         " requests already waiting, existing orders, anything tied to a pull request, \
                          a request from an untrusted source that would change code, one triage would \
-                         decline, an issue Design would answer rather than fix, and the fix an \
-                         investigation proposes, at Design QC."
+                         decline, an issue Design would answer rather than fix, and the design of \
+                         anything reported by work that read a stranger's text."
                     </p>
                 }
                 .into_any(),
@@ -369,14 +370,15 @@ fn LineView(
                 return None;
             }
             let stages: Vec<_> = here.iter().map(|&i| line.stages[i].clone()).collect();
-            // The user always approves what an investigation proposes.
-            let always_his = investigates && station == Station::DesignQc;
+            // What an investigation proposes stops whatever the gate says,
+            // unless auto run passes it.
+            let always_stops = investigates && station == Station::DesignQc;
             let note = move || {
-                let auto = own_work && !always_his && auto_run.with(|s| !s.is_empty());
+                let auto = own_work && auto_run.with(|s| !s.is_empty());
                 stages
                     .iter()
                     .map(|s| match s.kind.executor() {
-                        Executor::Gate if always_his => policy_label(GatePolicy::Always, auto),
+                        Executor::Gate if always_stops => policy_label(GatePolicy::Always, auto),
                         Executor::Gate => policy_label(s.gate, auto),
                         _ => s.kind.label(),
                     })

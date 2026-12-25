@@ -500,16 +500,102 @@ pub fn factory_project_for(run: &PlanId) -> Option<CityId> {
 }
 
 /// The project a run may file requests about its own work on: the one it is
-/// working on. `None` when the run is not a work order's own, or when an agent
-/// or a stop filed that order -- otherwise filed work could file more without end.
+/// working on. `None` when the run is not a work order's own, or when an agent,
+/// a stop or a failed update filed that order -- otherwise filed work could file
+/// more without end.
 pub fn own_project_for(run: &PlanId) -> Option<CityId> {
     let k = lock().ok()?;
     let item = k.item(k.plan(run)?.managed_by.as_ref()?)?;
     let not_asked_for = item.from_request.as_ref().is_some_and(|id| {
         k.request(id)
-            .is_none_or(|r| r.filed_by.is_some() || r.investigates.is_some())
+            .is_none_or(|r| r.kind == SourceKind::AgentReport)
     });
     (!not_asked_for).then(|| item.project.clone())
+}
+
+/// Whether `project` is a checkout of the factory. Reads the disk, so never
+/// call it holding the factory's lock.
+pub(super) fn is_the_factory(project: &CityId) -> bool {
+    engine::project_root(project).is_some_and(|p| runs_the_factory(&p))
+}
+
+/// What a request filed because an update failed says it came from.
+const FAILED_UPDATES: &str = "Failed updates";
+
+/// How many failed updates in a row are filed before it is left to the user.
+const MOST_FAILED_UPDATES: usize = 2;
+
+/// Files a request to fix `commit`, which this server could not update itself
+/// to, on the project at `source`. One at a time: while a fix is on its way,
+/// another failure is most likely the same one. `None` when nothing was filed.
+///
+/// Only what was filed since the server started counts. An update that succeeds
+/// restarts it, which ends a row of failures; so does the user restarting it.
+pub(crate) fn file_failed_update(
+    source: &Path,
+    commit: &str,
+    why: &str,
+) -> Result<Option<RequestId>, String> {
+    let since = running_since();
+    let projects: Vec<(CityId, PathBuf)> = {
+        let k = lock().map_err(|e| e.to_string())?;
+        k.cities
+            .iter()
+            .map(|c| (c.id.clone(), c.checkout(&k.root)))
+            .collect()
+    };
+    let Some((project, _)) = projects
+        .into_iter()
+        .find(|(_, p)| p.canonicalize().is_ok_and(|p| p == source))
+    else {
+        return Ok(None);
+    };
+    let mut k = lock().map_err(|e| e.to_string())?;
+    let filed: Vec<&Request> = k
+        .requests
+        .iter()
+        .filter(|r| r.source == FAILED_UPDATES && r.project == project && r.received_at >= since)
+        .collect();
+    // Still being fixed, or turned down by the user.
+    let unfinished = filed.iter().any(|r| {
+        !matches!(
+            dependency::standing(&Dependency::on(r.id.as_str()), &k.items, &k.requests, None),
+            dependency::Standing::Met { .. }
+        )
+    });
+    if unfinished || filed.len() >= MOST_FAILED_UPDATES {
+        return Ok(None);
+    }
+    let short: String = commit.chars().take(8).collect();
+    let request = receive_locked(
+        &mut k,
+        Arrival {
+            project,
+            source: FAILED_UPDATES.into(),
+            kind: SourceKind::AgentReport,
+            trust: Trust::Trusted,
+            line_hint: Some(DEFAULT_LINE.into()),
+            title: format!("The factory cannot update itself to {short}"),
+            body: format!(
+                "What happened:\nCommit {commit} landed, and the running factory could not \
+                 replace itself with a build of it. The version before it is still running, so \
+                 nothing that landed since is in use.\n\n\
+                 What was needed instead:\nThe latest commit builds with `cargo leptos build`, \
+                 starts, and serves its page.\n\nEvidence:\n{why}"
+            ),
+            author: None,
+            labels: Vec::new(),
+            external: None,
+            fixes: None,
+            since: None,
+            filed_by: None,
+            investigates: None,
+            depends_on: Vec::new(),
+        },
+    )?;
+    drop(k);
+    engine::nudge();
+    Ok(request.map(|r| r.id))
 }
 
 /// Takes in a request about the factory from the agent on `run`.
@@ -808,8 +894,8 @@ fn clip(text: &str, most: usize) -> String {
 
 /// Whether the agent on `item` works from words the user did not write or
 /// vouch for: a pull request, or a request from an untrusted source. Such text
-/// could talk it into filing something, so what it files waits for the user --
-/// even when he let the work itself go ahead.
+/// could talk it into filing something, so nothing is built from what it files
+/// until the user says so -- even when he let the work itself go ahead.
 fn reads_a_strangers_text(item: &WorkItem, requests: &[Request]) -> bool {
     let about_a_pull = item
         .external
@@ -1757,6 +1843,7 @@ fn fallback(request: &Request, lines: &[Pipeline]) -> TriageReport {
 type Assessment = (TriageReport, Decision, Option<String>);
 
 async fn assess_request(id: &RequestId) -> Result<Assessment, String> {
+    let on_the_factory = request(id).is_some_and(|r| is_the_factory(&r.project));
     let (request, project_name, _project_root, candidates) = {
         let k = lock().map_err(|e| e.to_string())?;
         let request = k
@@ -1774,11 +1861,9 @@ async fn assess_request(id: &RequestId) -> Result<Assessment, String> {
             .items
             .iter()
             .any(|i| Some(&i.id) == filed_by && i.project == request.project);
-        let since = if about_own_project {
-            None
-        } else {
-            running_since()
-        };
+        // An update that failed did have the fix for the last one in it.
+        let had_the_fix = about_own_project && !on_the_factory || request.source == FAILED_UPDATES;
+        let since = if had_the_fix { None } else { running_since() };
         // What it waits for is related work, not the same work. Nor is an order
         // that waits for it: as a repeat, each would wait for the other.
         let awaited = dependency::named(&request.depends_on, &k.items, &k.requests);
@@ -1880,16 +1965,29 @@ async fn assess_request(id: &RequestId) -> Result<Assessment, String> {
         Decision::NeedsYou { why } => Some(why.clone()),
         _ => None,
     };
-    let decision = decide_on_auto_run(held, &report, line, request.trust, request.confirmed);
+    let decision = decide_on_auto_run(
+        held,
+        &report,
+        line,
+        request.trust,
+        may_start(&request, line),
+    );
     let passed = doubt.filter(|_| decision == Decision::Dispatch);
     Ok((report, decision, passed))
 }
 
+/// Whether an untrusted request may start on `line`: the user has said so, or
+/// will approve its design before any code changes.
+fn may_start(request: &Request, line: Option<&Pipeline>) -> bool {
+    request.confirmed || line.is_some_and(|l| request.may_start_unconfirmed(l))
+}
+
 fn decide_request(request: &Request, report: &TriageReport, line: Option<&Pipeline>) -> Decision {
+    let may_start = may_start(request, line);
     if request.investigates.is_some() {
-        return decide_investigation(report, request.trust, request.confirmed);
+        return decide_investigation(report, request.trust, may_start);
     }
-    let decision = decide(report, line, request.trust, request.confirmed);
+    let decision = decide(report, line, request.trust, may_start);
     // A model can copy the IDs of affected work into `duplicates` even
     // when it correctly diagnoses a different problem in its rationale.
     if let Decision::Duplicate { of } = &decision {
@@ -2101,6 +2199,19 @@ fn dispatch(id: &RequestId, mode: Dispatch) -> Result<WorkItem, String> {
     let size = estimate.size;
     let triage_risk = estimate.risk;
     let untrusted_work = request.trust == Trust::Untrusted && line.builds();
+    let unconfirmed = untrusted_work
+        && !request.confirmed
+        && decision
+            .as_ref()
+            .is_some_and(|d| d.action == IntakeAction::AutoDispatch);
+    // The line may have lost its design gate since triage relied on it.
+    if unconfirmed && !request.may_start_unconfirmed(&line) {
+        return Err(format!(
+            "It comes from an untrusted source, and the {} line would change code before you \
+             approve a design.",
+            line.name
+        ));
+    }
     let assessed = assess(&RiskSignals {
         size,
         untrusted_work,
@@ -2114,6 +2225,8 @@ fn dispatch(id: &RequestId, mode: Dispatch) -> Result<WorkItem, String> {
         );
     }
     let risk = triage_risk.max(assessed.risk);
+    // Dispatching it himself does not approve a design nobody has written yet.
+    let design_needs_user = request.design_waits_for_the_user(&line);
 
     let text = request.as_brief();
     let item = engine::create_locked(&mut k, &request.project, &text, line, |item| {
@@ -2146,6 +2259,7 @@ fn dispatch(id: &RequestId, mode: Dispatch) -> Result<WorkItem, String> {
         if untrusted_work {
             item.isolation = Some(factory_core::Isolation::Sealed);
         }
+        item.design_needs_user = design_needs_user;
     })?;
     record_dispatch(
         Path::new(&k.root),

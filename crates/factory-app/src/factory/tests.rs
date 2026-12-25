@@ -910,6 +910,15 @@ fn sources(_floor: &Floor, toml: &str) {
     .unwrap();
 }
 
+/// [`sources`], leaving the lines as they are.
+fn sources_only(toml: &str) {
+    std::fs::write(
+        intake::sources_path(),
+        format!("triage_model = \"mock\"\n{toml}"),
+    )
+    .unwrap();
+}
+
 fn issue(number: u64, title: &str, body: &str) -> serde_json::Value {
     serde_json::json!({
         "number": number, "title": title, "body": body,
@@ -3828,49 +3837,149 @@ async fn an_investigation_goes_where_the_fault_is_and_waits_when_it_must() {
     stop(&review, StopKind::Question, "Which one?");
     let r = requests().pop().unwrap();
     assert_eq!(r.project, CityId::new("c1"));
+    assert_eq!(r.trust, factory_core::Trust::Untrusted);
     intake::triage(&r.id).await;
-    let r = intake::request(&r.id).unwrap();
+    assert_eq!(intake::request(&r.id).unwrap().state, RequestState::Ready);
+    // The line lost its design gate meanwhile, so it waits after all.
+    let file = crate::profile::home().join("lines/investigate.toml");
+    let text = std::fs::read_to_string(&file).unwrap();
+    let (head, stages) = text.split_once("[[stage]]").unwrap();
+    let (_, building) = stages.split_once("[[stage]]\nkind = \"build\"").unwrap();
+    std::fs::write(
+        &file,
+        format!("{head}[[stage]]\nkind = \"build\"{building}"),
+    )
+    .unwrap();
+    intake::switch(true).unwrap();
+    let r = settled(&r.id).await;
     assert!(
         matches!(&r.state, RequestState::NeedsYou { why } if why.contains("untrusted")),
         "{r:#?}"
     );
+}
+
+/// What an agent files from a stranger's text starts, sealed, when the line has
+/// the user approve a design first. The stranger's own issue does not.
+#[tokio::test]
+async fn a_report_from_a_strangers_text_starts_but_its_design_needs_the_user() {
+    let _gate = GLOBAL_KINGDOM.lock().await;
+    let floor = floor_that_heals().await;
+    std::fs::write(
+        crate::profile::home().join("lines/bug-fix.toml"),
+        designed_line().to_toml(),
+    )
+    .unwrap();
+    let (_, run) = with_a_run("c1", |i| {
+        i.external = Some(factory_core::External {
+            key: "issue:acme/testburg#7".into(),
+            number: 7,
+            url: "u".into(),
+        })
+    });
+    let filed = intake::file_from_run(&run, "Ports are broken", "It fails.").unwrap();
+    let item = engine::item(&fix_filed_as(&filed).await).unwrap();
+    assert!(item.design_needs_user && item.auto_run);
+    assert_eq!(item.isolation, Some(factory_core::Isolation::Sealed));
+    stop(&item.id, StopKind::Pulled, "test over");
+
+    let _gh = FakeGh::install(floor._dir.path());
+    sources_only("[[source]]\nname = \"i\"\nkind = \"github-issues\"\nprojects = [\"testburg\"]\n");
+    std::fs::write(
+        floor._dir.path().join("issues.json"),
+        serde_json::json!([issue(4, "Search is broken", "It fails.")]).to_string(),
+    )
+    .unwrap();
+    intake::poll().await.unwrap();
+    let r = settled(&requests().pop().unwrap().id).await;
+    assert!(
+        matches!(&r.state, RequestState::NeedsYou { why } if why.contains("untrusted")),
+        "{r:#?}"
+    );
+}
+
+/// Nor does pressing Dispatch on it count as approving that design: he has read
+/// the report by then, and nobody has written the design.
+#[tokio::test]
+async fn dispatching_a_report_from_a_strangers_text_does_not_approve_its_design() {
+    let _gate = GLOBAL_KINGDOM.lock().await;
+    let _floor = floor_that_heals().await;
+    std::fs::write(
+        crate::profile::home().join("lines/bug-fix.toml"),
+        designed_line().to_toml(),
+    )
+    .unwrap();
+    // So that it is the user who dispatches them.
+    intake::switch(false).unwrap();
+    let from_a_stranger = |i: &mut WorkItem| {
+        i.request = "Do it [[finding:fix]]".into();
+        i.external = Some(factory_core::External {
+            key: "issue:acme/testburg#7".into(),
+            number: 7,
+            url: "u".into(),
+        });
+    };
+    let (_, run) = with_a_run("c1", from_a_stranger);
+    let report = intake::file_from_run(&run, "Ports are broken", "It fails.").unwrap();
+    let (stopped, _) = with_a_run("c1", from_a_stranger);
+    stop(&stopped, StopKind::Question, "Which one?");
+    let investigation = requests().pop().unwrap();
+    assert!(investigation.investigates.is_some());
+
+    for id in [report, investigation.id] {
+        intake::triage(&id).await;
+        let r = intake::request(&id).unwrap();
+        assert_eq!(r.trust, factory_core::Trust::Untrusted);
+        assert_eq!(r.state, RequestState::Ready, "{r:#?}");
+        let estimate = r.triage.as_ref().unwrap().estimate();
+        let item = intake::confirm(&id, r.decisions.len(), estimate).unwrap();
+        assert!(item.auto_run);
+        let looking = until(&item.id, "Design QC", |i| {
+            matches!(i.state, ItemState::Waiting(_)) || i.state.is_settled()
+        })
+        .await;
+        assert!(
+            matches!(&looking.state, ItemState::Waiting(g) if g.why.contains("stranger")),
+            "{:#?}",
+            looking.trail
+        );
+
+        engine::apply(&item.id, Event::Verdict(factory_core::Verdict::Accept)).unwrap();
+        let done = until(&item.id, "the end", |i| i.state.is_settled()).await;
+        assert!(
+            matches!(done.state, ItemState::Shipped { .. }),
+            "{:#?}",
+            done.trail
+        );
+        assert_eq!(done.verdicts.len(), 1, "his approval, and no other");
+    }
     intake::switch(true).unwrap();
 }
 
-/// On auto run too, nothing an investigation proposes is built until the user
-/// says so.
+/// Auto run does not approve that design. Once the user has, it does the rest.
 #[tokio::test]
-async fn auto_run_leaves_an_investigations_fix_to_the_user() {
+async fn auto_run_leaves_a_design_from_a_strangers_text_to_the_user() {
     let _gate = GLOBAL_KINGDOM.lock().await;
-    let _floor = floor_that_investigates();
+    let _floor = floor();
     auto_run(true).await;
-    let id = engine::create(
-        &CityId::new("c1"),
-        "Add a page [[scenario:report-blocked]] [[finding:fix]]",
-        line(),
-    )
+    let c1 = CityId::new("c1");
+    let item = engine::create_with(&c1, "Add a greeting", designed_line(), |i| {
+        i.design_needs_user = true;
+    })
     .unwrap()
     .id;
-    until(&id, "a stop", |i| {
-        matches!(i.state, ItemState::Stopped { .. })
-    })
-    .await;
-    let RequestState::Dispatched { item } = settled(&requests()[0].id).await.state else {
-        panic!("not dispatched: {:#?}", requests());
-    };
     let waiting = |i: &WorkItem| matches!(i.state, ItemState::Waiting(_)) || i.state.is_settled();
     let looking = until(&item, "Design QC", waiting).await;
     assert!(looking.auto_run);
-    assert_eq!(looking.stage, 1, "{:?}", looking.state);
+    assert!(
+        matches!(&looking.state, ItemState::Waiting(g) if g.why.contains("stranger")),
+        "{:?}",
+        looking.state
+    );
 
     // Approved, it is an order on auto run like any other.
     engine::apply(&item, Event::Verdict(factory_core::Verdict::Accept)).unwrap();
     let done = until(&item, "the end", |i| i.state.is_settled()).await;
-    assert_eq!(
-        done.verdicts.len(),
-        1,
-        "his approval of the fix, and no other"
-    );
+    assert_eq!(done.verdicts.len(), 1, "his approval, and no other");
 }
 
 // ------------------------------------------------------------ dependencies --
@@ -4351,4 +4460,187 @@ async fn an_order_whose_dependency_is_scrapped_stops_and_asks() {
     let done = until(&second, "QC", |i| matches!(i.state, ItemState::Waiting(_))).await;
     assert!(told(&done).contains("test over"), "{}", told(&done));
     finish(&second).await;
+}
+
+// ------------------------------------------------------ healing by itself --
+
+/// Both projects on auto run, on lines that end in Ship.
+async fn floor_that_heals() -> Floor {
+    let floor = floor_that_investigates();
+    for line in ["investigate", "bug-fix"] {
+        let file = crate::profile::home().join(format!("lines/{line}.toml"));
+        let text = std::fs::read_to_string(&file).unwrap();
+        std::fs::write(&file, format!("{text}[[stage]]\nkind = \"ship\"\n")).unwrap();
+    }
+    let root = lock().unwrap().root.clone();
+    for project in ["c1", "c2"] {
+        crate::factory_api::set_auto_run(root.clone(), project.into(), true)
+            .await
+            .unwrap();
+    }
+    floor
+}
+
+/// As if the server had restarted since `fix` shipped.
+fn restarted_since(fix: &WorkItemId) {
+    engine::amend(fix, |i| {
+        let mut next = i.clone();
+        next.finished_at = Some(factory_core::Timestamp(1));
+        Some(next)
+    })
+    .unwrap();
+}
+
+/// Turns the crank until `id` ships, failing if anything waits for the user.
+async fn ships_unattended(id: &WorkItemId) -> WorkItem {
+    let item = until(id, "shipped", |i| {
+        assert!(!matches!(i.state, ItemState::Waiting(_)), "{:#?}", i.trail);
+        assert!(
+            !matches!(i.state, ItemState::Stopped { .. }),
+            "{:#?}",
+            i.trail
+        );
+        i.state.is_settled()
+    })
+    .await;
+    assert!(
+        matches!(item.state, ItemState::Shipped { .. }),
+        "{:#?}",
+        item.trail
+    );
+    assert!(item.verdicts.is_empty(), "nobody was asked");
+    item
+}
+
+async fn fix_filed_as(id: &RequestId) -> WorkItemId {
+    let filed = settled(id).await;
+    assert_eq!(filed.project, CityId::new("c2"), "{filed:#?}");
+    let RequestState::Dispatched { item } = filed.state else {
+        panic!("it did not start by itself: {filed:#?}");
+    };
+    item
+}
+
+/// An agent reports a fault in the factory it cannot work around. The fix is
+/// built and merged for real, the factory restarts, and the order carries on
+/// and ships, with no input at any point.
+#[tokio::test]
+async fn a_fault_an_agent_reports_is_fixed_and_its_order_ships_unattended() {
+    let _gate = GLOBAL_KINGDOM.lock().await;
+    let floor = floor_that_heals().await;
+    let source = floor.project.with_file_name("factory");
+    let before = git(&source, &["rev-parse", "main"]);
+    let order = engine::create(
+        &CityId::new("c1"),
+        "Add a page [[scenario:factory-wait]]",
+        line(),
+    )
+    .unwrap()
+    .id;
+    until(&order, "blocked", |i| i.is_blocked()).await;
+    let fix = fix_filed_as(&requests()[0].id).await;
+    ships_unattended(&fix).await;
+    assert_ne!(
+        git(&source, &["rev-parse", "main"]),
+        before,
+        "really merged"
+    );
+    engine::tick();
+    assert!(
+        engine::item(&order).unwrap().is_blocked(),
+        "not running yet"
+    );
+    restarted_since(&fix);
+    ships_unattended(&order).await;
+}
+
+/// The same for a stop: it is investigated, the problem is fixed, and the order
+/// that hit it is tried again and ships. A fault in the factory must be running
+/// for that; a fix in the order's own project only has to land.
+#[tokio::test]
+async fn a_stopped_order_is_fixed_and_ships_unattended() {
+    let _gate = GLOBAL_KINGDOM.lock().await;
+    let _floor = floor_that_heals().await;
+    for (kind, place, says) in [
+        (StopKind::Fault, "c2", "Its fix is now running"),
+        (StopKind::NoRepro, "c1", "The fix landed as"),
+    ] {
+        let order = engine::create(&CityId::new("c1"), "Add a page [[finding:fix]]", line())
+            .unwrap()
+            .id;
+        stop(&order, kind, "It cannot go on");
+        let filed = settled(&requests().pop().unwrap().id).await;
+        assert_eq!(filed.project, CityId::new(place));
+        let RequestState::Dispatched { item: fix } = filed.state else {
+            panic!("it did not start by itself: {filed:#?}");
+        };
+        ships_unattended(&fix).await;
+        if kind.is_about_the_factory() {
+            engine::tick();
+            let still = engine::item(&order).unwrap();
+            assert!(stopped_as(&still).is_some(), "the fix is not running yet");
+            restarted_since(&fix);
+        }
+        engine::tick();
+        let done = ships_unattended(&order).await;
+        assert!(told(&done).contains(says), "{}", told(&done));
+    }
+}
+
+/// An order on the factory's own project reports the factory's faults too. The
+/// fix has to be running, and in its branch as well.
+#[tokio::test]
+async fn an_order_on_the_factory_waits_until_a_fix_is_running() {
+    let _gate = GLOBAL_KINGDOM.lock().await;
+    let _floor = floor_that_heals().await;
+    let order = engine::create(
+        &CityId::new("c2"),
+        "Add a page [[scenario:file-wait]]",
+        line(),
+    )
+    .unwrap()
+    .id;
+    let held = until(&order, "blocked", |i| i.is_blocked()).await;
+    assert!(told(&held).contains("the factory that is running you"));
+    let fix = fix_filed_as(&requests()[0].id).await;
+    ships_unattended(&fix).await;
+    engine::tick();
+    assert!(
+        engine::item(&order).unwrap().is_blocked(),
+        "not running yet"
+    );
+    restarted_since(&fix);
+    let done = ships_unattended(&order).await;
+    let said = told(&done);
+    assert!(
+        said.contains("now running") && said.contains("landed as"),
+        "{said}"
+    );
+}
+
+/// The factory files its own failed update, one at a time, and gives up after
+/// two in a row.
+#[tokio::test]
+async fn a_failed_update_is_filed_and_fixed_but_not_for_ever() {
+    let _gate = GLOBAL_KINGDOM.lock().await;
+    let floor = floor_that_heals().await;
+    engine::tick();
+    let source = floor
+        .project
+        .with_file_name("factory")
+        .canonicalize()
+        .unwrap();
+    let file = |commit: &str| intake::file_failed_update(&source, commit, "error[E0308]").unwrap();
+    assert_eq!(
+        intake::file_failed_update(Path::new("/elsewhere"), "c0", "x"),
+        Ok(None),
+        "its source is not on the floor"
+    );
+    for commit in ["c1", "c2"] {
+        let id = file(commit).expect("filed");
+        assert!(intake::request(&id).unwrap().body.contains("error[E0308]"));
+        assert_eq!(file("c9"), None, "one is being fixed");
+        ships_unattended(&fix_filed_as(&id).await).await;
+    }
+    assert_eq!(file("c3"), None, "two fixes did not help");
 }

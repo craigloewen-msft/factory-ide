@@ -28,6 +28,9 @@ pub struct Dependency {
     /// choices are not.
     #[serde(default)]
     pub by_agent: bool,
+    /// Never waited for as such: the item had stopped, and this fixed the cause.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub after_stop: bool,
     /// What it is waiting for right now, in words: "WO-12, running at Build".
     #[serde(default)]
     pub note: String,
@@ -59,6 +62,7 @@ impl Dependency {
             on: id.into(),
             needs_restart: false,
             by_agent: false,
+            after_stop: false,
             note: String::new(),
             ended: None,
             told_at: None,
@@ -285,6 +289,63 @@ pub fn settle(
         mark(&mut next, at);
     }
     ((next != *item).then_some(next), lost)
+}
+
+/// The request that looks into the stop `item` is at now. `None` when it was
+/// filed for an earlier one: then the item has been tried again since, by the
+/// user or by the factory, and another try is his to order.
+pub fn investigation<'a>(item: &WorkItem, requests: &'a [Request]) -> Option<&'a Request> {
+    let ItemState::Stopped { kind, why } = &item.state else {
+        return None;
+    };
+    let stopped = item
+        .trail
+        .iter()
+        .rev()
+        .find(|t| t.kind == TrailKind::Stopped)
+        .and_then(|t| t.at);
+    requests.iter().find(|r| {
+        r.investigates
+            .as_ref()
+            .is_some_and(|s| s.item == item.id && s.kind == *kind && s.why == *why)
+            && !r.received_at.zip(stopped).is_some_and(|(at, s)| at < s)
+    })
+}
+
+/// What fixed the stop `item` is at, once the fix is in: ended, and ready to
+/// record on it. An investigation that shipped nothing has fixed nothing.
+/// `needs_restart` is for a fix that must be running to count.
+pub fn fix_for_stop(
+    item: &WorkItem,
+    items: &[WorkItem],
+    requests: &[Request],
+    needs_restart: bool,
+    running_since: Option<Timestamp>,
+) -> Option<Dependency> {
+    let on = investigation(item, requests)?.id.to_string();
+    let dep = Dependency {
+        needs_restart,
+        after_stop: true,
+        ..Dependency::on(on)
+    };
+    let Standing::Met {
+        item: met,
+        commit: Some(commit),
+    } = standing(&dep, items, requests, running_since)
+    else {
+        return None;
+    };
+    let here = items
+        .iter()
+        .any(|i| i.id == met && i.project == item.project);
+    Some(Dependency {
+        note: format!("{} ({met})", dep.on),
+        ended: Some(DependencyEnd::Met {
+            item: met,
+            commit: here.then_some(commit),
+        }),
+        ..dep
+    })
 }
 
 /// Logs that `item` became blocked, or stopped being blocked, if its trail
@@ -551,6 +612,57 @@ mod tests {
             at("WO-1", &items, &[request(1, dispatched(2))]),
             Standing::Met { item, .. } if item == WorkItemId::numbered(2)
         ));
+    }
+
+    #[test]
+    fn a_stop_is_fixed_once_and_only_by_something_that_shipped() {
+        use crate::stop::StopKind;
+        let mut stuck = item(
+            1,
+            ItemState::Stopped {
+                why: "boom".into(),
+                kind: StopKind::Fault,
+            },
+        );
+        stuck.log(Some(Timestamp(10)), TrailKind::Stopped, "boom");
+        let mut looked = request(
+            1,
+            RequestState::Dispatched {
+                item: WorkItemId::numbered(2),
+            },
+        );
+        looked.received_at = Some(Timestamp(10));
+        looked.investigates = Some(crate::InvestigatedStop {
+            item: stuck.id.clone(),
+            kind: StopKind::Fault,
+            why: "boom".into(),
+        });
+        let mut fix = item(2, shipped());
+        fix.finished_at = Some(Timestamp(20));
+        let fixed = |stuck: &WorkItem, fix: &WorkItem, restart, since| {
+            fix_for_stop(
+                stuck,
+                std::slice::from_ref(fix),
+                std::slice::from_ref(&looked),
+                restart,
+                Some(Timestamp(since)),
+            )
+        };
+        assert_eq!(fixed(&stuck, &fix, true, 5), None, "not running yet");
+        let dep = fixed(&stuck, &fix, true, 30).unwrap();
+        assert!(!dep.is_open() && dep.after_stop);
+        assert!(matches!(
+            fixed(&stuck, &fix, false, 5).unwrap().ended,
+            Some(DependencyEnd::Met {
+                commit: Some(_),
+                ..
+            })
+        ));
+        let nothing = item(2, ItemState::Done { note: "x".into() });
+        assert_eq!(fixed(&stuck, &nothing, false, 30), None);
+        // Tried again, and stopped by the very same thing.
+        stuck.log(Some(Timestamp(40)), TrailKind::Stopped, "boom");
+        assert_eq!(fixed(&stuck, &fix, true, 50), None);
     }
 
     #[test]

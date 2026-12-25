@@ -2,7 +2,8 @@
 //!
 //! The rules are pure and in `factory_core::dependency`. This keeps every
 //! item's record of what it waits for up to date ([`tick`]), takes the user's
-//! choice ([`set`]) and an agent's ([`await_fix`]).
+//! choice ([`set`]) and an agent's ([`await_fix`]), and tries a stopped item
+//! again once what stopped it is fixed ([`retry_fixed`]).
 
 use super::{engine, intake, store};
 use crate::api::lock;
@@ -66,6 +67,41 @@ pub fn tick() {
     }
 }
 
+/// Tries each stopped item again, once, when the investigation of its stop has
+/// shipped a fix -- and, for a fault in the factory, when that fix is running.
+pub fn retry_fixed() {
+    let stuck: Vec<(WorkItemId, bool, bool)> = {
+        let Ok(k) = lock() else { return };
+        k.items
+            .iter()
+            .filter_map(|i| {
+                let about_the_factory = i.stop_kind()?.is_about_the_factory();
+                let elsewhere = dependency::investigation(i, &k.requests)?.project != i.project;
+                Some((i.id.clone(), elsewhere, about_the_factory))
+            })
+            .collect()
+    };
+    for (id, elsewhere, about_the_factory) in stuck {
+        // Filed on another project, it is about the factory; an item on the
+        // factory's own may have stopped on either.
+        let needs_restart = elsewhere
+            || (about_the_factory
+                && engine::item(&id).is_some_and(|i| intake::is_the_factory(&i.project)));
+        let fix = {
+            let Ok(k) = lock() else { return };
+            k.item(&id).and_then(|i| {
+                let since = intake::running_since();
+                dependency::fix_for_stop(i, &k.items, &k.requests, needs_restart, since)
+            })
+        };
+        if let Some(fix) = fix {
+            if let Err(e) = engine::apply(&id, Event::Fixed { fix }) {
+                leptos::logging::warn!("{id} was not tried again: {e}");
+            }
+        }
+    }
+}
+
 /// The user picks what `id` -- a work item or a request -- waits for from now
 /// on. An empty list lets it go on.
 pub fn set(id: &str, wanted: &[String]) -> Result<(), String> {
@@ -114,6 +150,7 @@ pub fn set(id: &str, wanted: &[String]) -> Result<(), String> {
 /// `request`: its item waits for that fix once the turn has ended. Refused,
 /// with what to tell the agent, when there is nothing to wait for.
 pub fn await_fix(run: &PlanId, request: &RequestId) -> Result<(), String> {
+    let on_the_factory = intake::own_project_for(run).is_some_and(|p| intake::is_the_factory(&p));
     let mut k = lock().map_err(|e| e.to_string())?;
     let root = PathBuf::from(&k.root);
     let id = k
@@ -134,16 +171,22 @@ pub fn await_fix(run: &PlanId, request: &RequestId) -> Result<(), String> {
         .iter()
         .position(|d| d.on == request.as_str());
     // A fix in the item's own project is merged into its branch once it ships;
-    // one to the factory only helps when the server runs it.
-    let needs_restart = k
+    // one to the factory only helps when the server runs it. An item on the
+    // factory's own project needs both.
+    let elsewhere = k
         .request(request)
         .is_some_and(|r| r.project != item.project);
+    let needs_restart = elsewhere || on_the_factory;
     let finished = |commit: &Option<String>| {
-        let place = match commit {
-            _ if needs_restart => ", and the fix is running".to_string(),
-            Some(c) => format!(" and landed as {c}: merge that commit into this branch"),
-            None => String::new(),
-        };
+        let mut place = String::new();
+        if needs_restart {
+            place.push_str(", and the fix is running");
+        }
+        if let Some(c) = commit.as_ref().filter(|_| !elsewhere) {
+            place.push_str(&format!(
+                ". It landed as {c}: merge that commit into this branch"
+            ));
+        }
         format!(
             "{request} is finished already{place}. If the problem is still there after that, \
              file it again under a new title that says so."
@@ -203,11 +246,29 @@ pub fn brief(item: &WorkItem) -> String {
         let on = &d.on;
         let line = match &d.ended {
             None => continue,
-            Some(DependencyEnd::Met { .. }) if d.needs_restart => format!(
-                "You stopped to wait for the factory problem you filed as {on}. Its fix is now \
-                 running. Your work so far is in the workspace: carry on from it, and check \
-                 that the problem is gone."
-            ),
+            Some(DependencyEnd::Met { commit, .. }) if d.needs_restart || d.after_stop => {
+                let why = if d.after_stop {
+                    format!("This stage stopped on a problem that {on} looked into and fixed.")
+                } else {
+                    format!("You stopped to wait for the factory problem you filed as {on}.")
+                };
+                let running = if d.needs_restart {
+                    " Its fix is now running."
+                } else {
+                    ""
+                };
+                let landed = match commit {
+                    Some(c) if item.pull_request_number().is_none() => format!(
+                        " The fix landed as {c}: if `git merge-base --is-ancestor {c} HEAD` \
+                         fails, merge that commit into this branch first."
+                    ),
+                    _ => String::new(),
+                };
+                format!(
+                    "{why}{running}{landed} Your work so far is in the workspace: carry on from \
+                     it, and check that the problem is gone."
+                )
+            }
             Some(DependencyEnd::Met { item: met, commit }) => {
                 let name = if on == met.as_str() {
                     on.clone()

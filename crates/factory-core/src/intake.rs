@@ -613,6 +613,23 @@ impl Request {
                     .is_some_and(|e| e.key.starts_with("pr:")))
     }
 
+    /// Whether the user approves the design of this himself on `line`, whoever
+    /// dispatched it: an agent or a stop filed it from a stranger's text, and
+    /// the line has a design to approve before any code changes.
+    pub fn design_waits_for_the_user(&self, line: &Pipeline) -> bool {
+        self.trust == Trust::Untrusted
+            && self.kind == SourceKind::AgentReport
+            && line.designs_before_building()
+    }
+
+    /// Whether `line` may start on it unasked although a stranger's text shaped
+    /// it, because its design waits for the user. A stranger's own issue still
+    /// waits in intake, and so does anything on Windows, where such work cannot
+    /// be sealed.
+    pub fn may_start_unconfirmed(&self, line: &Pipeline) -> bool {
+        self.design_waits_for_the_user(line) && !self.project.is_windows()
+    }
+
     pub fn decision(&self, action: IntakeAction) -> IntakeDecision {
         IntakeDecision {
             at: Timestamp::now(),
@@ -835,9 +852,11 @@ pub fn decide_on_auto_run(
 }
 
 /// [`decide`] for a request to investigate a stop. How sure triage is, and how
-/// big or risky the work looks, do not hold it: no code changes until the user
-/// approves what the investigation proposes. A sure repeat is still joined to
-/// what it repeats, and a stranger's text still waits for the user.
+/// big or risky the work looks, do not hold it: no code changes until its
+/// proposal is approved, by the user or by auto run. A sure repeat is still
+/// joined to what it repeats, and a stranger's text still waits for the user --
+/// in intake, unless the line lets him approve the design
+/// ([`Request::may_start_unconfirmed`], which counts as `confirmed` here).
 pub fn decide_investigation(report: &TriageReport, trust: Trust, confirmed: bool) -> Decision {
     match report.duplicates.first() {
         Some(of) if report.confidence >= AUTO_CONFIDENCE => Decision::Duplicate { of: of.clone() },
@@ -1150,6 +1169,35 @@ mod tests {
         assert!(brief.contains("<<<untrusted"));
         assert_eq!(brief.matches("untrusted>>>").count(), 1);
         assert!(brief.trim_end().ends_with("untrusted>>>"));
+    }
+
+    #[test]
+    fn only_a_filed_report_starts_on_a_strangers_text_and_only_behind_a_design_gate() {
+        let mut r: Request = serde_json::from_value(serde_json::json!({
+            "id": "RQ-1", "project": "p", "source": "s", "kind": "agent-report",
+            "title": "t", "body": "b", "trust": "untrusted", "state": "Triaging",
+        }))
+        .unwrap();
+        let line = Pipeline::bug_fix();
+        assert!(r.design_waits_for_the_user(&line) && r.may_start_unconfirmed(&line));
+        let here = std::mem::replace(&mut r.project, CityId::new(".win-1"));
+        assert!(r.project.is_windows());
+        assert!(r.design_waits_for_the_user(&line) && !r.may_start_unconfirmed(&line));
+        r.project = here;
+        let mut undesigned = line.clone();
+        undesigned
+            .stages
+            .retain(|s| s.kind != crate::StageKind::Spec);
+        assert!(!r.design_waits_for_the_user(&undesigned));
+        let mut late = line.clone();
+        late.stages
+            .insert(0, crate::Stage::of(crate::StageKind::Build));
+        assert!(!r.design_waits_for_the_user(&late));
+        r.trust = Trust::Trusted;
+        assert!(!r.design_waits_for_the_user(&line), "nothing to approve");
+        r.trust = Trust::Untrusted;
+        r.kind = SourceKind::GithubIssues;
+        assert!(!r.design_waits_for_the_user(&line));
     }
 
     #[test]
