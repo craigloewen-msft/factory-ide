@@ -504,6 +504,167 @@ async fn auto_run_applies_to_new_orders_only_and_can_be_turned_off() {
     }
 }
 
+/// Triage's doubts about a typed request wait for the user, except in a
+/// project on auto run, where the request starts with nobody pressing anything.
+#[tokio::test]
+async fn auto_run_starts_a_typed_request_triage_has_doubts_about() {
+    let _gate = GLOBAL_KINGDOM.lock().await;
+    let floor = floor();
+    sources(&floor, "");
+    let order = |text: &str| intake::order(&CityId::new("c1"), text, &[]).unwrap().id;
+
+    let off = settled(&order("Fix the footer [[triage:unsure]]")).await;
+    assert!(
+        matches!(off.state, RequestState::NeedsYou { .. }),
+        "without auto run it waits: {:?}",
+        off.state
+    );
+
+    auto_run(true).await;
+    let mut held = Vec::new();
+    for text in [
+        "Fix the header [[triage:unsure]]",
+        "Fix the sidebar [[triage:large]]",
+        "Fix the login [[triage:risky]]",
+    ] {
+        let request = settled(&order(text)).await;
+        match request.state {
+            RequestState::Dispatched { item } => {
+                assert!(!request.confirmed, "nobody pressed Dispatch");
+                until(&item, "the end of its line", |i| i.state.is_settled()).await;
+            }
+            state => held.push(format!("{text}: {state:?}")),
+        }
+    }
+    assert!(
+        held.is_empty(),
+        "auto run is on, but triage still waits for the user:\n{}",
+        held.join("\n")
+    );
+}
+
+/// The order says what was passed over. A repeat of an order the request
+/// itself mentions is a doubt like any other; a sure one is still a duplicate.
+#[tokio::test]
+async fn auto_run_records_the_doubt_it_passed_and_still_files_sure_duplicates() {
+    let _gate = GLOBAL_KINGDOM.lock().await;
+    let floor = floor();
+    sources(&floor, "");
+    auto_run(true).await;
+    let c1 = CityId::new("c1");
+    let order = |text: &str| intake::order(&c1, text, &[]).unwrap().id;
+    let passed_note = |item: &WorkItemId| {
+        let item = engine::item(item).unwrap();
+        let note = item
+            .trail
+            .iter()
+            .find(|t| t.note.starts_with("Triage approved by auto run."));
+        note.map(|t| t.note.clone())
+    };
+
+    let unsure = settled(&order("Fix the header [[triage:unsure]]")).await;
+    let RequestState::Dispatched { item } = &unsure.state else {
+        panic!("{unsure:#?}");
+    };
+    let note = passed_note(item).expect("its log says triage was passed");
+    assert!(note.contains("only 55% sure"), "{note}");
+    until(item, "the end", |i| i.state.is_settled()).await;
+
+    let clear = settled(&order("Fix the search box")).await;
+    let RequestState::Dispatched { item } = &clear.state else {
+        panic!("{clear:#?}");
+    };
+    assert_eq!(passed_note(item), None, "triage had no doubt to pass");
+    until(item, "the end", |i| i.state.is_settled()).await;
+
+    // A common prefix gives the mock matching titles.
+    let prefix = "Please investigate the following problem in the browser test runner:";
+    let first = engine::create(&c1, &format!("{prefix} layout"), line()).unwrap();
+    let repeat = settled(&order(&format!("{prefix} layout again"))).await;
+    assert_eq!(
+        repeat.state,
+        RequestState::Duplicate {
+            of: first.id.to_string()
+        }
+    );
+    let mentions = settled(&order(&format!("{prefix} not what {} fixed", first.id))).await;
+    let RequestState::Dispatched { item } = &mentions.state else {
+        panic!("{mentions:#?}");
+    };
+    until(item, "the end", |i| i.state.is_settled()).await;
+    until(&first.id, "the end", |i| i.state.is_settled()).await;
+}
+
+#[tokio::test]
+async fn auto_run_leaves_strangers_and_out_of_scope_requests_to_the_user() {
+    let _gate = GLOBAL_KINGDOM.lock().await;
+    let floor = floor();
+    let gh = floor._dir.path().join("gh");
+    std::fs::create_dir_all(&gh).unwrap();
+    let _fake = FakeGh::install(&gh);
+    sources(
+        &floor,
+        "[[source]]\nname = \"Issues\"\nkind = \"github-issues\"\n",
+    );
+    let doubtful = issue(3, "Fix the link [[triage:unsure]]", "It is broken.");
+    std::fs::write(
+        gh.join("issues.json"),
+        serde_json::json!([doubtful]).to_string(),
+    )
+    .unwrap();
+    auto_run(true).await;
+
+    assert_eq!(intake::poll().await, Ok(1));
+    let stranger = settled(&requests()[0].id).await;
+    assert!(
+        matches!(&stranger.state, RequestState::NeedsYou { why } if why.contains("untrusted")),
+        "{stranger:#?}"
+    );
+    let text = "Sell the office [[triage:out-of-scope]] [[triage:unsure]]";
+    let out = intake::order(&CityId::new("c1"), text, &[]).unwrap().id;
+    let out = settled(&out).await;
+    assert!(
+        matches!(&out.state, RequestState::NeedsYou { why } if why.contains("would decline")),
+        "{out:#?}"
+    );
+    assert!(lock().unwrap().items.is_empty());
+}
+
+#[tokio::test]
+async fn turning_auto_run_off_before_a_request_starts_gives_it_back_to_the_user() {
+    let _gate = GLOBAL_KINGDOM.lock().await;
+    let floor = floor();
+    sources(&floor, "");
+    auto_run(true).await;
+    let c1 = CityId::new("c1");
+    let triaged = async |text: &str| {
+        let id = intake::order(&c1, text, &[]).unwrap().id;
+        intake::triage(&id).await;
+        assert_eq!(intake::request(&id).unwrap().state, RequestState::Ready);
+        id
+    };
+    let unsure = triaged("Fix the header [[triage:unsure]]").await;
+    let clear = triaged("Fix the search box").await;
+
+    auto_run(false).await;
+    engine::tick();
+    let r = intake::request(&unsure).unwrap();
+    assert_eq!(
+        r.state,
+        RequestState::NeedsYou {
+            why: "Triage is only 55% sure of its reading.".into()
+        }
+    );
+    let root = PathBuf::from(&lock().unwrap().root);
+    let saved = intake::load(&root, &[]);
+    assert!(saved.contains(&r), "and a restart finds it there");
+
+    let RequestState::Dispatched { item } = settled(&clear).await.state else {
+        panic!("a request with no doubts needs no auto run");
+    };
+    finish(&item).await;
+}
+
 #[tokio::test]
 async fn a_landing_with_pending_cleanup_is_recorded_once_with_a_warning() {
     let _gate = GLOBAL_KINGDOM.lock().await;

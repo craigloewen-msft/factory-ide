@@ -567,6 +567,10 @@ pub struct Request {
     pub triage: Option<TriageReport>,
     #[serde(default)]
     pub decisions: Vec<IntakeDecision>,
+    /// Why triage would have left it with the user, had its project not been
+    /// on auto run ([`decide_on_auto_run`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub passed_by_auto_run: Option<String>,
     /// The user has said it may be worked, untrusted or not.
     #[serde(default)]
     pub confirmed: bool,
@@ -807,6 +811,29 @@ fn untrusted() -> Decision {
     }
 }
 
+/// `held`, as it stands in a project on auto run. Triage's doubts do not hold a
+/// request there: how sure it is, how big or risky the work looks, or whether
+/// it might repeat something. What it would decline still waits for the user,
+/// and so does a stranger's text on a line that changes code.
+pub fn decide_on_auto_run(
+    held: Decision,
+    report: &TriageReport,
+    line: Option<&Pipeline>,
+    trust: Trust,
+    confirmed: bool,
+) -> Decision {
+    match (&held, line) {
+        (Decision::NeedsYou { .. }, Some(line)) if !report.declines() => {
+            if trust == Trust::Untrusted && !confirmed && line.builds() {
+                untrusted()
+            } else {
+                Decision::Dispatch
+            }
+        }
+        _ => held,
+    }
+}
+
 /// [`decide`] for a request to investigate a stop. How sure triage is, and how
 /// big or risky the work looks, do not hold it: no code changes until the user
 /// approves what the investigation proposes. A sure repeat is still joined to
@@ -906,6 +933,72 @@ mod tests {
             ..report()
         };
         assert!(needs_you(&decide(&out, Some(&bug), t, true)));
+    }
+
+    #[test]
+    fn auto_run_passes_triages_doubts_but_not_strangers_or_refusals() {
+        let bug = Pipeline::bug_fix();
+        let review = Pipeline::pr_review();
+        let on_auto_run = |r: &TriageReport, line: Option<&Pipeline>, trust, confirmed| {
+            let held = decide(r, line, trust, confirmed);
+            decide_on_auto_run(held, r, line, trust, confirmed)
+        };
+        let unsure = TriageReport {
+            confidence: 0.1,
+            ..report()
+        };
+        let doubtful = [
+            unsure.clone(),
+            TriageReport {
+                size: Size::XL,
+                ..report()
+            },
+            TriageReport {
+                risk: Risk::High,
+                ..report()
+            },
+            TriageReport {
+                duplicates: vec!["WO-4".into()],
+                ..unsure.clone()
+            },
+        ];
+        for r in &doubtful {
+            let on = |line, trust, confirmed| on_auto_run(r, Some(line), trust, confirmed);
+            assert!(needs_you(&decide(r, Some(&bug), Trust::Trusted, false)));
+            assert_eq!(on(&bug, Trust::Trusted, false), Decision::Dispatch);
+            assert_eq!(on(&bug, Trust::Untrusted, false), untrusted());
+            assert_eq!(on(&bug, Trust::Untrusted, true), Decision::Dispatch);
+            assert_eq!(on(&review, Trust::Untrusted, false), Decision::Dispatch);
+        }
+        assert_eq!(
+            on_auto_run(&report(), Some(&bug), Trust::Untrusted, false),
+            untrusted()
+        );
+
+        let sure = TriageReport {
+            duplicates: vec!["WO-4".into()],
+            ..report()
+        };
+        assert_eq!(
+            on_auto_run(&sure, Some(&bug), Trust::Trusted, false),
+            Decision::Duplicate { of: "WO-4".into() }
+        );
+        let out = TriageReport {
+            kind: "out-of-scope".into(),
+            ..unsure.clone()
+        };
+        assert!(needs_you(&on_auto_run(
+            &out,
+            Some(&bug),
+            Trust::Trusted,
+            false
+        )));
+        assert!(needs_you(&on_auto_run(
+            &unsure,
+            None,
+            Trust::Trusted,
+            false
+        )));
     }
 
     #[test]
@@ -1037,6 +1130,7 @@ mod tests {
             state: RequestState::Triaging,
             triage: None,
             decisions: Vec::new(),
+            passed_by_auto_run: None,
             confirmed: false,
             not_duplicate_of: Vec::new(),
             unread: false,
@@ -1121,6 +1215,7 @@ mod tests {
             state,
             triage: None,
             decisions: Vec::new(),
+            passed_by_auto_run: None,
             confirmed: false,
             not_duplicate_of: Vec::new(),
             unread: false,

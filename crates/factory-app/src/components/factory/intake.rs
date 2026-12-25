@@ -386,7 +386,8 @@ pub fn IntakePage() -> impl IntoView {
                     <p>
                         "Every request from every source, in one queue. Triage reads each one, \
                          sizes it, judges its risk and picks a line. A clear, small, trusted \
-                         request goes to its line on its own; anything doubtful waits here for you."
+                         request goes to its line on its own; anything doubtful waits here for you, \
+                         unless its project is on auto run."
                     </p>
                 </div>
                 <div class="actions">
@@ -1211,6 +1212,7 @@ mod tests {
             state,
             triage: None,
             decisions: Vec::new(),
+            passed_by_auto_run: None,
             confirmed: false,
             not_duplicate_of: Vec::new(),
             unread: false,

@@ -276,7 +276,8 @@ pub struct Pipeline {
     /// Most items of this line running at once.
     #[serde(default)]
     pub wip: Option<u32>,
-    /// The highest risk triage may dispatch to this line without the user.
+    /// The highest risk triage may dispatch to this line without the user,
+    /// except in a project on auto run ([`crate::intake::decide_on_auto_run`]).
     #[serde(default = "default_auto_dispatch")]
     pub auto_dispatch: crate::work::Risk,
     pub stages: Vec<Stage>,

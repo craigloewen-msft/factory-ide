@@ -5,7 +5,8 @@
 //! Lines are global settings, the same for every project: every edit is
 //! written to the user's own `~/.factory/lines/<id>.toml`, copied from the
 //! built-in line first if need be. The exception is auto run, chosen per
-//! project: new orders there pass the QC gates a line would stop them at.
+//! project: new requests there pass triage's doubts, and their orders the QC
+//! gates a line would stop them at.
 
 use crate::app::KingdomState;
 use crate::factory_api::LineCard;
@@ -125,7 +126,8 @@ fn policy_label(gate: GatePolicy, auto_run: bool) -> &'static str {
     }
 }
 
-/// Which projects' new orders pass Design QC and Ship QC without the user.
+/// Which projects' new requests pass triage, Design QC and Ship QC without
+/// the user.
 /// `on` is the page's copy of the choice, which the lines below read too.
 #[component]
 fn AutoRun(on: RwSignal<BTreeSet<CityId>>) -> impl IntoView {
@@ -146,10 +148,12 @@ fn AutoRun(on: RwSignal<BTreeSet<CityId>>) -> impl IntoView {
         <section class="default-models auto-run">
             <h2>"Auto run"</h2>
             <p class="sub">
-                "New orders in these projects are approved at Design QC and Ship QC without \
-                 you, and ship on their own. Existing orders, and anything tied to a pull \
-                 request, still wait for you. So does a fix proposed by an investigation of \
-                 a stopped order, at Design QC."
+                "New requests in these projects start even when triage has doubts, are \
+                 approved at Design QC and Ship QC without you, and ship on their own. \
+                 Requests and orders already waiting, and anything tied to a pull request, \
+                 still wait for you. So does a request from an untrusted source that would \
+                 change code, one triage would decline, and a fix proposed by an \
+                 investigation of a stopped order, at Design QC."
             </p>
             {move || match choices.get() {
                 None => view! { <p class="sub">"Reading the projects\u{2026}"</p> }.into_any(),

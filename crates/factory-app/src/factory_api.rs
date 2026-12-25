@@ -465,7 +465,8 @@ pub async fn auto_run_projects() -> Result<AutoRun, ServerFnError> {
     })
 }
 
-/// Whether new orders in `project` pass Design QC and Ship QC on their own.
+/// Whether new requests in `project` pass triage, Design QC and Ship QC on
+/// their own.
 #[server(SetAutoRun, "/api")]
 pub async fn set_auto_run(root: String, project: String, on: bool) -> Result<(), ServerFnError> {
     let k = crate::api::lock()?;

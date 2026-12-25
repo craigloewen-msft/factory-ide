@@ -801,7 +801,8 @@ fn auto_run_now(root: &std::path::Path, item: &WorkItem) -> bool {
     flow::auto_approvable(item) && on_auto_run(root, &item.project)
 }
 
-fn on_auto_run(root: &std::path::Path, project: &CityId) -> bool {
+/// Whether the user has `project` on auto run now.
+pub(super) fn on_auto_run(root: &std::path::Path, project: &CityId) -> bool {
     match crate::profile::auto_run_projects(root) {
         Ok(on) => on.contains(project),
         Err(e) => {

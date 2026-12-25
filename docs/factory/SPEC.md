@@ -16,7 +16,8 @@
 > screen. Orders created there afterwards are approved at Design QC and Ship QC
 > without him. Work tied to a pull request, and an issue Design advises
 > answering rather than fixing, still wait for him. So does the fix an
-> investigation of a stop proposes (§7), at Design QC.
+> investigation of a stop proposes (§7), at Design QC. Since WO-382 auto run also
+> passes triage's doubts (§4.2).
 
 ## 1. The pivot in one paragraph
 
@@ -143,6 +144,12 @@ It **auto-dispatches** only when *all* of the following hold:
 confidence ≥ 0.85, size ≤ M, risk ≤ the line's auto-dispatch ceiling, the
 and the source is trusted or the user has confirmed it. The size of the QC
 queue never holds work back (§6).
+
+In a project on auto run, low confidence, a large size, a high risk or a possible
+duplicate does not hold a request. A request triage declines, one it has no usable
+line for, and one from an untrusted source on a line that changes code still wait.
+If auto run is turned off before the request starts, its doubts hold it again.
+
 Otherwise the request waits in **Needs you** with a drafted action: dispatch,
 merge as a duplicate, decline with a drafted reply, or ask the reporter. When
 triage declines a request, citing the project charter, it drafts a reply but

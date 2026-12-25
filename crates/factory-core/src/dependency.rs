@@ -434,6 +434,7 @@ mod tests {
             state,
             triage: None,
             decisions: Vec::new(),
+            passed_by_auto_run: None,
             confirmed: false,
             not_duplicate_of: Vec::new(),
             unread: false,

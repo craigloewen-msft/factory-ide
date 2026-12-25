@@ -22,8 +22,8 @@ use crate::llm::{Brief, Budget, CityBrief, Reply, SystemPrompt};
 use crate::tools::runs_the_factory;
 use factory_core::dependency::{self, Dependency};
 use factory_core::intake::{
-    decide, decide_investigation, Decision, DispatchReceipt, Estimate, IntakeAction,
-    InvestigatedStop,
+    decide, decide_investigation, decide_on_auto_run, Decision, DispatchReceipt, Estimate,
+    IntakeAction, InvestigatedStop,
 };
 use factory_core::risk::{assess, RiskSignals};
 use factory_core::{
@@ -452,6 +452,7 @@ fn receive_locked(
         state: RequestState::Triaging,
         triage: None,
         decisions: Vec::new(),
+        passed_by_auto_run: None,
         confirmed: false,
         not_duplicate_of: Vec::new(),
         unread: false,
@@ -1134,6 +1135,7 @@ pub async fn fix_line(project: &CityId, pr: &External, title: &str, findings: &s
         state: RequestState::Triaging,
         triage: None,
         decisions: Vec::new(),
+        passed_by_auto_run: None,
         confirmed: true,
         trouble: None,
         received_at: None,
@@ -1689,7 +1691,7 @@ pub async fn triage(id: &RequestId) {
         if r.state != RequestState::Triaging {
             return Err("No longer triaging.".into());
         }
-        let (report, decision) = match outcome {
+        let (report, decision, passed) = match outcome {
             Ok(result) => result,
             Err(e) => {
                 r.trouble = Some(e);
@@ -1699,9 +1701,11 @@ pub async fn triage(id: &RequestId) {
                         why: "Triage failed. Review the provisional estimates before dispatch."
                             .into(),
                     },
+                    None,
                 )
             }
         };
+        r.passed_by_auto_run = passed;
         // Joining an investigation is routine: nothing for the user to read.
         r.unread = r.investigates.is_none() && matches!(decision, Decision::Duplicate { .. });
         r.state = match decision {
@@ -1748,7 +1752,11 @@ fn fallback(request: &Request, lines: &[Pipeline]) -> TriageReport {
     }
 }
 
-async fn assess_request(id: &RequestId) -> Result<(TriageReport, Decision), String> {
+/// What triage read and what to do about it, with the doubt that auto run
+/// passed over, if it did.
+type Assessment = (TriageReport, Decision, Option<String>);
+
+async fn assess_request(id: &RequestId) -> Result<Assessment, String> {
     let (request, project_name, _project_root, candidates) = {
         let k = lock().map_err(|e| e.to_string())?;
         let request = k
@@ -1855,10 +1863,26 @@ async fn assess_request(id: &RequestId) -> Result<(TriageReport, Decision), Stri
         let why = format!("The suggested line '{}' is unavailable for this request. Review the provisional route.", report.line);
         report.line = fallback(&request, &lines).line;
         report.model = "fallback".into();
-        return Ok((report, Decision::NeedsYou { why }));
+        return Ok((report, Decision::NeedsYou { why }, None));
     }
-    let decision = decide_request(&request, &report, take(&report.line));
-    Ok((report, decision))
+    let line = take(&report.line);
+    let held = decide_request(&request, &report, line);
+    // Asked after the model has answered, so a change made meanwhile counts.
+    let on_auto_run = {
+        let k = lock().map_err(|e| e.to_string())?;
+        engine::on_auto_run(Path::new(&k.root), &request.project)
+    };
+    // An investigation has a rule of its own, and no doubts to pass over.
+    if !on_auto_run || request.investigates.is_some() {
+        return Ok((report, held, None));
+    }
+    let doubt = match &held {
+        Decision::NeedsYou { why } => Some(why.clone()),
+        _ => None,
+    };
+    let decision = decide_on_auto_run(held, &report, line, request.trust, request.confirmed);
+    let passed = doubt.filter(|_| decision == Decision::Dispatch);
+    Ok((report, decision, passed))
 }
 
 fn decide_request(request: &Request, report: &TriageReport, line: Option<&Pipeline>) -> Decision {
@@ -2016,6 +2040,19 @@ fn dispatch(id: &RequestId, mode: Dispatch) -> Result<WorkItem, String> {
         .position(|r| &r.id == id)
         .ok_or("Request not found.")?;
     let mut request = k.requests[index].clone();
+    let automatic = matches!(mode, Dispatch::Automatic);
+    if automatic && request.state == RequestState::Ready {
+        // Auto run was turned off before it started, so the doubt counts again.
+        let root = Path::new(&k.root);
+        if request.passed_by_auto_run.is_some() && !engine::on_auto_run(root, &request.project) {
+            let why = request.passed_by_auto_run.take().unwrap_or_default();
+            request.state = RequestState::NeedsYou { why: why.clone() };
+            request.updated_at = Timestamp::now();
+            save(root, &request).map_err(|e| e.to_string())?;
+            k.requests[index] = request;
+            return Err(why);
+        }
+    }
     let overruled = matches!(request.state, RequestState::Duplicate { .. });
     let decision = match mode {
         Dispatch::Automatic if request.state == RequestState::Ready => {
@@ -2097,6 +2134,13 @@ fn dispatch(id: &RequestId, mode: Dispatch) -> Result<WorkItem, String> {
         item.fixes = request.fixes.clone();
         item.since = request.since.clone();
         item.depends_on = request.depends_on.clone();
+        if let Some(doubt) = request.passed_by_auto_run.as_ref().filter(|_| automatic) {
+            item.log(
+                item.created_at,
+                factory_core::work::TrailKind::Skipped,
+                format!("Triage approved by auto run. Without it, this would have waited: {doubt}"),
+            );
+        }
         // Text from a stranger steers this work: it gets a machine of its
         // own, with nothing of the user's it was not given.
         if untrusted_work {

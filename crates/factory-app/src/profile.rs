@@ -296,7 +296,7 @@ pub fn project_isolations(root: &Path) -> Result<Overrides, String> {
 
 type AutoRun = std::collections::BTreeSet<factory_core::CityId>;
 
-/// The projects whose new orders pass QC without the user. A broken file is
+/// The projects whose new requests pass triage and QC without the user. A broken file is
 /// an error, never "all of them", and is not overwritten on the next edit.
 pub fn auto_run_projects(root: &Path) -> Result<AutoRun, String> {
     project_choices(root, "auto-run.json")

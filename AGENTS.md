@@ -83,7 +83,7 @@ the factory adds):
 | blocked, start after, waits for | `Dependency`, `WorkItem::is_blocked`, `factory/dependencies.rs` |
 | a lease, waiting behind someone | `LeaseBook`, `Leased`, `factory/leases.rs` |
 | a QC gate that stops every item, or none | `GatePolicy::Always` / `Never` |
-| auto run | `WorkItem::auto_run`, `flow::auto_approvable`, `Event::AutoApproved` |
+| auto run | `WorkItem::auto_run`, `flow::auto_approvable`, `Event::AutoApproved`, `intake::decide_on_auto_run` |
 | why this needs you | `gate::review_reasons`, `ReviewReason` |
 | an escape, the shipped ledger | `WatchOutcome::Escaped`, `factory/watch.rs`, `LedgerPage` |
 | the metrics screen | `insights::compute`, `MetricsPage` |
