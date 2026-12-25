@@ -234,6 +234,7 @@ pub fn stage_prompt(
     if let Some(note) = &item.rework {
         out.push_str(&format!("\n\nThis was sent back to you:\n{note}"));
     }
+    out.push_str(&super::dependencies::brief(item));
     if s.kind == factory_core::StageKind::Reproduce && !item.waives(factory_core::stop::WAIVE_REPRO)
     {
         out.push_str(
@@ -313,6 +314,8 @@ fn is_stage_prompt(item: &WorkItemId, body: &str) -> bool {
 ///   model's words replayed to this one as its own is what tripped the
 ///   gateway's safety filter on every retry of WO-164, and the report is what
 ///   that stage was for.
+/// - **An earlier attempt that ended to wait for a fix**: as one that reported.
+///   It was going well, and the next attempt carries on from it.
 /// - **An earlier attempt that never reported**: only the user's own words.
 ///   Whatever it held -- a filtered reply, a loop, a run out of rounds -- is
 ///   what the next attempt is retrying, and resending it is how three retries
@@ -344,7 +347,13 @@ pub fn briefed(turns: Vec<Turn>, item: &WorkItemId, model: &str) -> Vec<Turn> {
                 Turn::Message(_) => None,
             })
         };
-        let reported = calls().any(accepted_report);
+        let ended = |c: &ToolCall| {
+            accepted_report(c)
+                || c.outcome
+                    .as_ref()
+                    .is_some_and(|o| crate::tools::file_factory_request::ended_the_turn(&c.tool, o))
+        };
+        let reported = calls().any(ended);
         let own = calls().all(|c| c.model.as_deref().is_none_or(|m| m == model));
         if reported && own {
             out.extend_from_slice(attempt);
@@ -356,7 +365,7 @@ pub fn briefed(turns: Vec<Turn>, item: &WorkItemId, model: &str) -> Vec<Turn> {
                 Turn::Message(m) if m.speaker == Speaker::User && (i > 0 || reported) => {
                     out.push(turn.clone())
                 }
-                Turn::Tool(c) if reported && accepted_report(c) => {
+                Turn::Tool(c) if reported && ended(c) => {
                     let mut report = c.clone();
                     report.narration = None;
                     report.reasoning = None;
@@ -421,14 +430,19 @@ pub async fn run_stage(id: &WorkItemId, stage: usize, attempt: u32) -> Result<()
             prompt.push_str(
                 "\n\nIf the request asks for bugs or follow-up work in this project to be filed, \
                  file each with file_request, not as a GitHub issue, unless it asks for GitHub. \
-                 Do not file what it did not ask for.",
+                 Do not file what it did not ask for, with one exception: if this stage cannot be \
+                 finished until a separate bug in this project is fixed, and fixing it is not part \
+                 of this request, file that bug with wait_for_fix as true. This work order is then \
+                 held until the fix has shipped.",
             );
         }
         if may_file {
             prompt.push_str(
                 "\n\nIf the factory itself gets in your way -- a fault or a missing feature in \
                  its tools, workspace, networking or stages, not in this project -- file it with \
-                 file_factory_request, then carry on.",
+                 file_factory_request, then carry on. Only if this stage cannot be finished \
+                 without the fix, pass wait_for_fix as true: this work order is then held until \
+                 the fix is running.",
             );
         }
         update(&mut kingdom, &run, |p| {
@@ -445,6 +459,8 @@ pub async fn run_stage(id: &WorkItemId, stage: usize, attempt: u32) -> Result<()
             model_override.unwrap_or_else(|| plan.choice()),
         )
     };
+
+    super::dependencies::told(id);
 
     // Spawned so a panic inside the turn is caught here rather than taking
     // the engine's task down with it; see `api::draft_plan`.

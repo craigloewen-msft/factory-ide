@@ -66,12 +66,27 @@ pub async fn list_lines(project: String) -> Result<Vec<Pipeline>, ServerFnError>
     Ok(lines)
 }
 
-/// Puts a request on a line. `line` defaults to the bug-fix line.
+/// The "Start after" choice as a list: empty when nothing was picked.
+#[cfg(feature = "ssr")]
+fn chosen(after: Option<String>) -> Vec<String> {
+    after.into_iter().filter(|a| !a.trim().is_empty()).collect()
+}
+
+/// What the work order or request `id` waits for from now on. Empty: nothing,
+/// so a blocked order goes on.
+#[server(name = SetDependencies, prefix = "/api", input = server_fn::codec::Json)]
+pub async fn set_dependencies(id: String, after: Vec<String>) -> Result<(), ServerFnError> {
+    crate::factory::dependencies::set(&id, &after).map_err(fail)
+}
+
+/// Puts a request on a line. `line` defaults to the bug-fix line; `after` is
+/// what must finish before it starts.
 #[server(CreateWorkItem, "/api")]
 pub async fn create_work_item(
     project: String,
     request: String,
     line: Option<String>,
+    after: Option<String>,
 ) -> Result<WorkItem, ServerFnError> {
     let project = factory_core::CityId::new(project);
     project_root(&project)?;
@@ -91,7 +106,7 @@ pub async fn create_work_item(
             line.name
         )));
     }
-    crate::factory::engine::create(&project, &request, line).map_err(fail)
+    crate::factory::engine::create_after(&project, &request, line, &chosen(after)).map_err(fail)
 }
 
 /// The user's judgement on an item waiting at QC.
@@ -655,12 +670,17 @@ pub async fn take_in_issues(project: String) -> Result<(), ServerFnError> {
         .map_err(fail)
 }
 
-/// An order for triage to route: the user's words, no line chosen.
+/// An order for triage to route: the user's words, no line chosen. `after` is
+/// what must finish before it starts.
 #[server(SubmitRequest, "/api")]
-pub async fn submit_request(project: String, text: String) -> Result<Request, ServerFnError> {
+pub async fn submit_request(
+    project: String,
+    text: String,
+    after: Option<String>,
+) -> Result<Request, ServerFnError> {
     let project = factory_core::CityId::new(project);
     project_root(&project)?;
-    crate::factory::intake::order(&project, &text).map_err(fail)
+    crate::factory::intake::order(&project, &text, &chosen(after)).map_err(fail)
 }
 
 /// Dispatch also confirms that an untrusted request may be worked.

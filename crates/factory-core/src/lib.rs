@@ -11,6 +11,7 @@
 //! translation is the naming table in `AGENTS.md` at the repository root.
 
 pub mod charter;
+pub mod dependency;
 pub mod discussion;
 pub mod feedback;
 pub mod flow;
@@ -40,6 +41,7 @@ pub mod stop;
 pub mod sync;
 pub mod work;
 
+pub use dependency::{Dependency, DependencyEnd};
 pub use discussion::{
     discussion_brief, Discussion, DiscussionDelta, ReviewThread, SubmittedReview, ThreadComment,
 };

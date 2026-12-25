@@ -19,6 +19,7 @@ mod qc;
 mod queue;
 mod shell;
 mod update;
+mod waits;
 
 pub use andon::AndonPage;
 pub(crate) use badges::{badge_for, rail_clock, since};

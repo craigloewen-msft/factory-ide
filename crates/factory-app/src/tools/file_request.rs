@@ -2,10 +2,11 @@
 //! intake rather than through a GitHub issue that no source may be reading.
 //!
 //! `factory::intake::file_on_own_project` decides whether this run may file;
-//! triage takes the request from there like any other. Offered only to a run
-//! that could file -- see `turn::converse`.
+//! triage takes the request from there like any other. As with
+//! `file_factory_request`, `wait_for_fix` ends the turn and holds the work order.
+//! Offered only to a run that could file -- see `turn::converse`.
 
-use super::file_factory_request::read;
+use super::file_factory_request::{filed as answer, read};
 use super::{Refusal, Sandbox, Tool};
 use factory_core::ToolOutcome;
 use serde_json::{json, Value};
@@ -25,9 +26,15 @@ impl Tool for FileRequest {
          straight to the factory's intake, where it is triaged and becomes a work order of its \
          own. Use it when the request you were given asks for problems to be filed, instead of \
          opening a GitHub issue, unless it asks for GitHub. Do not file what you were not asked \
-         to: mention that in your report. File each problem once, on its own.\n\n\
+         to, except as below: mention that in your report. File each problem once, on its own.\n\n\
          It will not be worked on during your stage. Carry on afterwards, and name what you \
          filed in your report.\n\n\
+         Set `wait_for_fix` to true only when this stage cannot be finished until that bug is \
+         fixed, and fixing it is not part of your request. You may file such a bug without being \
+         asked. Your turn then ends, and this work order is held until the fix has shipped, which \
+         can take hours. The same stage then starts again with your work so far, and is told \
+         which commit to merge in. Do that instead of reporting `blocked`, which waits for a \
+         person.\n\n\
          The title may become a public commit message. Never put a secret in any field."
             .into()
     }
@@ -41,6 +48,11 @@ impl Tool for FileRequest {
                 "what_happened": text("What happens now, and how to make it happen."),
                 "needed": text("What should happen instead."),
                 "evidence": text("The command or code, and the exact error or output."),
+                "wait_for_fix": {
+                    "type": "boolean",
+                    "description": "Hold this work order until the fix has shipped. Ends your \
+                                    turn. Default false.",
+                },
             },
             "required": ["title", "what_happened", "needed", "evidence"]
         })
@@ -52,10 +64,12 @@ impl Tool for FileRequest {
                 .map_err(Refusal::Refused)
         });
         match filed {
-            Ok(id) => ToolOutcome::done(format!(
-                "Filed as {}. Carry on with your work; it is worked on separately.",
-                id.as_str()
-            )),
+            Ok(id) => answer(
+                &id,
+                &input,
+                shop,
+                "Carry on with your work; it is worked on separately.",
+            ),
             Err(refusal) => refusal.into(),
         }
     }

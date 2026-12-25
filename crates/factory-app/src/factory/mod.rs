@@ -5,11 +5,13 @@
 //! somewhere to keep items ([`store`]), the lines they run on ([`lines`]),
 //! the agent runs that do a stage's work ([`runs`]), the deterministic
 //! stations ([`executors`], [`ship`]), the leases that keep items from
-//! colliding over what they share ([`leases`]) and the loop that drives them
+//! colliding over what they share ([`leases`]), the work they wait for
+//! ([`dependencies`]) and the loop that drives them
 //! all ([`engine`]). After shipping, [`watch`] looks for escapes, and
 //! [`kaizen`] files and applies what the retro proposes.
 
 pub(crate) mod console;
+pub mod dependencies;
 pub mod engine;
 pub mod executors;
 pub mod intake;

@@ -80,6 +80,7 @@ the factory adds):
 | the plant (the screen) | `PlantStatus`, `components/factory/plant.rs` |
 | shared resources (the screen) | `SharedResource`, `ResourceInventory`, `wells.rs` |
 | the andon, a stop, a remedy | `ItemState::Stopped`, `StopKind`, `Remedy`, `stop.rs` |
+| blocked, start after, waits for | `Dependency`, `WorkItem::is_blocked`, `factory/dependencies.rs` |
 | a lease, waiting behind someone | `LeaseBook`, `Leased`, `factory/leases.rs` |
 | a QC gate that stops every item, or none | `GatePolicy::Always` / `Never` |
 | auto run | `WorkItem::auto_run`, `flow::auto_approvable`, `Event::AutoApproved` |

@@ -20,6 +20,7 @@ use crate::api::lock;
 use crate::github;
 use crate::llm::{Brief, Budget, CityBrief, Reply, SystemPrompt};
 use crate::tools::runs_the_factory;
+use factory_core::dependency::{self, Dependency};
 use factory_core::intake::{
     decide, decide_investigation, Decision, DispatchReceipt, Estimate, IntakeAction,
     InvestigatedStop,
@@ -390,6 +391,8 @@ pub struct Arrival {
     pub filed_by: Option<WorkItemId>,
     /// The stop it asks about, for an investigation.
     pub investigates: Option<InvestigatedStop>,
+    /// What must finish before the order it becomes starts.
+    pub depends_on: Vec<Dependency>,
 }
 
 /// Records a new request for triage. `None` when it is already recorded --
@@ -445,6 +448,7 @@ fn receive_locked(
         since: arrival.since,
         filed_by: arrival.filed_by,
         investigates: arrival.investigates,
+        depends_on: arrival.depends_on,
         state: RequestState::Triaging,
         triage: None,
         decisions: Vec::new(),
@@ -583,6 +587,7 @@ fn file_on(
                 since: None,
                 filed_by: Some(item.id.clone()),
                 investigates: None,
+                depends_on: Vec::new(),
             },
         )?
         .ok_or("That request is already recorded.")?;
@@ -697,6 +702,7 @@ pub(super) fn investigate(item: &WorkItem) -> Result<Option<RequestId>, String> 
                 fixes: None,
                 since: None,
                 filed_by: None,
+                depends_on: Vec::new(),
                 investigates: Some(InvestigatedStop {
                     item: item.id.clone(),
                     kind: *kind,
@@ -821,7 +827,7 @@ fn reads_a_strangers_text(item: &WorkItem, requests: &[Request]) -> bool {
 
 /// When this server started looking after the factory: what shipped since is
 /// not in the running binary.
-fn running_since() -> Option<Timestamp> {
+pub(super) fn running_since() -> Option<Timestamp> {
     static SINCE: OnceLock<Option<Timestamp>> = OnceLock::new();
     *SINCE.get_or_init(Timestamp::now)
 }
@@ -855,9 +861,12 @@ fn request_may_be_repeated(earlier: &Request, request: &Request) -> bool {
 }
 
 /// An order typed into the factory with no line chosen: triage picks one.
-pub fn order(project: &CityId, text: &str) -> Result<Request, String> {
+/// `after` names what must finish before it starts.
+pub fn order(project: &CityId, text: &str, after: &[String]) -> Result<Request, String> {
     let text = text.trim();
-    receive(Arrival {
+    let mut k = lock().map_err(|e| e.to_string())?;
+    let depends_on = dependency::choose("", &[], after, &k.items, &k.requests)?;
+    let arrival = Arrival {
         project: project.clone(),
         source: "Manual".into(),
         kind: SourceKind::Manual,
@@ -872,8 +881,12 @@ pub fn order(project: &CityId, text: &str) -> Result<Request, String> {
         since: None,
         filed_by: None,
         investigates: None,
-    })?
-    .ok_or_else(|| "That order is already recorded.".to_string())
+        depends_on,
+    };
+    let request = receive_locked(&mut k, arrival)?;
+    drop(k);
+    engine::nudge();
+    request.ok_or_else(|| "That order is already recorded.".to_string())
 }
 
 /// The user asked, from the Pull requests screen, for pull request `number`
@@ -948,6 +961,7 @@ pub async fn review_pull_request(project: &CityId, number: u64) -> Result<WorkIt
         since,
         filed_by: None,
         investigates: None,
+        depends_on: Vec::new(),
     })?
     .ok_or("That pull request is already taken in; see Intake.")?;
     dispatch(&received.id, Dispatch::DirectReview)
@@ -1116,6 +1130,7 @@ pub async fn fix_line(project: &CityId, pr: &External, title: &str, findings: &s
         since: None,
         filed_by: None,
         investigates: None,
+        depends_on: Vec::new(),
         state: RequestState::Triaging,
         triage: None,
         decisions: Vec::new(),
@@ -1527,6 +1542,7 @@ fn apply_sync(
             since,
             filed_by: None,
             investigates: None,
+            depends_on: Vec::new(),
         })
         .map(|r| r.is_some())
     };
@@ -1755,6 +1771,14 @@ async fn assess_request(id: &RequestId) -> Result<(TriageReport, Decision), Stri
         } else {
             running_since()
         };
+        // What it waits for is related work, not the same work. Nor is an order
+        // that waits for it: as a repeat, each would wait for the other.
+        let awaited = dependency::named(&request.depends_on, &k.items, &k.requests);
+        let waits_for_it = |i: &WorkItem| {
+            i.depends_on
+                .iter()
+                .any(|d| d.is_open() && d.on == request.id.as_str())
+        };
         let candidates: Vec<(String, String)> = k
             .requests
             .iter()
@@ -1769,7 +1793,11 @@ async fn assess_request(id: &RequestId) -> Result<(TriageReport, Decision), Stri
             .chain(
                 k.items
                     .iter()
-                    .filter(|i| i.project == request.project && may_be_repeated(i, &request, since))
+                    .filter(|i| {
+                        i.project == request.project
+                            && may_be_repeated(i, &request, since)
+                            && !waits_for_it(i)
+                    })
                     .map(|i| (i.id.to_string(), i.title.clone())),
             )
             // The user has said it is not these, and the item whose stop is
@@ -1777,6 +1805,7 @@ async fn assess_request(id: &RequestId) -> Result<(TriageReport, Decision), Stri
             .filter(|(id, _)| {
                 !request.not_duplicate_of.contains(id)
                     && stopped.is_none_or(|item| item.as_str() != id)
+                    && !awaited.contains(id)
             })
             .collect();
         (
@@ -2067,6 +2096,7 @@ fn dispatch(id: &RequestId, mode: Dispatch) -> Result<WorkItem, String> {
         item.external = request.external.clone();
         item.fixes = request.fixes.clone();
         item.since = request.since.clone();
+        item.depends_on = request.depends_on.clone();
         // Text from a stranger steers this work: it gets a machine of its
         // own, with nothing of the user's it was not given.
         if untrusted_work {
@@ -2243,8 +2273,15 @@ pub(crate) fn may_restart(
 /// only while its pull request is still open.
 pub async fn restart(id: &RequestId) -> Result<Request, String> {
     let r = request(id).ok_or_else(|| format!("{} is not in this factory.", id.as_str()))?;
+    let mut depends_on = r.depends_on.clone();
     if let RequestState::Dispatched { item } = &r.state {
         let found = engine::item(item);
+        // What the user has the order waiting for now, not when it was filed.
+        // A fix its agent asked for is not carried: a new agent may not need it.
+        if let Some(i) = &found {
+            depends_on = i.depends_on.clone();
+            depends_on.retain(|d| d.is_open() && !d.by_agent);
+        }
         let pr_open = match &found {
             Some(i) if i.state.is_settled() => {
                 match (i.pull_request_number(), engine::project_root(&i.project)) {
@@ -2262,7 +2299,7 @@ pub async fn restart(id: &RequestId) -> Result<Request, String> {
             engine::apply(
                 item,
                 factory_core::flow::Event::Verdict(factory_core::Verdict::Scrap {
-                    reason: "Restarted from intake".into(),
+                    reason: dependency::RESTARTED.into(),
                 }),
             )?;
         }
@@ -2277,6 +2314,7 @@ pub async fn restart(id: &RequestId) -> Result<Request, String> {
         r.triage = None;
         r.trouble = None;
         r.confirmed = false;
+        r.depends_on = depends_on;
         Ok(())
     })?;
     engine::nudge();
@@ -2322,6 +2360,26 @@ pub fn overrule_duplicate(id: &RequestId) -> Result<Request, String> {
     })?;
     engine::nudge();
     Ok(r)
+}
+
+/// The user picks what a request's order will wait for. Like [`edit`], it leaves
+/// `updated_at` alone: a new one would discard his unsubmitted edits on the page.
+pub(super) fn set_dependencies(id: &RequestId, wanted: &[String]) -> Result<(), String> {
+    let mut k = lock().map_err(|e| e.to_string())?;
+    let index = k
+        .requests
+        .iter()
+        .position(|r| &r.id == id)
+        .ok_or_else(|| format!("{id} is not in this factory."))?;
+    let mut next = k.requests[index].clone();
+    if !super::dependencies::still_changeable(&next.state) {
+        return Err(format!("{id} is no longer waiting in intake."));
+    }
+    next.depends_on =
+        dependency::choose(id.as_str(), &next.depends_on, wanted, &k.items, &k.requests)?;
+    save(Path::new(&k.root), &next).map_err(|e| format!("Could not record {id}: {e}"))?;
+    k.requests[index] = next;
+    Ok(())
 }
 
 /// Sends a request back through triage.

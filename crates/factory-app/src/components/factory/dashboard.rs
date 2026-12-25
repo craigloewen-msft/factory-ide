@@ -48,7 +48,7 @@ fn tone(key: &str) -> &'static str {
     match key {
         "accepted" | "verified" | "shipped" => "green",
         "changes" | "rework" | "watching" => "amber",
-        "waiting" | "you" | "queued" | "stopped" | "quiet" => "amber",
+        "waiting" | "you" | "queued" | "blocked" | "stopped" | "quiet" => "amber",
         "fix" | "done" | "cost" | "working" => "blue",
         "closed" | "floor" => "violet",
         "scrapped" | "escaped" => "red",

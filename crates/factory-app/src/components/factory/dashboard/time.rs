@@ -92,7 +92,7 @@ fn split(t: &TimeSpent) -> impl IntoView {
     view! {<div class="time-split">
         <div class="time-key small">{key}</div>
         <div class="stack" aria-hidden="true">{bars}</div>
-        <div class="tiny muted">{format!("Working: an agent or station was active. Waiting: on you, in the queue, stopped, or quiet for over {} minutes.", QUIET_MS / 60_000)}</div>
+        <div class="tiny muted">{format!("Working: an agent or station was active. Waiting: on you, in the queue, behind other work, stopped, or quiet for over {} minutes.", QUIET_MS / 60_000)}</div>
         {unlogged}
     </div>}
 }

@@ -129,6 +129,7 @@ web-sys = { version = "0.3", features = [
     "HtmlDialogElement",
     "HtmlElement",
     "HtmlImageElement",
+    "HtmlSelectElement",
     "HtmlTextAreaElement",
     "Location",
     "MessageEvent",

@@ -6,8 +6,8 @@
 //! show on a freshly seeded proving ground rather than an empty page.
 //!
 //! Every item here is *settled or parked*: waiting for the user, stopped,
-//! shipped, done or scrapped. Nothing is seeded Running or Queued, because
-//! the engine would pick those up the moment the server starts and the
+//! shipped, done, scrapped or blocked behind one of those. Nothing is seeded
+//! Running or ready to start, because the engine would pick those up the moment the server starts and the
 //! floor would no longer look like this file says. Work in motion comes from
 //! the user's press: approve a proposal or apply a remedy to a stop, and the
 //! engine opens a run and the mock model carries it down the line.
@@ -606,6 +606,55 @@ pub fn catalogue(cities: &[City], _plans: &[Plan]) -> Vec<WorkItem> {
         .done(),
     );
 
+    // Its twin, WO-181, was scrapped: told on the same kind of project, so the
+    // two are always on the floor together.
+    let line = Pipeline::feature();
+    let spec = nth(&line, StageKind::Spec, 0);
+    let mut s = Story::new(
+        184,
+        c(Want::Node),
+        line,
+        "Show a countdown when login is rate-limited",
+        "Countdown on a rate-limited login",
+        9.5,
+    )
+    .walk_to(spec);
+    s.item.depends_on = vec![crate::Dependency {
+        ended: Some(crate::DependencyEnd::Lost {
+            why: "WO-181 was scrapped: A duplicate of WO-160.".into(),
+        }),
+        ..crate::Dependency::on("WO-181")
+    }];
+    items.push(
+        s.stop(
+            StopKind::DependencyLost,
+            "It was waiting for work that will not finish. WO-181 was scrapped: A duplicate of \
+             WO-160.",
+        )
+        .done(),
+    );
+
+    // ---- Blocked behind another order ---------------------------------------
+
+    let line = Pipeline::feature();
+    let spec = nth(&line, StageKind::Spec, 0);
+    let mut s = Story::new(
+        183,
+        c(Want::Node),
+        line,
+        "Email customers a corrected copy of any invoice whose date was wrong",
+        "Resend invoices with a wrong date",
+        20.0,
+    )
+    .walk_to(spec);
+    s.item.depends_on = vec![crate::Dependency {
+        note: "WO-151, needs you at QC".into(),
+        ..crate::Dependency::on("WO-151")
+    }];
+    let at = s.tick(0.1);
+    crate::dependency::mark(&mut s.item, at);
+    items.push(s.done());
+
     // ---- Shipped ----------------------------------------------------------
 
     let watching = |h: f64| WatchOutcome::Watching { until: ago(-h) };
@@ -881,10 +930,10 @@ mod tests {
                 };
                 story_fits(item, city);
                 // Nothing the engine would pick up the moment the server starts.
-                assert!(!matches!(
-                    item.state,
-                    ItemState::Running | ItemState::Queued
-                ));
+                assert!(item.state != ItemState::Running && !crate::flow::wants_slot(item));
+                for d in &item.depends_on {
+                    assert!(items.iter().any(|i| i.id.as_str() == d.on), "{}", item.id);
+                }
                 assert!(item.pending_effect.is_none());
                 assert!(item.stage <= item.line.stages.len());
                 if item.stop_kind().is_some() {

@@ -6,6 +6,7 @@
 
 use super::badges::{rail_clock, since};
 use super::project_href;
+use super::waits::Waits;
 use crate::app::KingdomState;
 use factory_core::intake::Estimate;
 use factory_core::{
@@ -777,6 +778,7 @@ fn RequestDetail(request: Request, draft: RwSignal<Option<Estimate>>) -> impl In
                 .is_some_and(|t| !t.duplicates.is_empty()));
     let open =
         (request.state.is_open() && request.state != RequestState::Triaging) || held_as_repeat;
+    let may_wait = request.state.is_open() || held_as_repeat;
     let why = match &request.state {
         RequestState::NeedsYou { why } => Some(why.clone()),
         RequestState::Declined { reason } => Some(format!("Declined: {reason}")),
@@ -883,6 +885,7 @@ fn RequestDetail(request: Request, draft: RwSignal<Option<Estimate>>) -> impl In
                     {format!("Dispatched: {} risk · size {} · {}", applied.risk.label(), applied.size.label(), applied.line)}
                 </div>
             })}
+            {may_wait.then(|| view! { <Waits id=id.get_value()/> })}
             <Show when=move || open>
                 <div class="estimate-fields row wrap">
                     <label class:edited=move || selected.get().map(|e| e.risk) != original.get_value().map(|e| e.risk)>
@@ -1025,11 +1028,13 @@ fn RequestDetail(request: Request, draft: RwSignal<Option<Estimate>>) -> impl In
     }
 }
 
-/// The request `id` as the page shows it open. It leaves `unread` out, so
-/// that marking it read is not a change that discards unsubmitted edits.
+/// The request `id` as the page shows it open. It leaves out `unread` and what
+/// it waits for, which `Waits` reads for itself, so that marking it read or
+/// changing a wait is not a change that discards unsubmitted edits.
 fn opened(requests: &[Request], id: &RequestId) -> Option<Request> {
     let mut request = requests.iter().find(|r| &r.id == id)?.clone();
     request.unread = false;
+    request.depends_on.clear();
     Some(request)
 }
 
@@ -1202,6 +1207,7 @@ mod tests {
             since: None,
             filed_by: None,
             investigates: None,
+            depends_on: Vec::new(),
             state,
             triage: None,
             decisions: Vec::new(),
@@ -1270,6 +1276,15 @@ mod tests {
         let before = opened(std::slice::from_ref(&r), &r.id);
         assert!(before.is_some());
         r.unread = false;
+        assert_eq!(before, opened(std::slice::from_ref(&r), &r.id));
+    }
+
+    #[test]
+    fn changing_what_the_open_request_waits_for_does_not_change_it() {
+        let mut r = request(RequestState::NeedsYou { why: "w".into() });
+        let before = opened(std::slice::from_ref(&r), &r.id);
+        assert!(before.is_some());
+        r.depends_on = vec![factory_core::Dependency::on("WO-2")];
         assert_eq!(before, opened(std::slice::from_ref(&r), &r.id));
     }
 

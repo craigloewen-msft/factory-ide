@@ -705,6 +705,8 @@ impl MockModel {
 /// - `[[scenario:factory-request]]` -- files a request about the factory first,
 ///   where the run is offered the tool.
 /// - `[[scenario:file-request]]` -- the same, about the project it works on.
+/// - `[[scenario:factory-wait]]`, `[[scenario:file-wait]]` -- each of those, once,
+///   and waits for the fix.
 ///
 /// An investigation of a stopped order reads `[[finding:NAME]]` out of that
 /// order's request, which its own quotes: `fix` (the default), `outside`,
@@ -780,6 +782,11 @@ fn managed_reply(brief: &Brief, prompt: &str) -> Reply {
         }]))
     };
 
+    let waited = brief.turns.iter().any(|t| {
+        matches!(t, Turn::Tool(c) if c.outcome.as_ref()
+            .is_some_and(|o| file_factory_request::ended_the_turn(&c.tool, o)))
+    });
+
     match marker.as_str() {
         "report-blocked" => {
             return report(
@@ -816,12 +823,13 @@ fn managed_reply(brief: &Brief, prompt: &str) -> Reply {
                 }),
             }]));
         }
-        "factory-request"
+        "factory-request" | "factory-wait"
             if brief
                 .tools
                 .iter()
                 .any(|t| t.name == file_factory_request::NAME)
-                && !since.iter().any(|d| d.tool == file_factory_request::NAME) =>
+                && !since.iter().any(|d| d.tool == file_factory_request::NAME)
+                && !waited =>
         {
             return Reply::Acts(Acts::plain(vec![Act {
                 id: "mock-factory-request".to_string(),
@@ -831,12 +839,14 @@ fn managed_reply(brief: &Brief, prompt: &str) -> Reply {
                     "what_happened": "I waited on a background command and its handle was gone.",
                     "needed": "The handle should survive a restart, or the call should say why not.",
                     "evidence": "bash op=wait: no such handle",
+                    "wait_for_fix": marker == "factory-wait",
                 }),
             }]));
         }
-        "file-request"
+        "file-request" | "file-wait"
             if brief.tools.iter().any(|t| t.name == file_request::NAME)
-                && !since.iter().any(|d| d.tool == file_request::NAME) =>
+                && !since.iter().any(|d| d.tool == file_request::NAME)
+                && !waited =>
         {
             return Reply::Acts(Acts::plain(vec![Act {
                 id: "mock-file-request".to_string(),
@@ -846,6 +856,7 @@ fn managed_reply(brief: &Brief, prompt: &str) -> Reply {
                     "what_happened": "I ran the tests and none were found, yet it passed.",
                     "needed": "It should run the tests, or fail when there are none.",
                     "evidence": "test result: ok. 0 passed; 0 failed",
+                    "wait_for_fix": marker == "file-wait",
                 }),
             }]));
         }

@@ -10,6 +10,7 @@ use super::items::{
     check_tally, history, now_doing, outcome_of, pill_of, short_duration, ticking_clock,
     whereabouts, Stepper,
 };
+use super::waits::Waits;
 use crate::app::KingdomState;
 use crate::components::conversation::ConversationOf;
 use crate::components::terminal_view::TerminalView;
@@ -64,7 +65,7 @@ fn ItemPage(id: Memo<String>) -> impl IntoView {
 
     let head = move || {
         item.get().map(|i| {
-            let (label, tint) = pill_of(&i.state);
+            let (label, tint) = pill_of(&i);
             let city = state
                 .kingdom
                 .with(|k| k.city(&i.project).map(|c| c.name.clone()))
@@ -220,6 +221,15 @@ fn ItemActions(item: Memo<Option<WorkItem>>) -> impl IntoView {
     let state = expect_context::<KingdomState>();
     let id = move || item.with(|i| i.as_ref().map(|i| i.id.to_string()).unwrap_or_default());
 
+    // Its own memo, so a new state does not close the picker.
+    let waits_id = Memo::new(move |_| {
+        item.with(|i| {
+            i.as_ref()
+                .filter(|i| !i.state.is_settled())
+                .map(|i| i.id.to_string())
+        })
+    });
+
     let stop = Action::new(move |id: &String| {
         let id = id.clone();
         async move {
@@ -243,6 +253,7 @@ fn ItemActions(item: Memo<Option<WorkItem>>) -> impl IntoView {
                 ItemState::Waiting(g) if g.before => ("callout blue", "Waiting for your go-ahead"),
                 ItemState::Waiting(_) => ("callout blue", "Waiting for your judgement"),
                 ItemState::Stopped { .. } => ("callout red", "Stopped"),
+                _ if i.is_blocked() => ("callout", "Blocked"),
                 ItemState::Running | ItemState::Queued => ("callout green", "On the line"),
                 ItemState::Shipped { .. } | ItemState::Done { .. } => ("callout green", "Finished"),
                 ItemState::Scrapped { .. } => ("callout", "Scrapped"),
@@ -313,6 +324,7 @@ fn ItemActions(item: Memo<Option<WorkItem>>) -> impl IntoView {
     view! {
         <div class="item-actions">
             {callout}
+            {move || waits_id.get().map(|id| view! { <Waits id=id/> })}
             {move || state.error.get().map(|e| view! { <div class="callout red small">{e}</div> })}
         </div>
     }

@@ -183,7 +183,7 @@ fn Lane(
                                     (at, i)
                                 }).collect::<Vec<_>>()
                             }
-                            key=|(n, i)| format!("{n:?}|{}|{}|{}", i.id, i.state.label(), i.stage)
+                            key=|(n, i)| format!("{n:?}|{}|{}|{}", i.id, pill_of(i).0, whereabouts(i))
                             let:row
                         >
                             <QueueRow place=row.0 item=row.1 shift=shift/>
@@ -206,7 +206,7 @@ fn QueueRow(
         &format!("/order/{}", item.id),
         &state.project.get_untracked(),
     );
-    let (label, tint) = pill_of(&item.state);
+    let (label, tint) = pill_of(&item);
     let at = whereabouts(&item);
     let id = item.id.to_string();
     let button = move |motion: Move, text: &'static str, title: &'static str| {

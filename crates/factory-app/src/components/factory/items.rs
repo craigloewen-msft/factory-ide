@@ -64,7 +64,11 @@ pub(crate) fn edge_of(state: &ItemState) -> &'static str {
 }
 
 /// An item's state as a pill: the words and the colour.
-pub(crate) fn pill_of(state: &ItemState) -> (&'static str, &'static str) {
+pub(crate) fn pill_of(item: &WorkItem) -> (&'static str, &'static str) {
+    if item.is_blocked() {
+        return ("Blocked", "amber");
+    }
+    let state = &item.state;
     let tint = match state {
         ItemState::Queued => "",
         ItemState::Running => "green",
@@ -82,6 +86,10 @@ pub(crate) fn whereabouts(item: &WorkItem) -> String {
         .stage_kind()
         .map(|k| k.label().to_string())
         .unwrap_or_default();
+    if item.is_blocked() {
+        let what = factory_core::dependency::waiting_for(&item.depends_on).unwrap_or_default();
+        return format!("Before {stage}: waiting for {what}");
+    }
     match &item.state {
         ItemState::Queued => match item.waiting_for() {
             Some(slot) => format!("Queued for {stage}: waiting for {}", slot.label()),
@@ -225,7 +233,7 @@ pub(crate) fn ItemCard(item: WorkItem) -> impl IntoView {
         .kingdom
         .with(|k| k.city(&item.project).map(|c| c.name.clone()))
         .unwrap_or_else(|| item.project.to_string());
-    let (label, tint) = pill_of(&item.state);
+    let (label, tint) = pill_of(&item);
     let tag = match item.line.id.as_str() {
         "bug-fix" => "bug",
         // `change` was removed; orders made on it keep their tag.
@@ -396,6 +404,8 @@ pub(crate) fn now_doing(item: &WorkItem, plan: Option<&Plan>, now: i64) -> Optio
                 .unwrap_or_default();
             return Some((format!("Waiting on you{since}"), false));
         }
+        // The card says what it waits for already.
+        ItemState::Queued if item.is_blocked() => return None,
         ItemState::Queued => return Some(("Queued for a free slot".into(), false)),
         s if s.is_settled() => return None,
         _ => {}
@@ -601,6 +611,11 @@ mod tests {
 
         i.state = ItemState::Queued;
         assert!(!now_doing(&i, Some(&plan), 0).unwrap().1);
+
+        i.depends_on = vec![factory_core::Dependency::on("WO-2")];
+        assert_eq!(now_doing(&i, Some(&plan), 0), None);
+        assert_eq!(pill_of(&i).0, "Blocked");
+        assert!(whereabouts(&i).contains("waiting for WO-2"));
     }
 
     #[test]

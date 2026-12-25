@@ -786,7 +786,7 @@ async fn dispatch_survives_a_failed_request_write_and_retry() {
     let floor = floor();
     sources(&floor, "");
     let root = floor._dir.path().join("dev");
-    let id = intake::order(&CityId::new("c1"), "Fix the search bug")
+    let id = intake::order(&CityId::new("c1"), "Fix the search bug", &[])
         .unwrap()
         .id;
     intake::triage(&id).await;
@@ -840,7 +840,7 @@ async fn edits_are_applied_once_and_measured_against_the_original_estimate() {
     let _gate = GLOBAL_KINGDOM.lock().await;
     let floor = floor();
     sources(&floor, "");
-    let id = intake::order(&CityId::new("c1"), "Fix the alert [[triage:risky]]")
+    let id = intake::order(&CityId::new("c1"), "Fix the alert [[triage:risky]]", &[])
         .unwrap()
         .id;
     intake::triage(&id).await;
@@ -891,7 +891,7 @@ async fn edits_are_applied_once_and_measured_against_the_original_estimate() {
     assert_eq!(d.applied.as_ref(), Some(&edit));
     assert_eq!(d.item.as_ref(), Some(&item.id));
 
-    let other = intake::order(&CityId::new("c1"), "New menu [[triage:unsure]]").unwrap();
+    let other = intake::order(&CityId::new("c1"), "New menu [[triage:unsure]]", &[]).unwrap();
     intake::triage(&other.id).await;
     intake::decline(&other.id, "not needed").unwrap();
     let declined = intake::request(&other.id).unwrap();
@@ -910,7 +910,7 @@ async fn a_saved_request_suggesting_the_removed_line_moves_to_feature() {
     let floor = floor();
     sources(&floor, "");
     let root = floor._dir.path().join("dev");
-    let order = |text: &str| intake::order(&CityId::new("c1"), text).unwrap().id;
+    let order = |text: &str| intake::order(&CityId::new("c1"), text, &[]).unwrap().id;
     let open = order("Bump the lock file [[triage:unsure]]");
     let declined = order("Tidy the readme [[triage:unsure]]");
     intake::triage(&open).await;
@@ -953,7 +953,7 @@ async fn a_manual_report_citing_affected_orders_stays_open_despite_a_confident_d
     let first = engine::create(&project, &format!("{prefix} layout"), line()).unwrap();
     let second = engine::create(&project, &format!("{prefix} colors"), line()).unwrap();
 
-    let other = intake::order(&project, &format!("{prefix} layout on {}0", first.id)).unwrap();
+    let other = intake::order(&project, &format!("{prefix} layout on {}0", first.id), &[]).unwrap();
     intake::triage(&other.id).await;
     assert_eq!(
         intake::request(&other.id).unwrap().state,
@@ -964,7 +964,7 @@ async fn a_manual_report_citing_affected_orders_stays_open_despite_a_confident_d
     );
 
     let text = format!("{prefix} fix hangs in ({}) and {}.", first.id, second.id);
-    let r = crate::factory_api::submit_request(project.to_string(), text)
+    let r = crate::factory_api::submit_request(project.to_string(), text, None)
         .await
         .unwrap();
     intake::triage(&r.id).await;
@@ -2964,7 +2964,7 @@ async fn a_request_the_user_already_rejected_does_not_start_again() {
     }
 
     // Only for requests about the factory: the user's own are his to repeat.
-    let own = intake::order(&CityId::new("c2"), "Ports are broken").unwrap();
+    let own = intake::order(&CityId::new("c2"), "Ports are broken", &[]).unwrap();
     intake::triage(&own.id).await;
     assert!(
         !matches!(
@@ -3119,6 +3119,7 @@ async fn a_bug_an_agent_files_becomes_work_on_the_same_project() {
     .unwrap()
     .id;
     let order = until(&order, "QC", |i| matches!(i.state, ItemState::Waiting(_))).await;
+    assert!(order.depends_on.is_empty(), "it did not ask to wait");
     let all = requests();
     assert_eq!(all.len(), 1, "{all:#?}");
     let filed = settled(&all[0].id).await;
@@ -3177,7 +3178,7 @@ async fn only_an_order_the_user_or_a_source_opened_files_on_its_own_project() {
     assert_eq!(intake::own_project_for(&inside), Some(CityId::new("c2")));
 
     let filed = intake::file_on_own_project(&inside, "A bug", "It fails.").unwrap();
-    let typed = intake::order(&CityId::new("c1"), "Fix it").unwrap().id;
+    let typed = intake::order(&CityId::new("c1"), "Fix it", &[]).unwrap().id;
     let (_, chained) = with_a_run("c2", |i| i.from_request = Some(filed));
     let (_, ordered) = with_a_run("c1", |i| i.from_request = Some(typed));
     assert_eq!(intake::own_project_for(&ordered), Some(CityId::new("c1")));
@@ -3622,4 +3623,484 @@ async fn auto_run_leaves_an_investigations_fix_to_the_user() {
         1,
         "his approval of the fix, and no other"
     );
+}
+
+// ------------------------------------------------------------ dependencies --
+
+use super::dependencies;
+
+/// What the item's run has been told by the factory, all in one.
+fn told(item: &WorkItem) -> String {
+    let k = lock().unwrap();
+    k.plan(item.run.as_ref().unwrap())
+        .unwrap()
+        .turns()
+        .filter_map(|t| match t {
+            factory_core::Turn::Message(m) if m.speaker == factory_core::Speaker::User => {
+                Some(m.body.clone())
+            }
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn accept(id: &WorkItemId) {
+    engine::apply(id, Event::Verdict(factory_core::Verdict::Accept)).unwrap();
+}
+
+/// Filed to start after another, an order is triaged and put on its line, and
+/// no agent touches it until the other ships. Its work then starts from a
+/// checkout that has the other's.
+#[tokio::test]
+async fn an_order_filed_after_another_is_triaged_then_waits_for_it() {
+    let _gate = GLOBAL_KINGDOM.lock().await;
+    let _floor = floor_with_the_factory();
+    let c1 = CityId::new("c1");
+    let first = engine::create(&c1, "Add a greeting", line()).unwrap().id;
+
+    let after = [first.to_string()];
+    let request = intake::order(&c1, "Translate the greeting", &after).unwrap();
+    let request = settled(&request.id).await;
+    let RequestState::Dispatched { item: triaged } = &request.state else {
+        panic!("triaged and dispatched: {request:#?}");
+    };
+    let second = engine::create_after(&c1, "Shout the greeting", line(), &after)
+        .unwrap()
+        .id;
+    until(&first, "QC", |i| matches!(i.state, ItemState::Waiting(_))).await;
+    for id in [triaged, &second] {
+        let held = engine::item(id).unwrap();
+        assert!(held.is_blocked() && held.run.is_none(), "{held:#?}");
+        assert!(held.depends_on[0].note.contains("needs you"), "{held:#?}");
+    }
+    // Told to wait for nothing, it goes on.
+    dependencies::set(triaged.as_str(), &[]).unwrap();
+    assert!(!engine::item(triaged).unwrap().is_blocked());
+
+    accept(&first);
+    let shipped = until(&first, "shipped", |i| i.state.is_settled()).await;
+    let commit = shipped.landed.unwrap().commit;
+    let built = until(&second, "QC", |i| matches!(i.state, ItemState::Waiting(_))).await;
+    let workspace = {
+        let k = lock().unwrap();
+        let plan = k.plan(built.run.as_ref().unwrap()).unwrap();
+        Path::new(&k.root).join(&plan.workspace.path)
+    };
+    git(
+        &workspace,
+        &["merge-base", "--is-ancestor", &commit, "HEAD"],
+    );
+    assert!(told(&built).contains(&commit), "{}", told(&built));
+    finish(&second).await;
+    finish(triaged).await;
+}
+
+/// The whole of `wait_for_fix`: the turn ends, the order is blocked at once,
+/// and the same stage starts again once the fix has shipped *and* is running.
+#[tokio::test]
+async fn an_agent_that_waits_for_a_fix_resumes_when_it_is_running() {
+    let _gate = GLOBAL_KINGDOM.lock().await;
+    let floor = floor_with_the_factory();
+    let mut wants = line();
+    wants.isolation = factory_core::Isolation::Shared;
+    let port = free_port();
+    wants.ports = vec![port];
+    let order = engine::create(
+        &CityId::new("c1"),
+        "Add a page [[scenario:factory-wait]]",
+        wants,
+    )
+    .unwrap()
+    .id;
+    let held = until(&order, "blocked", |i| i.is_blocked()).await;
+    assert_eq!((held.stage, held.attempts), (0, 0), "no attempt is spent");
+    assert!(
+        !super::leases::rows()
+            .iter()
+            .any(|l| l.resource == super::leases::port(port)),
+        "a blocked order gives up its port"
+    );
+    let root = floor.project.parent().unwrap();
+    let kept = super::store::load(root);
+    assert!(
+        kept.iter().any(|i| i.id == order && i.is_blocked()),
+        "the wait is on disk, for the next start of the server"
+    );
+
+    let filed = settled(&requests()[0].id).await;
+    let RequestState::Dispatched { item: fix } = filed.state else {
+        panic!("{filed:#?}");
+    };
+    until(&fix, "QC", |i| matches!(i.state, ItemState::Waiting(_))).await;
+    let ship_at = |at: Option<factory_core::Timestamp>| {
+        engine::amend(&fix, |i| {
+            let mut next = i.clone();
+            next.state = ItemState::Shipped {
+                commit: "abc".into(),
+                into: "main".into(),
+            };
+            next.finished_at = at;
+            Some(next)
+        })
+        .unwrap();
+    };
+    ship_at(factory_core::Timestamp::now());
+    engine::tick();
+    let still = engine::item(&order).unwrap();
+    assert!(
+        still.is_blocked() && still.depends_on[0].note.contains("restart"),
+        "shipped is not yet running: {:#?}",
+        still.depends_on
+    );
+
+    // As if the server had started since.
+    ship_at(Some(factory_core::Timestamp(1)));
+    let done = until(&order, "QC", |i| matches!(i.state, ItemState::Waiting(_))).await;
+    assert_eq!(done.run, held.run, "the same conversation carries on");
+    let said = told(&done);
+    assert!(said.contains("Its fix is now running"), "{said}");
+    assert!(!said.contains("attempt 2"), "{said}");
+    let turns: Vec<_> = {
+        let k = lock().unwrap();
+        let plan = k.plan(done.run.as_ref().unwrap()).unwrap();
+        plan.turns().collect()
+    };
+    let shown = super::runs::briefed(turns, &order, crate::llm::mock::MODEL_ID);
+    assert!(
+        shown.iter().any(|t| matches!(t, factory_core::Turn::Tool(c)
+            if c.outcome.as_ref().is_some_and(|o|
+                crate::tools::file_factory_request::ended_the_turn(&c.tool, o)))),
+        "the attempt that waited is not dropped as a failed one"
+    );
+    finish(&order).await;
+}
+
+/// The same for a bug in the project the agent works on: the fix counts as soon
+/// as it ships, and the stage is told which commit to merge in.
+#[tokio::test]
+async fn an_agent_that_waits_for_a_fix_in_its_own_project_resumes_when_it_ships() {
+    let _gate = GLOBAL_KINGDOM.lock().await;
+    let _floor = floor_with_the_factory();
+    let order = engine::create(
+        &CityId::new("c1"),
+        "Add a page [[scenario:file-wait]]",
+        line(),
+    )
+    .unwrap()
+    .id;
+    let held = until(&order, "blocked", |i| i.is_blocked()).await;
+    assert_eq!((held.stage, held.attempts), (0, 0), "no attempt is spent");
+    assert!(held.depends_on[0].by_agent && !held.depends_on[0].needs_restart);
+
+    let filed = settled(&requests()[0].id).await;
+    let RequestState::Dispatched { item: fix } = filed.state else {
+        panic!("{filed:#?}");
+    };
+    // Triage chose its line, which may have more than one gate.
+    let shipped = loop {
+        let at = until(&fix, "a gate or shipped", |i| {
+            matches!(i.state, ItemState::Waiting(_)) || i.state.is_settled()
+        })
+        .await;
+        if at.state.is_settled() {
+            break at;
+        }
+        assert!(engine::item(&order).unwrap().is_blocked());
+        accept(&fix);
+    };
+    let commit = shipped.landed.unwrap().commit;
+
+    // No restart: this server was running before the fix shipped.
+    let done = until(&order, "QC", |i| matches!(i.state, ItemState::Waiting(_))).await;
+    assert_eq!(done.run, held.run, "the same conversation carries on");
+    let said = told(&done);
+    assert!(
+        said.contains("the problem you filed as") && said.contains(&commit),
+        "{said}"
+    );
+    assert!(!said.contains("attempt 2"), "{said}");
+
+    // Filed and waited for again, it is told where the fix is instead.
+    let run = done.run.clone().unwrap();
+    engine::amend(&order, |i| {
+        let mut next = i.clone();
+        next.state = ItemState::Running;
+        next.pending_effect = Some(factory_core::Effect::StartRun {
+            stage: 0,
+            attempt: 1,
+        });
+        Some(next)
+    })
+    .unwrap();
+    let why = dependencies::await_fix(&run, &filed.id).unwrap_err();
+    assert!(why.contains(&commit), "{why}");
+    engine::amend(&order, |_| Some(done.clone())).unwrap();
+    finish(&order).await;
+}
+
+/// A wait the user adds while a stage runs is not the agent's: a turn that ends
+/// without a report is still a missing report, and costs an attempt.
+#[tokio::test]
+async fn a_wait_the_user_adds_during_a_stage_does_not_excuse_a_missing_report() {
+    let _gate = GLOBAL_KINGDOM.lock().await;
+    let _floor = floor();
+    let c1 = CityId::new("c1");
+    let other = intake::order(&c1, "Something else [[triage:unsure]]", &[])
+        .unwrap()
+        .id;
+    settled(&other).await;
+    let order = engine::create(&c1, "Add a page [[scenario:no-report]]", line())
+        .unwrap()
+        .id;
+    // Dispatched here; its turn runs only once this test awaits.
+    engine::tick();
+    assert_eq!(engine::item(&order).unwrap().state, ItemState::Running);
+    dependencies::set(order.as_str(), &[other.to_string()]).unwrap();
+
+    let held = until(&order, "blocked", |i| i.is_blocked()).await;
+    assert_eq!(held.attempts, 1, "{:#?}", held.trail);
+}
+
+/// Auto run passes gates, not waits: an order given one while Design runs is
+/// approved by auto run and then held before Build.
+#[tokio::test]
+async fn auto_run_does_not_carry_an_order_past_what_it_waits_for() {
+    let _gate = GLOBAL_KINGDOM.lock().await;
+    let _floor = floor();
+    auto_run(true).await;
+    let c1 = CityId::new("c1");
+    let other = intake::order(&c1, "Something else [[triage:unsure]]", &[])
+        .unwrap()
+        .id;
+    settled(&other).await;
+    let order = engine::create(&c1, "Add a greeting", designed_line())
+        .unwrap()
+        .id;
+    engine::tick();
+    assert_eq!(engine::item(&order).unwrap().state, ItemState::Running);
+    dependencies::set(order.as_str(), &[other.to_string()]).unwrap();
+
+    let held = until(&order, "blocked", |i| i.is_blocked()).await;
+    assert_eq!(held.stage_kind(), Some(StageKind::Build));
+    assert!(held.verdicts.is_empty(), "auto run passed the gate");
+    engine::tick();
+    assert!(engine::item(&order).unwrap().is_blocked());
+
+    dependencies::set(order.as_str(), &[]).unwrap();
+    let shipped = until(&order, "shipped", |i| i.state.is_settled()).await;
+    assert!(matches!(shipped.state, ItemState::Shipped { .. }));
+}
+
+/// An order waiting for a request is not offered to triage as what the request
+/// repeats, or each would wait for the other.
+#[tokio::test]
+async fn a_request_does_not_repeat_the_order_waiting_for_it() {
+    let _gate = GLOBAL_KINGDOM.lock().await;
+    let _floor = floor();
+    let c1 = CityId::new("c1");
+    let title = "Shout it [[triage:unsure]]";
+    let request = intake::order(&c1, title, &[]).unwrap().id;
+    settled(&request).await;
+    let order = engine::create_after(&c1, title, line(), &[request.to_string()])
+        .unwrap()
+        .id;
+    let repeats = || {
+        intake::request(&request)
+            .unwrap()
+            .triage
+            .unwrap()
+            .duplicates
+    };
+
+    intake::retriage(&request).unwrap();
+    settled(&request).await;
+    assert!(repeats().is_empty(), "{:?}", repeats());
+
+    // The same order, waiting for nothing, is one it may repeat.
+    dependencies::set(order.as_str(), &[]).unwrap();
+    intake::retriage(&request).unwrap();
+    settled(&request).await;
+    assert_eq!(repeats(), [order.to_string()]);
+    finish(&order).await;
+}
+
+/// "Continue now" lets a waiting agent go on, and tells it so.
+#[tokio::test]
+async fn a_wait_for_a_fix_can_be_skipped() {
+    let _gate = GLOBAL_KINGDOM.lock().await;
+    let _floor = floor_with_the_factory();
+    let order = engine::create(
+        &CityId::new("c1"),
+        "Add a page [[scenario:factory-wait]]",
+        line(),
+    )
+    .unwrap()
+    .id;
+    until(&order, "blocked", |i| i.is_blocked()).await;
+    dependencies::set(order.as_str(), &[]).unwrap();
+    let done = until(&order, "QC", |i| matches!(i.state, ItemState::Waiting(_))).await;
+    assert!(told(&done).contains("go on without"), "{}", told(&done));
+    let mut again = done.clone();
+    again.stage = 0;
+    assert!(
+        dependencies::brief(&again).contains("go on without"),
+        "a retry of the same stage is told too"
+    );
+    assert_eq!(dependencies::brief(&done), "", "a later stage is not");
+    let filed = settled(&requests()[0].id).await;
+    if let RequestState::Dispatched { item } = &filed.state {
+        finish(item).await;
+    }
+    finish(&order).await;
+}
+
+/// The user already had the order wait for the request its agent now files:
+/// the wait becomes one for a fix, so the turn is not taken for a silent one
+/// and the order is held until the fix is running.
+#[tokio::test]
+async fn an_agent_can_wait_for_what_the_user_already_chose() {
+    let _gate = GLOBAL_KINGDOM.lock().await;
+    let _floor = floor_with_the_factory();
+    let order = engine::create(
+        &CityId::new("c1"),
+        "Add a page [[scenario:factory-wait]]",
+        line(),
+    )
+    .unwrap()
+    .id;
+    let held = until(&order, "blocked", |i| i.is_blocked()).await;
+    let filed = requests()[0].id.clone();
+    // Back at the moment its agent files, with the user's own wait in place.
+    engine::amend(&order, |i| {
+        let mut next = i.clone();
+        next.state = ItemState::Running;
+        next.attempts = 1;
+        next.pending_effect = Some(factory_core::Effect::StartRun {
+            stage: 0,
+            attempt: 1,
+        });
+        next.depends_on = vec![factory_core::Dependency::on(filed.as_str())];
+        Some(next)
+    })
+    .unwrap();
+    assert!(!dependencies::turn_ended_to_wait(
+        &engine::item(&order).unwrap()
+    ));
+
+    dependencies::await_fix(held.run.as_ref().unwrap(), &filed).unwrap();
+    let now = engine::item(&order).unwrap();
+    assert_eq!(now.depends_on.len(), 1, "{:#?}", now.depends_on);
+    assert!(now.depends_on[0].needs_restart && now.depends_on[0].by_agent);
+    assert!(now.depends_on[0].is_open());
+    assert!(dependencies::turn_ended_to_wait(&now));
+    let blocked = engine::apply(&order, Event::AwaitFix).unwrap();
+    assert!(blocked.is_blocked());
+    assert_eq!(blocked.attempts, 0, "no attempt is spent");
+
+    dependencies::set(order.as_str(), &[]).unwrap();
+    let filed = settled(&filed).await;
+    if let RequestState::Dispatched { item } = &filed.state {
+        finish(item).await;
+    }
+    finish(&order).await;
+}
+
+/// A request picked in "Start after" is dispatched, and even done, before the
+/// form is filed: the new order still follows the work it became.
+#[tokio::test]
+async fn an_order_filed_after_a_dispatched_request_follows_its_order() {
+    let _gate = GLOBAL_KINGDOM.lock().await;
+    let _floor = floor();
+    let c1 = CityId::new("c1");
+    let request = intake::order(&c1, "Add a greeting [[triage:unsure]]", &[])
+        .unwrap()
+        .id;
+    let read = settled(&request).await.triage.unwrap().estimate();
+    let after = [request.to_string()];
+    let first = intake::confirm(&request, 0, read).unwrap().id;
+
+    let second = engine::create_after(&c1, "Shout it", line(), &after)
+        .unwrap()
+        .id;
+    until(&first, "QC", |i| matches!(i.state, ItemState::Waiting(_))).await;
+    let held = engine::item(&second).unwrap();
+    assert!(held.is_blocked() && held.run.is_none(), "{held:#?}");
+
+    // As if it had shipped before the next form was filed.
+    engine::amend(&first, |i| {
+        let mut next = i.clone();
+        next.state = ItemState::Done { note: "x".into() };
+        Some(next)
+    })
+    .unwrap();
+    let third = engine::create_after(&c1, "Whisper it", line(), &after)
+        .unwrap()
+        .id;
+    for id in [&second, &third] {
+        let on = until(id, "QC", |i| matches!(i.state, ItemState::Waiting(_))).await;
+        assert!(matches!(
+            &on.depends_on[0].ended,
+            Some(factory_core::DependencyEnd::Met { item, .. }) if *item == first
+        ));
+        finish(id).await;
+    }
+}
+
+/// The page takes a request that differs in anything but its waits for a new
+/// one, and drops the estimate the user was editing.
+#[tokio::test]
+async fn changing_what_a_request_waits_for_changes_nothing_else() {
+    let _gate = GLOBAL_KINGDOM.lock().await;
+    let _floor = floor();
+    let c1 = CityId::new("c1");
+    let first = engine::create(&c1, "Add a greeting", line()).unwrap().id;
+    let id = intake::order(&c1, "Translate it [[triage:unsure]]", &[])
+        .unwrap()
+        .id;
+    let mut before = settled(&id).await;
+    assert!(before.depends_on.is_empty());
+    // So that a new time could not pass for the old one.
+    before.updated_at = Some(factory_core::Timestamp(1));
+    *lock()
+        .unwrap()
+        .requests
+        .iter_mut()
+        .find(|r| r.id == id)
+        .unwrap() = before.clone();
+
+    dependencies::set(id.as_str(), &[first.to_string()]).unwrap();
+    let mut after = intake::request(&id).unwrap();
+    assert_eq!(after.depends_on.len(), 1);
+    after.depends_on.clear();
+    assert_eq!(after, before);
+    finish(&first).await;
+}
+
+#[tokio::test]
+async fn an_order_whose_dependency_is_scrapped_stops_and_asks() {
+    let _gate = GLOBAL_KINGDOM.lock().await;
+    let _floor = floor();
+    let c1 = CityId::new("c1");
+    let first = engine::create(&c1, "Add a greeting", line()).unwrap().id;
+    let after = [first.to_string()];
+    let second = engine::create_after(&c1, "Shout it", line(), &after)
+        .unwrap()
+        .id;
+    let refused = dependencies::set(first.as_str(), &[second.to_string()]).unwrap_err();
+    assert!(refused.contains("neither"), "{refused}");
+    finish(&first).await;
+    let stopped = until(&second, "stopped", |i| i.stop_kind().is_some()).await;
+    assert_eq!(stopped.stop_kind(), Some(StopKind::DependencyLost));
+    engine::apply(
+        &second,
+        Event::Remedy(factory_core::Remedy::new(
+            factory_core::RemedyKind::Retry,
+            "",
+        )),
+    )
+    .unwrap();
+    let done = until(&second, "QC", |i| matches!(i.state, ItemState::Waiting(_))).await;
+    assert!(told(&done).contains("test over"), "{}", told(&done));
+    finish(&second).await;
 }

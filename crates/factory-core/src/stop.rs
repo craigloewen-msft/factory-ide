@@ -38,6 +38,8 @@ pub enum StopKind {
     BudgetExceeded,
     /// The agent repeated the same call over and over.
     LoopDetected,
+    /// Work it was waiting for was scrapped or declined.
+    DependencyLost,
     /// The user pulled the cord.
     #[default]
     Pulled,
@@ -47,7 +49,7 @@ pub enum StopKind {
 }
 
 impl StopKind {
-    pub const ALL: [StopKind; 11] = [
+    pub const ALL: [StopKind; 12] = [
         StopKind::Question,
         StopKind::RepairLoopExhausted,
         StopKind::TestWeakened,
@@ -55,6 +57,7 @@ impl StopKind {
         StopKind::ResourceCollision,
         StopKind::BudgetExceeded,
         StopKind::LoopDetected,
+        StopKind::DependencyLost,
         StopKind::NoReport,
         StopKind::ShipRefused,
         StopKind::Pulled,
@@ -72,6 +75,7 @@ impl StopKind {
             StopKind::ResourceCollision => "Resource collision",
             StopKind::BudgetExceeded => "Over budget",
             StopKind::LoopDetected => "Going in circles",
+            StopKind::DependencyLost => "Dependency lost",
             StopKind::Pulled => "Stopped by you",
             StopKind::Fault => "Factory fault",
         }
@@ -89,6 +93,7 @@ impl StopKind {
             StopKind::ResourceCollision => "collision",
             StopKind::BudgetExceeded => "budget",
             StopKind::LoopDetected => "loop",
+            StopKind::DependencyLost => "dependency",
             StopKind::Pulled => "pulled",
             StopKind::Fault => "fault",
         }
@@ -105,6 +110,7 @@ impl StopKind {
             StopKind::NoRepro => "the repro check",
             StopKind::ResourceCollision => "the plant",
             StopKind::BudgetExceeded => "a budget",
+            StopKind::DependencyLost => "the work it waited for",
             StopKind::Pulled => "you",
             StopKind::Fault => "the factory",
         }
@@ -124,6 +130,7 @@ impl StopKind {
             StopKind::ResourceCollision => "A port or other resource stayed held too long.",
             StopKind::BudgetExceeded => "An order ran past its line's time or cost budget.",
             StopKind::LoopDetected => "An agent made the same call over and over.",
+            StopKind::DependencyLost => "Work it was waiting for was scrapped or declined.",
             StopKind::Pulled => "You stopped it.",
             StopKind::Fault => "The factory could not carry out a step.",
         }
@@ -131,7 +138,8 @@ impl StopKind {
 
     /// Whether a stop of this kind is investigated by an order of its own.
     /// Not when the stop is a decision already: a guard's finding the user
-    /// judges, a limit he set, or his own cord.
+    /// judges, a limit he set, work he dropped that this waited for, or his own
+    /// cord.
     pub fn is_investigated(&self) -> bool {
         match self {
             StopKind::Question
@@ -142,7 +150,10 @@ impl StopKind {
             | StopKind::LoopDetected
             | StopKind::ResourceCollision
             | StopKind::Fault => true,
-            StopKind::TestWeakened | StopKind::BudgetExceeded | StopKind::Pulled => false,
+            StopKind::TestWeakened
+            | StopKind::BudgetExceeded
+            | StopKind::DependencyLost
+            | StopKind::Pulled => false,
         }
     }
 
@@ -365,6 +376,12 @@ pub fn remedies(item: &WorkItem) -> Vec<RemedyOption> {
         .into_iter()
         .flatten()
         .collect(),
+        StopKind::DependencyLost => vec![option(
+            RemedyKind::Retry,
+            "Continue without it",
+            &format!("Starts {stage} without waiting for it."),
+            None,
+        )],
         StopKind::Fault => vec![retry("Try again")],
     };
     // A ship stop is not an agent's to answer.
@@ -414,16 +431,38 @@ pub fn busy_since(item: &WorkItem) -> Option<Timestamp> {
         .or(item.created_at)
 }
 
+/// How long `item` was held behind other work between `since` and `now`.
+fn blocked_ms(item: &WorkItem, since: Timestamp, now: Timestamp) -> i64 {
+    let mut total = 0;
+    let mut from: Option<i64> = None;
+    for entry in &item.trail {
+        let Some(at) = entry.at else { continue };
+        match entry.kind {
+            TrailKind::Blocked => from = from.or(Some(at.0)),
+            TrailKind::Note => {}
+            _ => {
+                if let Some(start) = from.take() {
+                    total += (at.0 - start.max(since.0)).max(0);
+                }
+            }
+        }
+    }
+    total + from.map_or(0, |start| (now.0 - start.max(since.0)).max(0))
+}
+
 /// Why `item` is over its line's time budget at `now`, if it is. Only work
 /// the factory is doing counts: an item waiting on the user is not over
 /// budget for it.
 pub fn over_budget(item: &WorkItem, now: Timestamp) -> Option<String> {
     let minutes = item.line.budget.wall_minutes?;
-    if !matches!(item.state, ItemState::Queued | ItemState::Running) || item.waives(WAIVE_BUDGET) {
+    if !matches!(item.state, ItemState::Queued | ItemState::Running)
+        || item.is_blocked()
+        || item.waives(WAIVE_BUDGET)
+    {
         return None;
     }
     let since = busy_since(item)?;
-    let spent = (now.0 - since.0) / 60_000;
+    let spent = (now.0 - since.0 - blocked_ms(item, since, now)) / 60_000;
     (spent >= i64::from(minutes)).then(|| {
         format!(
             "{} has been in the works for {spent} minutes without a person, and the {} line \
@@ -467,6 +506,7 @@ mod tests {
             [
                 StopKind::TestWeakened,
                 StopKind::BudgetExceeded,
+                StopKind::DependencyLost,
                 StopKind::Pulled
             ]
         );
@@ -574,6 +614,16 @@ mod tests {
         // Waiting on a person is not the factory's time.
         item.state = ItemState::Waiting(crate::work::Gate::new("QC"));
         assert!(over_budget(&item, Timestamp(90 * minute)).is_none());
+
+        // Nor is time spent behind other work.
+        item.state = ItemState::Queued;
+        item.depends_on = vec![crate::Dependency::on("WO-2")];
+        assert!(over_budget(&item, Timestamp(90 * minute)).is_none());
+        item.log(Some(Timestamp(10 * minute)), TrailKind::Blocked, "b");
+        item.log(Some(Timestamp(80 * minute)), TrailKind::Unblocked, "u");
+        item.depends_on[0].ended = Some(crate::DependencyEnd::Skipped);
+        assert!(over_budget(&item, Timestamp(90 * minute)).is_none());
+        assert!(over_budget(&item, Timestamp(900 * minute)).is_some());
 
         item.state = ItemState::Queued;
         item.waived.push(WAIVE_BUDGET.into());

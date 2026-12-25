@@ -14,6 +14,7 @@ use crate::components::PromptBar;
 use factory_core::flow::{station_of, Station};
 use factory_core::{Attention, CityId, Plan, PlanStatus, Request, WorkItem};
 use leptos::prelude::*;
+use serde::{Deserialize, Serialize};
 
 /// The station a direct conversation stands at, or `None` once it is settled.
 ///
@@ -267,6 +268,34 @@ pub fn Floor() -> impl IntoView {
     }
 }
 
+/// What is picked beside the text of an order not filed yet.
+///
+/// A reload into a newer build brings typed text back (`unsent.rs`), and an
+/// order that came back without its "Start after" would be filed waiting for
+/// nothing. So the picks are written in a text box of their own, out of sight,
+/// which is kept and filled in again like the one the user types in.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct Picks {
+    project: Option<CityId>,
+    line: String,
+    after: String,
+}
+
+impl Picks {
+    /// What the box holds. Empty without `text`, so that picks alone are never
+    /// kept, to turn up on some later order.
+    fn boxed(&self, text: &str) -> String {
+        if text.trim().is_empty() || *self == Self::default() {
+            return String::new();
+        }
+        serde_json::to_string(self).unwrap_or_default()
+    }
+
+    fn unboxed(held: &str) -> Option<Self> {
+        serde_json::from_str(held).ok()
+    }
+}
+
 /// Files a request on a line.
 ///
 /// "Automatic" leaves the line to intake's triage: the order is filed as a
@@ -278,6 +307,7 @@ fn OrderComposer() -> impl IntoView {
     let navigate = leptos_router::hooks::use_navigate();
     let (request, set_request) = signal(String::new());
     let (line, set_line) = signal(String::new());
+    let after = RwSignal::new(String::new());
     let (project, set_project) = signal(None::<CityId>);
     // The project last chosen here, from the profile; loaded on the client only.
     let remembered = LocalResource::new(|| async {
@@ -324,14 +354,35 @@ fn OrderComposer() -> impl IntoView {
         }
     });
 
+    let choices = Memo::new(move |_| {
+        let open = super::waits::choices(state, target.get().as_ref(), "");
+        super::waits::with_picked(state, open, &after.get())
+    });
+    let line_select = NodeRef::new();
+    super::waits::keep_shown(line_select, move || {
+        lines.track();
+        line.get()
+    });
+    let picks = move || {
+        let picks = Picks {
+            project: project.get(),
+            line: line.get(),
+            after: after.get(),
+        };
+        request.with(|text| picks.boxed(text))
+    };
     let file = Action::new(move |(project, request, line): &(CityId, String, String)| {
         let (project, request, line) = (project.to_string(), request.clone(), line.clone());
+        // Sent whatever became of it: the server follows it, and says so if it
+        // can no longer be waited for.
+        let wait = Some(after.get_untracked());
         let navigate = navigate.clone();
         async move {
             if line.is_empty() {
-                match crate::factory_api::submit_request(project, request).await {
+                match crate::factory_api::submit_request(project, request, wait).await {
                     Ok(r) => {
                         set_request.set(String::new());
+                        after.set(String::new());
                         state.error.set(None);
                         let mut filter = state.project.get_untracked();
                         if !filter.includes(&r.project) {
@@ -350,9 +401,10 @@ fn OrderComposer() -> impl IntoView {
                 }
                 return;
             }
-            match crate::factory_api::create_work_item(project, request, Some(line)).await {
+            match crate::factory_api::create_work_item(project, request, Some(line), wait).await {
                 Ok(item) => {
                     set_request.set(String::new());
+                    after.set(String::new());
                     state.error.set(None);
                     let href = project_href(
                         &format!("/order/{}", item.id),
@@ -394,59 +446,81 @@ fn OrderComposer() -> impl IntoView {
                     }
                 }
             ></textarea>
-            <div class="row">
-                <label class="small muted">"Project"</label>
-                <select
-                    prop:value=move || target.get().map(|p| p.to_string()).unwrap_or_default()
-                    on:change=move |ev| {
-                        let v = event_target_value(&ev);
-                        let picked = (!v.is_empty()).then(|| CityId::new(v));
-                        if let Some(p) = picked.clone() {
-                            remember(p);
-                        }
-                        set_project.set(picked);
+            // Filled only by `unsent.rs`, after the text above.
+            <input
+                type="text"
+                class="picks"
+                hidden
+                prop:value=picks
+                on:input=move |ev| {
+                    if let Some(p) = Picks::unboxed(&event_target_value(&ev)) {
+                        set_project.set(p.project);
+                        set_line.set(p.line);
+                        after.set(p.after);
                     }
-                >
-                    {move || {
-                        state
-                            .kingdom
-                            .with(|k| {
-                                k.cities
-                                    .iter()
-                                    .map(|c| {
-                                        let id = c.id.clone();
-                                        let selected = move || target.get().as_ref() == Some(&id);
-                                        view! {
-                                            <option value=c.id.to_string() selected=selected>
-                                                {k.project_label(c)}
-                                            </option>
-                                        }
-                                    })
-                                    .collect_view()
-                            })
-                    }}
-                </select>
-                <label class="small muted">"Line"</label>
-                <select
-                    prop:value=move || line.get()
-                    on:change=move |ev| set_line.set(event_target_value(&ev))
-                >
-                    <option value="">"Automatic (triage chooses)"</option>
-                    <Suspense>
+                }
+            />
+            <div class="row wrap">
+                <span class="field">
+                    <label class="small muted">"Project"</label>
+                    <select
+                        prop:value=move || target.get().map(|p| p.to_string()).unwrap_or_default()
+                        on:change=move |ev| {
+                            let v = event_target_value(&ev);
+                            let picked = (!v.is_empty()).then(|| CityId::new(v));
+                            if let Some(p) = picked.clone() {
+                                remember(p);
+                            }
+                            set_project.set(picked);
+                        }
+                    >
                         {move || {
-                            lines
-                                .get()
-                                .map(|ls| {
-                                    ls.into_iter()
-                                        .map(|(id, name)| view! { <option value=id>{name}</option> })
+                            state
+                                .kingdom
+                                .with(|k| {
+                                    k.cities
+                                        .iter()
+                                        .map(|c| {
+                                            let id = c.id.clone();
+                                            let selected = move || target.get().as_ref() == Some(&id);
+                                            view! {
+                                                <option value=c.id.to_string() selected=selected>
+                                                    {k.project_label(c)}
+                                                </option>
+                                            }
+                                        })
                                         .collect_view()
                                 })
                         }}
-                    </Suspense>
-                </select>
-                <span class="right"></span>
+                    </select>
+                </span>
+                <span class="field">
+                    <label class="small muted">"Line"</label>
+                    <select
+                        node_ref=line_select
+                        prop:value=move || line.get()
+                        on:change=move |ev| set_line.set(event_target_value(&ev))
+                    >
+                        <option value="">"Automatic (triage chooses)"</option>
+                        <Suspense>
+                            {move || {
+                                lines
+                                    .get()
+                                    .map(|ls| {
+                                        ls.into_iter()
+                                            .map(|(id, name)| view! { <option value=id>{name}</option> })
+                                            .collect_view()
+                                    })
+                            }}
+                        </Suspense>
+                    </select>
+                </span>
+                <span class="field">
+                    <label class="small muted">"Start after"</label>
+                    <super::waits::WorkPicker choices=choices picked=after none="Nothing"/>
+                </span>
                 <button
-                    class="btn primary"
+                    class="btn primary right"
                     disabled=move || file.pending().get() || request.with(|r| r.trim().is_empty())
                     on:click=move |_| submit()
                 >
@@ -553,6 +627,19 @@ fn RequestCard(request: Request) -> impl IntoView {
 mod tests {
     use super::*;
     use factory_core::{CityId, Isolation, ModelChoice, PlanId, Workspace};
+
+    #[test]
+    fn picks_are_kept_with_the_text_and_never_without_it() {
+        let picks = Picks {
+            project: Some(CityId::new("p")),
+            line: "bug-fix".into(),
+            after: "WO-151".into(),
+        };
+        assert_eq!(Picks::unboxed(&picks.boxed("Do it")), Some(picks.clone()));
+        assert_eq!(picks.boxed(" \n"), "", "filed, or never typed");
+        assert_eq!(Picks::default().boxed("Do it"), "");
+        assert_eq!(Picks::unboxed(""), None);
+    }
 
     #[test]
     fn the_order_project_prefers_pick_then_filter_then_remembered() {

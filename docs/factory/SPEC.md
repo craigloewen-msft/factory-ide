@@ -299,6 +299,7 @@ diagnosis, and **one-click remedies** specific to its kind:
 | `RepairLoopExhausted` | Quarantine flaky test + continue · spawn an order to fix the test · send back to Build |
 | `BudgetExceeded` | Raise once · raise for the line · scrap |
 | `ResourceCollision` | Give it a network of its own · queue behind the holder · stop the holder |
+| `DependencyLost` | Continue without it · scrap |
 | `TestWeakened` | Reject change · allow with justification |
 | `LoopDetected` / `Stale` | Nudge with a note · take over · scrap |
 | `Conflict` | Let the integrator retry · take over |
@@ -316,7 +317,7 @@ Design that first decides whether there is a problem at all. It files a
   investigation ends and says what to do.
 - `none`: no problem. It ends and says why.
 
-`TestWeakened`, `BudgetExceeded` and `Pulled` are not investigated: each is
+`TestWeakened`, `BudgetExceeded`, `DependencyLost` and `Pulled` are not investigated: each is
 already a decision for the user. `NoReport`, `LoopDetected`, `ResourceCollision`
 and `Fault` are filed on the factory's own project when it is on the floor.
 

@@ -238,6 +238,7 @@ fn slices(item: &WorkItem, log: &[&Activity], now: i64) -> Vec<Slice> {
             TrailKind::Dispatched => dispatched(item, entry),
             TrailKind::Gated => Phase::Waiting("you", "On you"),
             TrailKind::Stopped => Phase::Waiting("stopped", "Stopped"),
+            TrailKind::Blocked => Phase::Waiting("blocked", "Behind other work"),
             _ => QUEUED,
         };
         close(phase, since, at);
@@ -599,6 +600,24 @@ mod tests {
         assert_eq!((t.working.ms, t.clock_ms), (2 * HOUR, HOUR));
         assert_eq!(t.working.settled_ms, 2 * HOUR);
         assert_eq!(union(vec![(0, 2), (1, 3), (5, 6)]), 4);
+    }
+
+    #[test]
+    fn time_held_behind_other_work_is_its_own_reason() {
+        let i = item(
+            1,
+            &[
+                (HOUR, 0, TrailKind::Blocked, "Blocked: waiting for WO-2."),
+                (2 * HOUR, 0, TrailKind::Note, "Finished: WO-2."),
+                (4 * HOUR, 0, TrailKind::Unblocked, "No longer blocked."),
+                (5 * HOUR, 0, TrailKind::Dispatched, "Build started."),
+            ],
+            Some(6 * HOUR),
+        );
+        let t = all(&[i], &[]);
+        assert_eq!(stage(&t.waiting, "blocked"), 3 * HOUR);
+        assert_eq!(stage(&t.waiting, "queued"), 2 * HOUR);
+        assert_eq!(t.working.ms, HOUR);
     }
 
     #[test]

@@ -559,6 +559,9 @@ pub struct Request {
     /// The stop it asks about, for one the factory filed when an item stopped.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub investigates: Option<InvestigatedStop>,
+    /// What must finish before the order it becomes starts.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub depends_on: Vec<crate::dependency::Dependency>,
     pub state: RequestState,
     #[serde(default)]
     pub triage: Option<TriageReport>,
@@ -1030,6 +1033,7 @@ mod tests {
             since: None,
             filed_by: None,
             investigates: None,
+            depends_on: Vec::new(),
             state: RequestState::Triaging,
             triage: None,
             decisions: Vec::new(),
@@ -1113,6 +1117,7 @@ mod tests {
             since: None,
             filed_by: None,
             investigates: None,
+            depends_on: Vec::new(),
             state,
             triage: None,
             decisions: Vec::new(),

@@ -639,6 +639,10 @@ pub enum TrailKind {
     Guarded,
     /// The user applied a remedy to a stop.
     Remedied,
+    /// It started waiting for other work to finish.
+    Blocked,
+    /// Nothing it waited for is outstanding any more.
+    Unblocked,
 }
 
 /// One line of an item's history.
@@ -721,6 +725,9 @@ pub struct WorkItem {
     /// Recovery record for the corresponding intake update.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dispatch_receipt: Option<Box<crate::intake::DispatchReceipt>>,
+    /// What must finish before its next stage starts.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub depends_on: Vec<crate::dependency::Dependency>,
     /// The issue or pull request it is about, if any.
     #[serde(default)]
     pub external: Option<crate::intake::External>,
@@ -891,6 +898,7 @@ impl WorkItem {
             spend: Vec::new(),
             from_request: None,
             dispatch_receipt: None,
+            depends_on: Vec::new(),
             external: None,
             issue_verdict: None,
             finding: None,
@@ -1021,6 +1029,11 @@ impl WorkItem {
         self.waived.iter().any(|w| w == rule)
     }
 
+    /// Whether other work must finish before its next stage starts.
+    pub fn is_blocked(&self) -> bool {
+        self.state == ItemState::Queued && self.depends_on.iter().any(|d| d.is_open())
+    }
+
     /// The kind of stop it is in, if it is stopped.
     pub fn stop_kind(&self) -> Option<crate::stop::StopKind> {
         match &self.state {
@@ -1043,6 +1056,7 @@ impl WorkItem {
     pub fn waiting_for(&self) -> Option<SlotKind> {
         match (&self.state, &self.pending_effect) {
             (ItemState::Running, Some(effect)) => Some(effect.slot_kind()),
+            (ItemState::Queued, _) if self.is_blocked() => None,
             (ItemState::Queued, _) => {
                 let kind = self.stage_kind()?;
                 match kind.executor() {

@@ -33,6 +33,9 @@ pub enum Event {
     NoReport {
         why: String,
     },
+    /// The agent filed a fix it cannot go on without, and its turn ended.
+    /// The fix is in the item's `depends_on` already.
+    AwaitFix,
     /// The user judged it at QC.
     Verdict(Verdict),
     /// Its project is on auto run, so its QC gate is passed without the user.
@@ -90,6 +93,7 @@ impl Event {
             Event::Dispatched => "dispatch it",
             Event::Reported(_) => "take a report",
             Event::NoReport { .. } => "note a missing report",
+            Event::AwaitFix => "hold it for a fix",
             Event::Verdict(_) => "take a verdict",
             Event::AutoApproved => "approve it by auto run",
             Event::Shipped { .. } | Event::ShipNeedsRework { .. } | Event::ShipRefused { .. } => {
@@ -212,7 +216,7 @@ pub fn advance(item: &WorkItem, event: Event, at: Option<Timestamp>) -> Result<W
             next.log(at, TrailKind::Verdict, note.clone());
         }
 
-        (ItemState::Queued, Event::Dispatched) => {
+        (ItemState::Queued, Event::Dispatched) if !item.is_blocked() => {
             let stage = item.stage;
             let attempt = item.attempts + 1;
             let effect = match executor {
@@ -378,6 +382,21 @@ pub fn advance(item: &WorkItem, event: Event, at: Option<Timestamp>) -> Result<W
                     format!("Ended without reporting ({why}); it will be started again."),
                 );
             }
+        }
+
+        (ItemState::Running, Event::AwaitFix)
+            if matches!(item.pending_effect, Some(Effect::StartRun { .. })) =>
+        {
+            next.pending_effect = None;
+            next.state = ItemState::Queued;
+            // Waiting is not a failed attempt.
+            next.attempts = item.attempts.saturating_sub(1);
+            next.log(
+                at,
+                TrailKind::Note,
+                "The agent stopped to wait for a fix; that is not counted as an attempt.",
+            );
+            crate::dependency::mark(&mut next, at);
         }
 
         (ItemState::Running, Event::ReproChecked { result })
@@ -1030,6 +1049,7 @@ fn short(commit: &str) -> &str {
 /// Whether an item is waiting for a slot at an executor the engine runs.
 pub fn wants_slot(item: &WorkItem) -> bool {
     item.state == ItemState::Queued
+        && !item.is_blocked()
         && item
             .stage_kind()
             .is_some_and(|k| !matches!(k.executor(), Executor::Pass | Executor::Gate))

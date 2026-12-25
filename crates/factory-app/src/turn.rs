@@ -659,7 +659,10 @@ pub(crate) async fn converse(
                         // the engine reads it once this returns.
                         let stage_reported = matches!(&outcome, ToolOutcome::Done { output, .. }
                             if output == crate::tools::report_stage::REPORTED);
-                        if stage_reported {
+                        // So does a wait for a fix it filed.
+                        let waiting =
+                            crate::tools::file_factory_request::ended_the_turn(&act.tool, &outcome);
+                        if stage_reported || waiting {
                             p.working_on = None;
                             p.status = factory_core::PlanStatus::AwaitingReview;
                             reported = Some(p.clone());

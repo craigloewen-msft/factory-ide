@@ -110,7 +110,7 @@ fn LedgerRow(item: WorkItem) -> impl IntoView {
         }
     });
 
-    let (label, tint) = pill_of(&item.state);
+    let (label, tint) = pill_of(&item);
     let href = project_href(
         &format!("/order/{}", item.id),
         &state.project.get_untracked(),

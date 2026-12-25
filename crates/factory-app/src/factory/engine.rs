@@ -253,6 +253,7 @@ pub fn tick() {
     let held = crate::self_update::holds_work();
     if !held {
         super::intake::tick();
+        super::dependencies::tick();
     }
     watchdog();
     if held {
@@ -524,6 +525,9 @@ async fn perform(id: &WorkItemId, effect: Effect, resumed: bool) -> Option<Event
                 if let Some(event) = reported(&item, stage, attempt) {
                     return Some(event);
                 }
+                if super::dependencies::turn_ended_to_wait(&item) {
+                    return Some(Event::AwaitFix);
+                }
                 if item.run.as_ref().is_some_and(crate::turns::is_running) {
                     return None;
                 }
@@ -539,6 +543,9 @@ async fn perform(id: &WorkItemId, effect: Effect, resumed: bool) -> Option<Event
             }
             let after = self::item(id)?;
             let Some(event) = reported(&after, stage, attempt) else {
+                if super::dependencies::turn_ended_to_wait(&after) {
+                    return Some(Event::AwaitFix);
+                }
                 return Some(Event::NoReport {
                     why: why_silent(&after),
                 });
@@ -778,22 +785,9 @@ pub fn apply(id: &WorkItemId, mut event: Event) -> Result<WorkItem, String> {
     }
 
     // Nothing to hold any more: a stopped item or one at a gate waits on a
-    // person, and one that settled is done. The servers it started go with
-    // its ports.
-    if !matches!(next.state, ItemState::Queued | ItemState::Running) {
-        let holder = super::leases::holder(id);
-        let held_ports = super::leases::rows().iter().any(|r| {
-            r.resource.starts_with("tcp:") && r.holders.iter().any(|h| h.holder == holder)
-        });
-        if let Some(run) = &next.run {
-            if next.project.is_windows() {
-                // Not his own terminal: only what the run started.
-                crate::tools::stop_on_windows(run);
-            } else if held_ports {
-                crate::terminal::shutdown(run);
-            }
-        }
-        super::leases::release_all(&holder);
+    // person, a blocked one on other work, and one that settled is done.
+    if !matches!(next.state, ItemState::Queued | ItemState::Running) || next.is_blocked() {
+        let_go(&next);
     }
 
     nudge();
@@ -815,6 +809,24 @@ fn on_auto_run(root: &std::path::Path, project: &CityId) -> bool {
             false
         }
     }
+}
+
+/// Gives up everything `item` holds. The servers it started go with its ports.
+/// Takes the factory's lock on Windows, so never call it holding that.
+pub(super) fn let_go(item: &WorkItem) {
+    let holder = super::leases::holder(&item.id);
+    let held_ports = super::leases::rows()
+        .iter()
+        .any(|r| r.resource.starts_with("tcp:") && r.holders.iter().any(|h| h.holder == holder));
+    if let Some(run) = &item.run {
+        if item.project.is_windows() {
+            // Not his own terminal: only what the run started.
+            crate::tools::stop_on_windows(run);
+        } else if held_ports {
+            crate::terminal::shutdown(run);
+        }
+    }
+    super::leases::release_all(&holder);
 }
 
 /// Changes an item outside the state machine's events: the watch on shipped
@@ -859,6 +871,7 @@ pub fn reorder(id: &WorkItemId, motion: factory_core::queue::Move) -> Result<(),
 
 /// Opens a new item on `line` for `project`. The line is snapshotted: an item
 /// finishes on the line it started on, whatever is edited meanwhile.
+#[cfg(test)]
 pub fn create(
     project: &CityId,
     request: &str,
@@ -878,6 +891,20 @@ pub fn create_with(
 ) -> Result<WorkItem, String> {
     let mut k = lock().map_err(|e| e.to_string())?;
     let item = create_locked(&mut k, project, request, line, shape)?;
+    nudge();
+    Ok(item)
+}
+
+/// Opens a new item that starts only once everything in `after` has finished.
+pub fn create_after(
+    project: &CityId,
+    request: &str,
+    line: factory_core::Pipeline,
+    after: &[String],
+) -> Result<WorkItem, String> {
+    let mut k = lock().map_err(|e| e.to_string())?;
+    let deps = factory_core::dependency::choose("", &[], after, &k.items, &k.requests)?;
+    let item = create_locked(&mut k, project, request, line, |i| i.depends_on = deps)?;
     nudge();
     Ok(item)
 }

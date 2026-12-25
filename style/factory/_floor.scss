@@ -262,3 +262,34 @@ details.logbook {
   &.live .dot { opacity: 1; animation: activity-pulse 1.4s ease-in-out infinite; }
 }
 @keyframes activity-pulse { 50% { opacity: .25; } }
+
+/* What a work order or request waits for, and the picker that adds to it. */
+.work-picker { max-width: 260px; text-overflow: ellipsis; }
+// A choice and its label wrap as one, and the select gives way before the card.
+.order-composer .field {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  max-width: 100%;
+
+  label { white-space: nowrap; }
+  select { min-width: 0; }
+}
+.waits {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  margin: 8px 0;
+
+  ul { display: contents; list-style: none; }
+  li { display: inline-flex; align-items: center; gap: 2px; }
+  select {
+    font: inherit;
+    color: var(--text);
+    background: var(--panel-2, var(--panel));
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    padding: 3px 6px;
+  }
+}

@@ -120,6 +120,8 @@ pub(crate) fn tally(
             continue;
         }
         match item.state {
+            // Nothing works on it until what it waits for is done.
+            _ if item.is_blocked() => {}
             ItemState::Queued | ItemState::Running => tally.working += 1,
             ItemState::Waiting(_) => tally.awaiting += 1,
             ItemState::Stopped { .. } => tally.stopped += 1,

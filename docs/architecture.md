@@ -114,6 +114,8 @@ crates/
       ship.rs       Landing an item: squash onto the base, re-run checks on
                     that commit, then fast-forward. One ship per project,
                     through the project's merge-queue lease
+      dependencies.rs  Orders waiting for other work to finish: ends each wait
+                    when the rules in factory_core::dependency say so
       leases.rs     The live LeaseBook: waiting for ports (also tried on the
                     machine), check seats and merge queues, with patience
       store.rs      items/WO-n.json and events.jsonl in the profile
@@ -182,10 +184,12 @@ crates/
                     submit_review (a review's findings, ending the turn as
                     propose_plan does), spawn_agents, ask_user_question,
                     file_request (a bug in the project being worked on, into
-                    intake; not for an order an agent filed),
+                    intake; not for an order an agent filed; `wait_for_fix`
+                    ends the turn and blocks the order until the fix ships),
                     file_factory_request (a problem with the factory itself;
                     only for a work order's run on another project, when the
-                    factory's source is on the floor)
+                    factory's source is on the floor; its `wait_for_fix`
+                    waits until the fix is running)
 
     app.rs          Shell, routes, shared UI state
     components/     factory/ (the shell: brand, top bar with the project
@@ -780,7 +784,7 @@ replaces the running server with a build of it. In order:
    goes on waiting for it. A stage that was cut off is started again.
 5. Each tab hears the new build's id on the factory-wide socket and reloads, or
    offers to when it holds text the user has typed. That text is kept across
-   the reload (`unsent.rs`).
+   the reload (`unsent.rs`), and so is what was picked beside it on a new order.
 
 It is off under `cargo leptos watch`, and the switch is on Plant & resources.
 The exec keeps the environment, so a changed `.factory.env` value still needs a

@@ -713,6 +713,7 @@ fn stage_order() -> Vec<&'static str> {
         "verify",
         "you",
         "queued",
+        "blocked",
         "stopped",
         "quiet",
         "unattributed",
