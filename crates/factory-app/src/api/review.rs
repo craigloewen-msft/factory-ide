@@ -73,6 +73,7 @@ pub async fn post_review_comments(
         (city.checkout(&kingdom.root), pr.clone())
     };
 
+    let _whole = crate::self_update::unbreakable().await;
     let url = crate::github::post_review(&city_root, pr.number, &pr.head_sha, &comments, event)
         .await
         .map_err(ServerFnError::new)?;

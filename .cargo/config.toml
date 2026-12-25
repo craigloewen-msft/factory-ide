@@ -5,3 +5,9 @@
 # unification then gives every crate the features its tests need.
 [alias]
 test-all = "test --workspace --no-default-features --features factory-app/ssr"
+
+# What the address of a server function is hashed from, instead of the folder
+# it was built in. The server's updates of itself are built in another folder,
+# and a tab still open from before could otherwise call nothing.
+[env]
+SERVER_FN_OVERRIDE_KEY = "factory"

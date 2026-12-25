@@ -178,6 +178,10 @@ cargo leptos serve      # build + serve at http://127.0.0.1:3000
 cargo leptos watch      # same, with rebuild on change
 ```
 
+Under `serve`, work that ships to the project the server was started from is
+built in the background and the server restarts itself into it
+([`architecture.md`](docs/architecture.md#updating-itself)).
+
 **Over HTTPS, as an installed app.** Set `FACTORY_TLS_CERT` and
 `FACTORY_TLS_KEY` (PEM; `mkcert factory.localhost` makes a trusted pair) and
 the same port speaks TLS: open `https://factory.localhost:3000`, then "Install

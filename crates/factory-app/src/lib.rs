@@ -56,8 +56,11 @@ pub mod projects;
 pub(crate) mod review;
 #[cfg(feature = "ssr")]
 pub(crate) mod scan;
+// Restarting into a newer build of the factory's own source.
 #[cfg(feature = "ssr")]
 pub mod screencast;
+#[cfg(feature = "ssr")]
+pub mod self_update;
 // The well: containers a whole city shares. Server-only, for the same reason
 // `namespaces` is -- it spawns `docker`, which has no meaning in a browser.
 #[cfg(feature = "ssr")]
@@ -89,6 +92,9 @@ pub mod terminal;
 #[cfg(feature = "ssr")]
 pub(crate) mod disk;
 pub mod watch;
+// Text typed and not sent, kept when an outdated tab reloads.
+#[cfg(any(test, feature = "hydrate"))]
+pub(crate) mod unsent;
 #[cfg(feature = "ssr")]
 pub(crate) mod windows;
 #[cfg(all(test, feature = "ssr"))]

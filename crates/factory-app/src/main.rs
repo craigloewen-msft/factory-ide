@@ -83,7 +83,10 @@ async fn main() {
     }
 
     let conf = get_configuration(None).expect("failed to read Leptos configuration");
-    let leptos_options = conf.leptos_options;
+    let mut leptos_options = conf.leptos_options;
+    if let Some(site) = factory_app::self_update::site_root() {
+        leptos_options.site_root = site.into();
+    }
     let addr = leptos_options.site_addr;
 
     // The first thing done after the address is known, because everything
@@ -160,11 +163,20 @@ async fn main() {
             factory_app::artifact::ROUTE,
             axum::routing::get(factory_app::artifact::serve),
         )
+        // Only for a server function this build does not have; the ones it has
+        // are routes of their own, which win over this.
+        .route(
+            "/api/{*name}",
+            axum::routing::any(factory_app::self_update::no_such_call),
+        )
         .leptos_routes(&leptos_options, routes, {
             let opts = leptos_options.clone();
             move || shell(opts.clone())
         })
         .fallback(leptos_axum::file_and_error_handler(shell))
+        .layer(axum::middleware::map_response(
+            factory_app::self_update::ask_before_reusing,
+        ))
         .with_state(leptos_options);
 
     let scheme = if tls.is_some() { "https" } else { "http" };
@@ -216,12 +228,32 @@ async fn main() {
             None => axum::serve(listener, app.into_make_service()).await,
         }
     };
-    tokio::select! {
-        served = serving => {
-            served.expect("server error");
-        }
-        _ = told_to_stand_down() => {
-            println!("\n  The factory is shutting down.");
+    factory_app::self_update::start().await;
+    let mut serving = std::pin::pin!(serving);
+    let mut stand_down = std::pin::pin!(told_to_stand_down());
+    loop {
+        tokio::select! {
+            served = &mut serving => {
+                served.expect("server error");
+                break;
+            }
+            _ = &mut stand_down => {
+                println!("\n  The factory is shutting down.");
+                break;
+            }
+            build = factory_app::self_update::next_build() => {
+                println!("\n  Restarting into {}.", build.commit);
+                // Returns only if the restart failed; this server serves on.
+                let error = {
+                    let _frozen = factory_app::self_update::stop_work();
+                    become_build(&build)
+                };
+                eprintln!("  Could not restart: {error}");
+                factory_app::self_update::restart_failed(
+                    &build,
+                    format!("The server could not restart into it: {error}"),
+                );
+            }
         }
     }
 
@@ -306,6 +338,31 @@ fn stop_the_household() {
         libc::signal(libc::SIGTERM, libc::SIG_IGN);
         libc::killpg(0, libc::SIGTERM);
     }
+}
+
+/// Replaces this process with `build`, under the same process id: whoever
+/// started the server goes on waiting for it, and the kernel's promise in
+/// [`die_when_the_parent_does`] still holds. Returns only on failure.
+#[cfg(feature = "ssr")]
+fn become_build(build: &factory_app::self_update::Build) -> std::io::Error {
+    use std::os::unix::process::CommandExt;
+
+    // SAFETY: plain signal and wait calls on this process and its children,
+    // with no pointers but the handler `signal` itself gave back.
+    unsafe {
+        let terminate = libc::signal(libc::SIGTERM, libc::SIG_IGN);
+        stop_the_household();
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        // A child outlives the program that started it here, so one nobody
+        // collects would stay a zombie of the new server's.
+        while libc::waitpid(-1, std::ptr::null_mut(), libc::WNOHANG) > 0 {}
+        // An ignored signal stays ignored in the new program, which would
+        // then not hear Ctrl+C.
+        libc::signal(libc::SIGTERM, terminate);
+    }
+    std::process::Command::new(&build.exe)
+        .args(build.args())
+        .exec()
 }
 
 /// What to say when the server cannot take the address it was asked for.

@@ -159,6 +159,11 @@ pub struct KingdomState {
     pub requests: RwSignal<Vec<factory_core::Request>>,
     /// Whether intake is switched on, refreshed with `items`.
     pub intake_on: RwSignal<bool>,
+    /// Where the server is in updating itself, refreshed with `items`.
+    pub update: RwSignal<factory_core::UpdateStatus>,
+    /// The server restarted into a newer build, and this tab could not reload
+    /// without losing text the user had typed.
+    pub outdated: RwSignal<bool>,
     /// What each plan wants of the user, as the server last said.
     ///
     /// A cache beside the kingdom rather than a field on `Plan`, and the reason
@@ -217,6 +222,8 @@ impl KingdomState {
             items: RwSignal::new(Vec::new()),
             requests: RwSignal::new(Vec::new()),
             intake_on: RwSignal::new(true),
+            update: RwSignal::new(Default::default()),
+            outdated: RwSignal::new(false),
             attention: RwSignal::new(std::collections::HashMap::new()),
             last_activity: RwSignal::new(std::collections::HashMap::new()),
         }
@@ -578,6 +585,8 @@ pub fn App() -> impl IntoView {
     // what lets a plan that has stopped to ask something say so while the user
     // is looking at another screen entirely.
     watch_kingdom(state);
+    #[cfg(feature = "hydrate")]
+    Effect::new(|_| crate::unsent::restore());
 
     // Load any folder the server already has open, so a refresh does not send
     // the user back to the folder picker.
@@ -824,6 +833,32 @@ fn absorb(state: KingdomState, pulse: &factory_core::PlanPulse) -> bool {
         .unwrap_or(false)
 }
 
+/// Hears which build is answering. A different one from before means the
+/// server restarted into a newer version, so this tab's bundle is old: it
+/// reloads, or offers to when that would lose something the user typed.
+#[cfg(feature = "hydrate")]
+fn meet_server(state: KingdomState, build: String) {
+    thread_local! {
+        static MET: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+    }
+    let changed = MET.with(|met| match &*met.borrow() {
+        Some(before) => *before != build,
+        None => false,
+    });
+    if !changed {
+        MET.with(|met| *met.borrow_mut() = Some(build));
+        return;
+    }
+    if crate::unsent::any() {
+        if !state.outdated.get_untracked() {
+            crate::unsent::keep_on_leaving();
+        }
+        state.outdated.set(true);
+    } else if let Some(window) = web_sys::window() {
+        let _ = window.location().reload();
+    }
+}
+
 /// An open watch on the whole kingdom, which closes itself when dropped.
 #[cfg(feature = "hydrate")]
 struct KingdomWatch {
@@ -862,6 +897,10 @@ impl KingdomWatch {
                 // A message that will not parse means the server sent a shape
                 // this bundle does not know -- a stale tab after a rebuild.
                 // Dropping it leaves the rail showing the last good state.
+                if let Ok(said) = serde_json::from_str::<factory_core::ServerBuild>(&text) {
+                    meet_server(state, said.build);
+                    return;
+                }
                 let Ok(pulses) = serde_json::from_str::<Vec<factory_core::PlanPulse>>(&text) else {
                     return;
                 };

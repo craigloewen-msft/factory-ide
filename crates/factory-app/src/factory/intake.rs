@@ -1141,6 +1141,11 @@ pub(crate) fn pick_fix_line(lines: &[Pipeline], chosen: Option<&str>) -> Pipelin
 
 // ------------------------------------------------------------------- tick --
 
+/// How many requests are being triaged now.
+pub fn triaging() -> usize {
+    desk().triaging.len()
+}
+
 /// One pass: poll if it is time, triage what is waiting, dispatch what is
 /// cleared. Called from the engine's tick; the slow parts are spawned.
 pub fn tick() {

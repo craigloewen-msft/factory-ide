@@ -761,6 +761,31 @@ runnable Node ledger for five agents to write to at once. Unlike every other
 fixture its files are real code, because a claim about the network cannot be
 tested with sized filler.
 
+## Updating itself
+
+When work lands on the project the server was started from, `self_update.rs`
+replaces the running server with a build of it. In order:
+
+1. The landed commit is built with `cargo leptos build` in a worktree and target
+   directory under `~/.factory/self-update/`, never in the checkout: that build
+   empties the site folder the running server serves from.
+2. The new program is started on a spare port with an empty profile and the
+   mock model, and must serve its page. A failure here or in the build leaves
+   the old server running and shows why in the top bar.
+3. The engine starts nothing new while running work finishes, for 15 minutes at
+   most. Landings, pushes and posts to GitHub hold `self_update::unbreakable`,
+   which the restart always waits for.
+4. The records are frozen, the agents' processes are stopped, and `main` execs
+   the new program. The process id does not change, so `cargo leptos serve`
+   goes on waiting for it. A stage that was cut off is started again.
+5. Each tab hears the new build's id on the factory-wide socket and reloads, or
+   offers to when it holds text the user has typed. That text is kept across
+   the reload (`unsent.rs`).
+
+It is off under `cargo leptos watch`, and the switch is on Plant & resources.
+The exec keeps the environment, so a changed `.factory.env` value still needs a
+manual restart.
+
 ## Where state lives
 
 Everything Kingdom records about itself lives in the user's own profile —
@@ -772,6 +797,7 @@ he opened:
   settings.json                  durable IDE settings: last kingdom, model, effort, project filter
   services.toml                  shared resources the user keeps for every project
   sources.toml                   where requests come from, and the triage model
+  self-update/                   the factory's builds of its own source (below)
   kingdoms/<key>/
     kingdom.json                 which root this folder is for
     isolation.json               project isolation overrides keyed by project ID

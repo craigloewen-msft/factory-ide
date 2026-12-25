@@ -53,6 +53,9 @@ cargo install cargo-leptos
 cargo leptos serve      # http://127.0.0.1:3000
 ```
 
+Started this way from its own source, the factory rebuilds and restarts itself
+when a work order ships to that source. The switch is on Plant & resources.
+
 Point it at the folder holding your projects — or open a **proving ground**
 for a synthetic one. No credential is needed: with none configured, the factory
 falls back to an offline mock model. Copy `.factory.env.example` to

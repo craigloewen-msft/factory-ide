@@ -439,6 +439,18 @@ fn kill(input: &Value) -> ToolOutcome {
     ToolOutcome::done(job.signal(signal))
 }
 
+/// Kills every command still running. Each leads a process group of its own,
+/// so nothing else that stops this server's processes would reach them.
+pub fn stop_all() {
+    let running: Vec<Arc<Job>> = jobs()
+        .lock()
+        .map(|j| j.values().cloned().collect())
+        .unwrap_or_default();
+    for job in running {
+        job.signal(libc::SIGKILL);
+    }
+}
+
 /// Only send identities to the caller; the work order resolves ownership
 /// and labels before returning anything to the browser.
 pub fn running_calls() -> Vec<(factory_core::PlanId, String)> {

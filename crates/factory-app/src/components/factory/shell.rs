@@ -415,6 +415,7 @@ pub fn Shell() -> impl IntoView {
                     </Show>
                 </div>
                 <div class="spacer"></div>
+                <super::update::UpdateNotice/>
                 <button
                     class="stat intake-switch"
                     class:off=move || !state.intake_on.get()

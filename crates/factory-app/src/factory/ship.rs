@@ -113,6 +113,8 @@ pub async fn ship(item: &WorkItem) -> Event {
         }
     };
 
+    // To the end: a restart must not cut a landing in half.
+    let _whole = crate::self_update::unbreakable().await;
     doing("landing the commit");
     crate::terminal::shutdown(&run);
     crate::namespaces::shutdown(&run);
@@ -364,6 +366,7 @@ async fn ship_pull_request(item: &WorkItem, number: u64) -> Event {
                 ),
             };
         }
+        let _whole = crate::self_update::unbreakable().await;
         doing(format!("pushing the fix to #{number}"));
         crate::terminal::shutdown(&run);
         crate::namespaces::shutdown(&run);
@@ -422,7 +425,10 @@ async fn ship_pull_request(item: &WorkItem, number: u64) -> Event {
         "ship: approve and merge",
         "gh pr review + gh pr merge",
     );
-    let asked = crate::github::approve_and_merge(&city_root, number).await;
+    let asked = {
+        let _whole = crate::self_update::unbreakable().await;
+        crate::github::approve_and_merge(&city_root, number).await
+    };
     super::engine::note_command_finished(id, Some(i32::from(asked.is_err())));
     // A pull request that conflicts or is behind comes back unapproved, and
     // is approved and merged once Ship has cleared that.
@@ -547,7 +553,10 @@ async fn ship_pull_request(item: &WorkItem, number: u64) -> Event {
             }
             None if !merge_asked => {
                 super::engine::note_command_started(id, "ship: merge", "gh pr merge");
-                let asked = crate::github::approve_and_merge(&city_root, number).await;
+                let asked = {
+                    let _whole = crate::self_update::unbreakable().await;
+                    crate::github::approve_and_merge(&city_root, number).await
+                };
                 super::engine::note_command_finished(id, Some(i32::from(asked.is_err())));
                 match asked {
                     Ok(_) => merge_asked = true,
@@ -589,6 +598,7 @@ async fn ship_pull_request(item: &WorkItem, number: u64) -> Event {
         }
     };
 
+    let _whole = crate::self_update::unbreakable().await;
     // 4. Locally: the review's checkout goes, and the base catches up.
     if item.fixes.is_none() && !settled {
         crate::terminal::shutdown(&run);
@@ -657,6 +667,7 @@ async fn resolve_conflicts(
         "ship: merge base into the pull request",
         "git merge + git push",
     );
+    let _whole = crate::self_update::unbreakable().await;
     let tried = crate::worktree::catch_up_pull_request(city_root, pr, &pr.base, id.as_str()).await;
     super::engine::note_command_finished(
         id,

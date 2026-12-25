@@ -610,6 +610,31 @@ pub async fn set_intake_on(on: bool) -> Result<(), ServerFnError> {
     crate::factory::intake::switch(on).map_err(fail)
 }
 
+/// Where the server is in updating itself.
+#[server(GetUpdateStatus, "/api")]
+pub async fn update_status() -> Result<factory_core::UpdateStatus, ServerFnError> {
+    Ok(crate::self_update::status())
+}
+
+#[server(SetSelfUpdate, "/api")]
+pub async fn set_self_update(on: bool) -> Result<(), ServerFnError> {
+    crate::self_update::switch(on).map_err(|e| fail(e.to_string()))
+}
+
+/// Tries a failed update again.
+#[server(RetryUpdate, "/api")]
+pub async fn retry_update() -> Result<(), ServerFnError> {
+    crate::self_update::check();
+    Ok(())
+}
+
+/// Restarts into the waiting build without waiting for running work.
+#[server(RestartNow, "/api")]
+pub async fn restart_now() -> Result<(), ServerFnError> {
+    crate::self_update::restart_now();
+    Ok(())
+}
+
 /// Polls every source now rather than at the next interval.
 #[server(PollSources, "/api")]
 pub async fn poll_sources() -> Result<usize, ServerFnError> {

@@ -93,6 +93,9 @@ pub async fn finish_plan(plan: String, how: Disposition) -> Result<Plan, ServerF
     let draft = crate::tools::propose_plan::draft_body(&workspace)
         .map_err(|e| ServerFnError::new(format!("This plan's draft could not be read: {e}")))?;
 
+    // A restart into a newer build must not cut the disposal in half.
+    let _whole = crate::self_update::unbreakable().await;
+
     // The user's own shell in this plan goes first of all. It has the worktree
     // as its working directory, so `git worktree remove` below would be
     // fighting a live process; and a shell in a namespace about to be torn down
@@ -132,9 +135,12 @@ pub async fn finish_plan(plan: String, how: Disposition) -> Result<Plan, ServerF
     }
     .map_err(|e| ServerFnError::new(e.to_string()))?;
 
-    conclude(&plan_id, &workspace, &root, draft, finish)
-        .await
-        .map(to_browser)
+    let merged = matches!(how, Disposition::Merge);
+    let plan = conclude(&plan_id, &workspace, &root, draft, finish).await;
+    if merged {
+        crate::self_update::landed(&city_root);
+    }
+    plan.map(to_browser)
 }
 
 /// Records how a plan's work was disposed of, and lets go of everything it

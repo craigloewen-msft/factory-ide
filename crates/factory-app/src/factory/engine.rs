@@ -147,6 +147,11 @@ pub fn busy(root: &str, kind: SlotKind) -> usize {
         .count()
 }
 
+/// How many items are being worked on now, in any folder.
+pub fn in_hand() -> usize {
+    in_flight().len()
+}
+
 /// The slot each of the factory at `root`'s running items holds now.
 pub fn holding(root: &str) -> Vec<(WorkItemId, SlotKind)> {
     in_flight()
@@ -243,8 +248,16 @@ pub fn project_root(project: &CityId) -> Option<std::path::PathBuf> {
 
 /// One pass: dispatch what can be, and pick up anything orphaned.
 pub fn tick() {
-    super::intake::tick();
+    // The server is about to restart into a newer build: what is running may
+    // finish, and nothing new starts until it is back.
+    let held = crate::self_update::holds_work();
+    if !held {
+        super::intake::tick();
+    }
     watchdog();
+    if held {
+        return;
+    }
     super::watch::tick();
     let (root, mut items): (String, Vec<WorkItem>) = match lock() {
         Ok(k) => (k.root.clone(), k.items.clone()),
@@ -744,6 +757,12 @@ pub fn apply(id: &WorkItemId, mut event: Event) -> Result<WorkItem, String> {
         }
     }
 
+    if matches!(next.state, ItemState::Shipped { .. }) {
+        if let Some(root) = project_root(&next.project) {
+            crate::self_update::landed(&root);
+        }
+    }
+
     // A stopped item's turn is told to stop too, so a run the user halted
     // does not go on working.
     if matches!(next.state, ItemState::Stopped { .. }) {
@@ -1072,6 +1091,7 @@ pub async fn answer_issue(id: &WorkItemId, comment: &str, close: bool) -> Result
     }
     let number = item.issue_number().unwrap_or_default();
     let root = project_root(&item.project).ok_or_else(|| format!("{id}'s project is gone."))?;
+    let _whole = crate::self_update::unbreakable().await;
     let url = crate::github::comment_issue(&root, number, comment).await?;
     let note = if close {
         crate::github::close_issue(&root, number)
@@ -1127,6 +1147,7 @@ async fn post_feedback(item: &WorkItem) -> Result<String, String> {
         .ok_or("It is not about a pull request.")?;
     let root =
         project_root(&item.project).ok_or_else(|| format!("{}'s project is gone.", item.id))?;
+    let _whole = crate::self_update::unbreakable().await;
     let posts = crate::github::feedback_posts(feedback);
     let id = item.id.clone();
     let sent = crate::github::post_feedback(&root, number, &posts, |key| {

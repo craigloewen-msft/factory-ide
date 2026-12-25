@@ -134,6 +134,7 @@ pub fn PlantPage() -> impl IntoView {
                     </details>
                 </div>
             </Show>
+            <super::update::UpdateSwitch/>
             {body}
         </div>
     }

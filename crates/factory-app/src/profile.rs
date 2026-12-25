@@ -387,6 +387,9 @@ pub struct Settings {
     /// is dispatched until it is switched back on.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub intake_paused: bool,
+    /// The server does not restart itself into newer builds of its own source.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub self_update_off: bool,
     /// The most agent runs in flight at once. Absent means the default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_slots: Option<usize>,

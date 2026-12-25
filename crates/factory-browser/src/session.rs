@@ -1548,6 +1548,29 @@ fn claim(profile: &Path) {
     let _ = std::fs::write(profile.join(OWNER_FILE), std::process::id().to_string());
 }
 
+/// Gives up every profile this server owns, for one about to replace itself.
+///
+/// The server that follows has the same process id, so to its
+/// [`sweep_orphans`] these browsers would still look owned and be left running.
+pub fn disown_all() {
+    disown_in(Path::new("/tmp"));
+}
+
+fn disown_in(root: &Path) {
+    let mine = std::process::id().to_string();
+    for entry in std::fs::read_dir(root).into_iter().flatten().flatten() {
+        let named = entry
+            .file_name()
+            .to_str()
+            .is_some_and(|n| n.starts_with(PROFILE_PREFIX));
+        let owner = entry.path().join(OWNER_FILE);
+        if named && std::fs::read_to_string(&owner).is_ok_and(|o| o.trim() == mine) {
+            // No process has the id 0, so this owner reads as dead.
+            let _ = std::fs::write(&owner, "0");
+        }
+    }
+}
+
 /// Whether a process is alive, without disturbing it.
 ///
 /// `/proc` rather than `kill(pid, 0)`: no unsafe, no signal, and no dependency
@@ -2148,6 +2171,23 @@ mod tests {
         assert_eq!(sweep_in(&root), 0);
         assert!(mine.is_dir(), "a live server's profile was deleted");
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn only_this_servers_own_profiles_are_given_up() {
+        let root = test_dir("disown");
+        let mine = root.join(format!("{PROFILE_PREFIX}000000000000000a"));
+        let theirs = root.join(format!("{PROFILE_PREFIX}000000000000000b"));
+        std::fs::create_dir_all(&mine).unwrap();
+        std::fs::create_dir_all(&theirs).unwrap();
+        claim(&mine);
+        std::fs::write(theirs.join(OWNER_FILE), "1").unwrap();
+
+        disown_in(&root);
+
+        assert_eq!(fate_of(&mine), Fate::Abandoned);
+        assert_eq!(fate_of(&theirs), Fate::Keep);
         let _ = std::fs::remove_dir_all(&root);
     }
 

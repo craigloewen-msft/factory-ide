@@ -160,3 +160,18 @@ body.resizing { user-select: none; cursor: col-resize; }
   .registration code { display: block; overflow-wrap: anywhere; margin: 4px 0 8px; }
   [role=alert] { color: var(--red); margin: 8px 0; }
 }
+
+// The factory updating itself: a line in the top bar, and why it failed.
+.topbar .update-notice { position: relative; display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
+// `.btn` is styled only inside `.factory-page`.
+.topbar .update-notice button {
+  background: var(--amber-soft); color: var(--amber); border: 1px solid var(--amber);
+  border-radius: 6px; padding: 2px 8px; font: inherit; cursor: pointer;
+}
+.topbar details.update-notice > summary { cursor: pointer; }
+.topbar .update-why {
+  position: absolute; top: calc(100% + 8px); right: 0; z-index: 50;
+  width: min(640px, 90vw); padding: 12px; white-space: normal;
+  background: var(--panel); border: 1px solid var(--line); border-radius: 6px;
+  pre { max-height: 50vh; overflow: auto; white-space: pre-wrap; font-size: 12px; }
+}

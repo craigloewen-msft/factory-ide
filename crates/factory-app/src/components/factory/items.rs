@@ -25,6 +25,11 @@ pub(crate) fn watch_items(state: KingdomState) {
                         state.items.set(items);
                     }
                 }
+                if let Ok(update) = crate::factory_api::update_status().await {
+                    if state.update.with_untracked(|now| now != &update) {
+                        state.update.set(update);
+                    }
+                }
                 if let Ok((requests, on)) = crate::factory_api::list_requests().await {
                     if state.requests.with_untracked(|now| now != &requests) {
                         state.requests.set(requests);

@@ -113,6 +113,16 @@ async fn watch_kingdom(mut socket: WebSocket) {
     // rather than missed. Same window, same reasoning as `watch`.
     let mut pulses = crate::events::subscribe_to_pulses();
 
+    let build = factory_core::ServerBuild {
+        build: crate::self_update::running_build(),
+    };
+    let Ok(build) = serde_json::to_string(&build) else {
+        return;
+    };
+    if socket.send(Message::Text(build.into())).await.is_err() {
+        return;
+    }
+
     // What makes reconnection free here too: the rail is handed every plan's
     // state as its first message and is immediately correct, with nothing to
     // replay.
