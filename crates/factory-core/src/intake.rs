@@ -115,7 +115,8 @@ impl SourceKind {
 
 /// Whether text from a source may steer what an agent does.
 ///
-/// Untrusted text can never widen a remit, touch standards or skip a gate. It
+/// Untrusted text can never widen a remit, touch standards or skip a gate --
+/// only the user's auto run setting passes one, for trusted text or not. It
 /// does not decide whether the request gets worked, only whether a line that
 /// changes code may start on it without the user confirming.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

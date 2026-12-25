@@ -12,8 +12,8 @@ use crate::gate::{self, ReviewReason};
 use crate::pipeline::{Executor, GatePolicy, Stage, StageKind};
 use crate::stop::{self, Remedy, RemedyKind, StopKind};
 use crate::work::{
-    CheckOutcome, CheckResult, Effect, Gate, ItemState, Landed, QcVerdict, ReportStatus, Risk,
-    StageReport, TrailKind, Verdict, WatchOutcome, WorkItem,
+    CheckOutcome, CheckResult, Effect, Gate, IssueRecommendation, ItemState, Landed, QcVerdict,
+    ReportStatus, Risk, StageReport, TrailKind, Verdict, WatchOutcome, WorkItem,
 };
 use crate::Timestamp;
 use serde::{Deserialize, Serialize};
@@ -35,6 +35,9 @@ pub enum Event {
     },
     /// The user judged it at QC.
     Verdict(Verdict),
+    /// Its project is on auto run, so its QC gate is passed without the user.
+    /// Taken only where [`auto_approvable`] says so.
+    AutoApproved,
     Shipped {
         commit: String,
         into: String,
@@ -88,6 +91,7 @@ impl Event {
             Event::Reported(_) => "take a report",
             Event::NoReport { .. } => "note a missing report",
             Event::Verdict(_) => "take a verdict",
+            Event::AutoApproved => "approve it by auto run",
             Event::Shipped { .. } | Event::ShipNeedsRework { .. } | Event::ShipRefused { .. } => {
                 "take a shipping result"
             }
@@ -526,6 +530,25 @@ pub fn advance(item: &WorkItem, event: Event, at: Option<Timestamp>) -> Result<W
             }
         },
 
+        // No verdict is recorded, because nobody judged it: the QC figures
+        // measure the user's own decisions. Its doubts stay for the same
+        // reason, so a later gate that does stop still shows them.
+        (ItemState::Waiting(_), Event::AutoApproved) if auto_approvable(item) => {
+            let gate = match item.line.spec_before_gate(item.stage) {
+                Some(spec) => {
+                    next.spec_approved = Some(spec);
+                    Station::DesignQc
+                }
+                None => Station::ShipQc,
+            };
+            next.log(
+                at,
+                TrailKind::Skipped,
+                format!("{} approved by auto run.", gate.label()),
+            );
+            enter(&mut next, item.stage + 1, at);
+        }
+
         (ItemState::Running, Event::Shipped { commit, into })
             if executor == Some(Executor::Ship) =>
         {
@@ -562,6 +585,25 @@ pub fn advance(item: &WorkItem, event: Event, at: Option<Timestamp>) -> Result<W
         next.updated_at = at;
     }
     Ok(next)
+}
+
+/// Whether the QC gate `item` waits at may be passed by auto run: it was
+/// created on auto run, it is not tied to a pull request -- approving one
+/// merges it on GitHub, or posts there, in the user's name -- and Design did
+/// not advise answering its issue instead of building.
+pub fn auto_approvable(item: &WorkItem) -> bool {
+    let pull_request = item.pull_request_number().is_some()
+        || item.feedback.is_some()
+        || item.line.needs_pull_request();
+    let answer_instead = item.awaits_issue_decision()
+        && item
+            .issue_verdict
+            .as_ref()
+            .is_some_and(|v| v.recommendation == IssueRecommendation::Comment);
+    item.auto_run
+        && matches!(&item.state, ItemState::Waiting(g) if !g.before)
+        && !pull_request
+        && !answer_instead
 }
 
 /// Moves a pull request's review onto the line that fixes its findings.
@@ -1458,6 +1500,90 @@ mod tests {
             Some(StageKind::Build),
             "the never gate is walked"
         );
+    }
+
+    #[test]
+    fn auto_run_passes_both_gates_without_a_verdict_and_keeps_doubts() {
+        let mut i = at_spec_gate(unreviewed_line());
+        i.auto_run = true;
+        let i = go(&i, Event::AutoApproved);
+        assert_eq!(i.stage_kind(), Some(StageKind::Build));
+        assert_eq!(i.spec_approved, Some(1));
+        let mut i = go(&i, Event::Dispatched);
+        i.doubts.push("the tests are thin".into());
+        let i = go(&i, report(&i, ReportStatus::Done));
+        assert!(matches!(i.state, ItemState::Waiting(_)));
+        let i = go(&i, Event::AutoApproved);
+        assert_eq!(i.stage_kind(), Some(StageKind::Ship));
+        assert!(i.verdicts.is_empty(), "nobody judged it");
+        assert!(!i.doubts.is_empty());
+        let said = |what: &str| i.trail.iter().any(|t| t.note.contains(what));
+        assert!(said("Design QC approved by auto run."));
+        assert!(said("Ship QC approved by auto run."));
+        assert!(said("the tests are thin"), "the doubt is on the record");
+    }
+
+    #[test]
+    fn auto_run_leaves_existing_pull_request_and_stopped_items_to_the_user() {
+        let refused = |i: &WorkItem| advance(i, Event::AutoApproved, AT).is_err();
+        let gated = |line: Pipeline| {
+            let mut i = at_spec_gate(line);
+            i.auto_run = true;
+            i
+        };
+        let pull = || crate::intake::External {
+            key: "pr:o/r#4".into(),
+            number: 4,
+            url: "https://github.com/o/r/pull/4".into(),
+        };
+        assert!(!refused(&gated(Pipeline::feature())));
+
+        // Saved before auto run existed: no field, so not on it.
+        let mut old = serde_json::to_value(gated(Pipeline::feature())).unwrap();
+        old.as_object_mut().unwrap().remove("auto_run");
+        assert!(refused(&serde_json::from_value(old).unwrap()));
+
+        let mut fix = gated(Pipeline::feature());
+        fix.fixes = Some(pull());
+        assert!(refused(&fix));
+        let mut feedback = gated(Pipeline::feature());
+        feedback.feedback = Some(Default::default());
+        assert!(refused(&feedback));
+        let mut review = reviewed(&at_review(Pipeline::pr_review()), &[]);
+        review.auto_run = true;
+        assert!(matches!(review.state, ItemState::Waiting(_)));
+        assert!(refused(&review));
+        review.line = Pipeline::feature();
+        review.external = Some(pull());
+        assert!(refused(&review));
+
+        let stopped = go(
+            &gated(Pipeline::feature()),
+            Event::Stop {
+                why: "you stopped it".into(),
+                kind: StopKind::Question,
+            },
+        );
+        assert!(refused(&stopped));
+    }
+
+    #[test]
+    fn auto_run_fixes_an_issue_but_never_overrules_advice_to_answer_it() {
+        for (recommendation, passes) in [
+            (IssueRecommendation::Fix, true),
+            (IssueRecommendation::Comment, false),
+        ] {
+            let mut i = issue_item(unreviewed_line());
+            i.auto_run = true;
+            let i = go(
+                &i,
+                Event::Reported(StageReport {
+                    issue: Some(answer(recommendation)),
+                    ..report_of(&i)
+                }),
+            );
+            assert_eq!(advance(&i, Event::AutoApproved, AT).is_ok(), passes);
+        }
     }
 
     #[test]

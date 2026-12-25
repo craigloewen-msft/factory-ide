@@ -388,6 +388,95 @@ async fn an_order_is_built_reviewed_and_shipped() {
     assert_eq!(saved[0].state, shipped.state);
 }
 
+/// [`line`] with a design and its gate in front, so both QC gates are walked.
+fn designed_line() -> Pipeline {
+    let mut line = line();
+    let mut spec = Stage::of(StageKind::Spec);
+    spec.model = Some(crate::llm::mock::MODEL_ID.into());
+    let gate = line.stages[1].clone();
+    line.stages.splice(0..0, [spec, gate]);
+    line
+}
+
+async fn auto_run(on: bool) {
+    let root = lock().unwrap().root.clone();
+    crate::factory_api::set_auto_run(root, "c1".into(), on)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_new_order_on_auto_run_ships_with_no_input() {
+    let _gate = GLOBAL_KINGDOM.lock().await;
+    let floor = floor();
+    auto_run(true).await;
+    let id = engine::create(&CityId::new("c1"), "Add a greeting", designed_line())
+        .unwrap()
+        .id;
+    let shipped = until(&id, "shipped", |i| {
+        assert!(
+            !matches!(i.state, ItemState::Waiting(_)),
+            "never seen waiting"
+        );
+        i.state.is_settled()
+    })
+    .await;
+    assert!(matches!(shipped.state, ItemState::Shipped { .. }));
+    assert!(shipped.verdicts.is_empty());
+    let tree = git(&floor.project, &["ls-tree", "-r", "--name-only", "main"]);
+    assert!(tree.contains(&format!(".factory-demo/{id}.md")), "{tree}");
+}
+
+/// Only orders created while their project is on auto run are on it, and
+/// turning it off holds even those at their next gate.
+#[tokio::test]
+async fn auto_run_applies_to_new_orders_only_and_can_be_turned_off() {
+    use crate::factory_api::{auto_run_projects, set_auto_run};
+    let _gate = GLOBAL_KINGDOM.lock().await;
+    let _floor = floor();
+    let create = || {
+        engine::create(&CityId::new("c1"), "Add a greeting", designed_line())
+            .unwrap()
+            .id
+    };
+    let waiting = |i: &WorkItem| matches!(i.state, ItemState::Waiting(_));
+
+    let at_gate = create();
+    until(&at_gate, "Design QC", waiting).await;
+    let queued = create();
+    auto_run(true).await;
+    assert!(auto_run_projects().await.unwrap().projects[0].on);
+
+    // Already waiting: left alone, and stopped again at Ship QC.
+    engine::tick();
+    assert!(waiting(&engine::item(&at_gate).unwrap()));
+    engine::apply(&at_gate, Event::Verdict(factory_core::Verdict::Accept)).unwrap();
+    let i = until(&at_gate, "Ship QC", waiting).await;
+    assert_eq!(i.stage, 3);
+    // Only queued when it was turned on: stops too.
+    let i = until(&queued, "Design QC", waiting).await;
+    assert_eq!(i.stage, 1);
+
+    let new = create();
+    until(&new, "past Design QC", |i| i.stage == 2).await;
+    auto_run(false).await;
+    let i = until(&new, "Ship QC", waiting).await;
+    assert_eq!(i.stage, 3);
+
+    // A setting that cannot be read approves nothing.
+    let root = lock().unwrap().root.clone();
+    let file = crate::profile::kingdom_dir(Path::new(&root)).join("auto-run.json");
+    std::fs::write(file, "not json").unwrap();
+    assert!(auto_run_projects().await.is_err());
+    assert!(!engine::item(&create()).unwrap().auto_run);
+
+    for (root, project) in [(root.as_str(), "missing"), ("another root", "c1")] {
+        assert!(set_auto_run(root.into(), project.into(), true)
+            .await
+            .is_err());
+    }
+}
+
 #[tokio::test]
 async fn a_landing_with_pending_cleanup_is_recorded_once_with_a_warning() {
     let _gate = GLOBAL_KINGDOM.lock().await;
@@ -1095,6 +1184,9 @@ async fn a_review_request_is_reviewed_on_its_line() {
     std::fs::write(gh.join("pr7.json"), pull.to_string()).unwrap();
 
     assert_eq!(intake::poll().await, Ok(1));
+    // Turned on after the request arrived: its order is still new, and still
+    // waits, because it is a pull request's.
+    auto_run(true).await;
     let id = requests()[0].id.clone();
     let r = settled(&id).await;
     let RequestState::Dispatched { item } = &r.state else {
@@ -1103,6 +1195,7 @@ async fn a_review_request_is_reviewed_on_its_line() {
     assert_eq!(r.triage.as_ref().unwrap().line, "pr-review");
 
     let item = until(item, "QC", |i| matches!(i.state, ItemState::Waiting(_))).await;
+    assert!(item.auto_run);
     let run = item.run.clone().expect("the review ran");
     let plan = lock().unwrap().plan(&run).cloned().unwrap();
     assert_eq!(plan.permissions, factory_core::Permissions::Review);

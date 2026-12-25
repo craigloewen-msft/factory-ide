@@ -11,6 +11,11 @@
 > escape, risk-based gating and the audit sample are removed. A line's QC
 > stages alone decide which reviews an item goes through: each gate is
 > `always` or `never`. Read every mention of autonomy below as history.
+>
+> **Auto run (WO-376):** the user can put a project on auto run on the Lines
+> screen. Orders created there afterwards are approved at Design QC and Ship QC
+> without him. Work tied to a pull request, and an issue Design advises
+> answering rather than fixing, still wait for him.
 
 ## 1. The pivot in one paragraph
 

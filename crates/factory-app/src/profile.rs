@@ -12,6 +12,7 @@
 //!     kingdom.json              which root this folder is for
 //!     projects.json             explicit Windows checkout registrations
 //!     isolation.json            overrides for new work by project ID
+//!     auto-run.json             projects whose new orders pass QC on their own
 //!     plans/<id>.json           (see `store.rs`)
 //!     plans/<id>--<slug>.md     the plan itself, filed when its worktree goes
 //!     archive/<id>.patch
@@ -287,12 +288,38 @@ type Overrides = std::collections::BTreeMap<factory_core::CityId, factory_core::
 /// A missing file means no overrides. A broken one must not silently weaken
 /// isolation or be overwritten on the next edit.
 pub fn project_isolations(root: &Path) -> Result<Overrides, String> {
-    let path = kingdom_dir(root).join("isolation.json");
+    project_choices(root, "isolation.json")
+}
+
+type AutoRun = std::collections::BTreeSet<factory_core::CityId>;
+
+/// The projects whose new orders pass QC without the user. A broken file is
+/// an error, never "all of them", and is not overwritten on the next edit.
+pub fn auto_run_projects(root: &Path) -> Result<AutoRun, String> {
+    project_choices(root, "auto-run.json")
+}
+
+/// Call with the factory locked, as with [`save_project_isolation`].
+pub fn save_auto_run(root: &Path, project: factory_core::CityId, on: bool) -> Result<(), String> {
+    let mut choices = auto_run_projects(root)?;
+    if on {
+        choices.insert(project);
+    } else {
+        choices.remove(&project);
+    }
+    save_project_choices(root, "auto-run.json", &choices)
+}
+
+fn project_choices<T: Default + serde::de::DeserializeOwned>(
+    root: &Path,
+    file: &str,
+) -> Result<T, String> {
+    let path = kingdom_dir(root).join(file);
     match std::fs::read(&path) {
         Ok(bytes) => {
             serde_json::from_slice(&bytes).map_err(|e| format!("Invalid {}: {e}", path.display()))
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Overrides::new()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(T::default()),
         Err(e) => Err(format!("Cannot read {}: {e}", path.display())),
     }
 }
@@ -309,12 +336,16 @@ pub fn save_project_isolation(
     } else {
         choices.remove(&project);
     }
+    save_project_choices(root, "isolation.json", &choices)
+}
+
+fn save_project_choices(root: &Path, file: &str, choices: &impl Serialize) -> Result<(), String> {
     let dir = kingdom_dir(root);
-    let bytes = serde_json::to_vec_pretty(&choices).map_err(|e| e.to_string())?;
-    let tmp = dir.join(".isolation.json.tmp");
+    let bytes = serde_json::to_vec_pretty(choices).map_err(|e| e.to_string())?;
+    let tmp = dir.join(format!(".{file}.tmp"));
     std::fs::write(&tmp, bytes)
-        .and_then(|()| std::fs::rename(tmp, dir.join("isolation.json")))
-        .map_err(|e| format!("Could not save project isolation: {e}"))
+        .and_then(|()| std::fs::rename(tmp, dir.join(file)))
+        .map_err(|e| format!("Could not save {file}: {e}"))
 }
 
 /// Durable settings: what the user chose, remembered between runs.
@@ -719,6 +750,28 @@ mod tests {
         assert!(std::fs::read_to_string(path)
             .unwrap()
             .contains("unsupported"));
+    }
+
+    #[test]
+    fn auto_run_is_folder_scoped_and_a_broken_file_is_an_error_not_a_yes() {
+        use factory_core::CityId;
+        let dir = tempfile::tempdir().unwrap();
+        let _profile = Profile::at(dir.path());
+        let first = dir.path().join("a/dev");
+        let second = dir.path().join("b/dev");
+        let project = CityId::new("web");
+        assert!(auto_run_projects(&first).unwrap().is_empty());
+        save_auto_run(&first, project.clone(), true).unwrap();
+        save_auto_run(&first, CityId::new("docs"), true).unwrap();
+        save_auto_run(&first, CityId::new("docs"), false).unwrap();
+        assert!(auto_run_projects(&first).unwrap().iter().eq([&project]));
+        assert!(auto_run_projects(&second).unwrap().is_empty());
+
+        let path = kingdom_dir(&first).join("auto-run.json");
+        std::fs::write(&path, "not json").unwrap();
+        assert!(auto_run_projects(&first).is_err());
+        assert!(save_auto_run(&first, project, true).is_err());
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "not json");
     }
 
     #[test]

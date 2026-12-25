@@ -405,6 +405,52 @@ pub async fn set_project_isolation(
         .map_err(fail)
 }
 
+/// Which projects are on auto run, for the lines screen.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct AutoRun {
+    /// The folder these projects are in, handed back with a change.
+    pub root: String,
+    pub projects: Vec<AutoRunProject>,
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct AutoRunProject {
+    pub id: factory_core::CityId,
+    pub name: String,
+    pub on: bool,
+}
+
+#[server(AutoRunProjects, "/api")]
+pub async fn auto_run_projects() -> Result<AutoRun, ServerFnError> {
+    let k = crate::api::lock()?;
+    let on = crate::profile::auto_run_projects(std::path::Path::new(&k.root)).map_err(fail)?;
+    Ok(AutoRun {
+        root: k.root.clone(),
+        projects: k
+            .cities
+            .iter()
+            .map(|c| AutoRunProject {
+                id: c.id.clone(),
+                name: k.project_label(c),
+                on: on.contains(&c.id),
+            })
+            .collect(),
+    })
+}
+
+/// Whether new orders in `project` pass Design QC and Ship QC on their own.
+#[server(SetAutoRun, "/api")]
+pub async fn set_auto_run(root: String, project: String, on: bool) -> Result<(), ServerFnError> {
+    let k = crate::api::lock()?;
+    let project = factory_core::CityId::new(project);
+    if k.root != root || k.city(&project).is_none() {
+        return Err(fail(
+            "This project is no longer open. Refresh Lines and try again.",
+        ));
+    }
+    crate::profile::save_auto_run(std::path::Path::new(&k.root), project, on).map_err(fail)
+}
+
 /// Global lines, project choices and actual live runs are distinct: a default
 /// can change without any of the running work changing with it.
 #[server(PlantStatusNow, "/api")]

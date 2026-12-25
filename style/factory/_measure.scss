@@ -71,6 +71,13 @@
     .now { color: var(--muted); font-size: 11px; overflow-wrap: anywhere; }
   }
 
+  .auto-run-projects {
+    display: flex; flex-wrap: wrap; gap: 8px 18px;
+    label { display: flex; align-items: center; gap: 6px; min-width: 0; overflow-wrap: anywhere; cursor: pointer; }
+    input { flex: none; margin: 0; accent-color: var(--amber); }
+  }
+  .auto-run .callout { margin: 12px 0 0; }
+
   .line-head { align-items: baseline; flex-wrap: wrap; gap: 4px 10px; overflow-wrap: anywhere; }
   .line-head h3 { font-size: 14px; }
   .line-track { display: flex; gap: 5px; margin: 12px 0; }

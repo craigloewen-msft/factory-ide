@@ -680,23 +680,34 @@ pub fn apply(id: &WorkItemId, mut event: Event) -> Result<WorkItem, String> {
                 line.isolation = factory_core::Isolation::Sealed;
             }
         }
-        let next = flow::advance(&before, event.clone(), Timestamp::now()).map_err(|r| r.0)?;
+        let mut next = flow::advance(&before, event.clone(), Timestamp::now()).map_err(|r| r.0)?;
+        let mut steps = vec![(before.stage, event, next.clone())];
+        // An event that leaves an item at a gate has just brought it there.
+        // Auto run passes it in the same step, so it is never saved, or
+        // shown, as waiting on the user.
+        while auto_run_now(&root, &next) {
+            let stage = next.stage;
+            next = flow::advance(&next, Event::AutoApproved, Timestamp::now()).map_err(|r| r.0)?;
+            steps.push((stage, Event::AutoApproved, next.clone()));
+        }
         k.items[index] = next.clone();
         if let Err(e) = store::save(&root, &next) {
             leptos::logging::warn!("could not save {id}: {e}");
         }
-        let _ = store::append_event(
-            &root,
-            &store::EventRecord {
-                at: Timestamp::now(),
-                item: id.clone(),
-                line: next.line.id.clone(),
-                stage: before.stage,
-                event,
-                state: next.state.clone(),
-                to_stage: next.stage,
-            },
-        );
+        for (stage, event, after) in steps {
+            let _ = store::append_event(
+                &root,
+                &store::EventRecord {
+                    at: Timestamp::now(),
+                    item: id.clone(),
+                    line: after.line.id.clone(),
+                    stage,
+                    event,
+                    state: after.state,
+                    to_stage: after.stage,
+                },
+            );
+        }
         // A discussion reads the run's worktree, which a verdict may merge,
         // set aside or hand back to the line: once the item leaves QC, any
         // discussion about it is halted and closed.
@@ -744,6 +755,23 @@ pub fn apply(id: &WorkItemId, mut event: Event) -> Result<WorkItem, String> {
 
     nudge();
     Ok(next)
+}
+
+/// Whether auto run passes the gate `item` is at. The project is asked about
+/// now as well as when the item was created, so turning auto run off holds
+/// the item at its next gate. A setting that cannot be read means no.
+fn auto_run_now(root: &std::path::Path, item: &WorkItem) -> bool {
+    flow::auto_approvable(item) && on_auto_run(root, &item.project)
+}
+
+fn on_auto_run(root: &std::path::Path, project: &CityId) -> bool {
+    match crate::profile::auto_run_projects(root) {
+        Ok(on) => on.contains(project),
+        Err(e) => {
+            leptos::logging::warn!("auto run is off: {e}");
+            false
+        }
+    }
 }
 
 /// Changes an item outside the state machine's events: the watch on shipped
@@ -840,6 +868,7 @@ pub(super) fn create_locked(
         .get(project)
         .copied();
     item.line.isolation = item.line.isolation.for_project(item.project_isolation);
+    item.auto_run = on_auto_run(&root, project);
     shape(&mut item);
     flow::enter(&mut item, 0, at);
     store::save(&root, &item).map_err(|e| format!("Could not record the order: {e}"))?;

@@ -2,16 +2,19 @@
 //! walks, the model each agent station runs on, which QC gates stop, and
 //! its settings.
 //!
-//! Which reviews an item goes through is the line's stages and nothing
-//! else: a QC gate stops every item or none. Lines are global settings, the
-//! same for every project: every edit is written to the user's own
-//! `~/.factory/lines/<id>.toml`, copied from the built-in line first if need be.
+//! Lines are global settings, the same for every project: every edit is
+//! written to the user's own `~/.factory/lines/<id>.toml`, copied from the
+//! built-in line first if need be. The exception is auto run, chosen per
+//! project: new orders there pass the QC gates a line would stop them at.
 
 use crate::app::KingdomState;
 use crate::factory_api::LineCard;
 use factory_core::flow::Station;
-use factory_core::{Executor, GatePolicy, Isolation, ModelEffort, ModelOption, Risk, StageKind};
+use factory_core::{
+    CityId, Executor, GatePolicy, Isolation, ModelEffort, ModelOption, Risk, StageKind,
+};
 use leptos::prelude::*;
+use std::collections::BTreeSet;
 
 #[component]
 pub fn LinesPage() -> impl IntoView {
@@ -29,6 +32,7 @@ pub fn LinesPage() -> impl IntoView {
         Models { options, defaults }
     });
     provide_context(models);
+    let auto_run = RwSignal::new(BTreeSet::<CityId>::new());
     let reload_models = Callback::new(move |note: String| {
         set_notice.set(Some(note));
         models.refetch();
@@ -57,7 +61,7 @@ pub fn LinesPage() -> impl IntoView {
                     })}
                 {cards
                     .into_iter()
-                    .map(|card| view! { <LineView card=card reload=reload/> })
+                    .map(|card| view! { <LineView card=card auto_run=auto_run reload=reload/> })
                     .collect_view()}
             }
             .into_any()
@@ -83,6 +87,7 @@ pub fn LinesPage() -> impl IntoView {
             {move || notice.get().map(|n| view! { <div class="callout green small">{n}</div> })}
             <FactoryDefaults reload=reload_models/>
             <DefaultModels reload=reload_models/>
+            <AutoRun on=auto_run/>
             <section class="lines-overview">
                 <h2>"Lines in use"</h2>
                 <p class="sub">"Each line's stations, in the order work walks them. Hover a station for what it does."</p>
@@ -111,10 +116,104 @@ fn station_blurb(station: Station) -> &'static str {
     }
 }
 
-fn policy_label(gate: GatePolicy) -> &'static str {
+/// `auto_run` is whether any project's orders pass this line's gates.
+fn policy_label(gate: GatePolicy, auto_run: bool) -> &'static str {
     match gate {
+        GatePolicy::Always if auto_run => "stops, except auto run",
         GatePolicy::Always => "stops every item",
         GatePolicy::Never => "never stops",
+    }
+}
+
+/// Which projects' new orders pass Design QC and Ship QC without the user.
+/// `on` is the page's copy of the choice, which the lines below read too.
+#[component]
+fn AutoRun(on: RwSignal<BTreeSet<CityId>>) -> impl IntoView {
+    let choices = LocalResource::new(crate::factory_api::auto_run_projects);
+    let error = RwSignal::new(None::<String>);
+    Effect::new(move |_| {
+        if let Some(Ok(c)) = choices.get() {
+            on.set(
+                c.projects
+                    .into_iter()
+                    .filter(|p| p.on)
+                    .map(|p| p.id)
+                    .collect(),
+            );
+        }
+    });
+    view! {
+        <section class="default-models auto-run">
+            <h2>"Auto run"</h2>
+            <p class="sub">
+                "New orders in these projects are approved at Design QC and Ship QC without \
+                 you, and ship on their own. Existing orders, and anything tied to a pull \
+                 request, still wait for you."
+            </p>
+            {move || match choices.get() {
+                None => view! { <p class="sub">"Reading the projects\u{2026}"</p> }.into_any(),
+                Some(Err(e)) => view! { <div class="callout red small" role="alert">{e.to_string()}</div> }.into_any(),
+                Some(Ok(c)) if c.projects.is_empty() => view! { <p class="sub">"No projects in this folder."</p> }.into_any(),
+                Some(Ok(c)) => view! {
+                    <div class="auto-run-projects">
+                        {c.projects
+                            .into_iter()
+                            .map(|p| view! { <AutoRunBox root=c.root.clone() id=p.id name=p.name on=on error=error/> })
+                            .collect_view()}
+                    </div>
+                }
+                .into_any(),
+            }}
+            {move || error.get().map(|e| view! { <div class="callout red small" role="alert">{e}</div> })}
+        </section>
+    }
+}
+
+/// One project's checkbox. It is saved as it is ticked, and goes back to
+/// what it was if that fails.
+#[component]
+fn AutoRunBox(
+    root: String,
+    id: CityId,
+    name: String,
+    on: RwSignal<BTreeSet<CityId>>,
+    error: RwSignal<Option<String>>,
+) -> impl IntoView {
+    let mark = move |id: CityId, ticked: bool| {
+        on.try_update(|s| if ticked { s.insert(id) } else { s.remove(&id) });
+    };
+    let project = id.clone();
+    let save = Action::new(move |ticked: &bool| {
+        let (ticked, id) = (*ticked, project.clone());
+        let request = crate::factory_api::set_auto_run(root.clone(), id.to_string(), ticked);
+        async move {
+            match request.await {
+                Ok(()) => {
+                    error.try_set(None);
+                }
+                Err(e) => {
+                    mark(id, !ticked);
+                    error.try_set(Some(e.to_string()));
+                }
+            }
+        }
+    });
+    let pending = save.pending();
+    let shown = id.clone();
+    view! {
+        <label>
+            <input
+                type="checkbox"
+                prop:checked=move || on.with(|s| s.contains(&shown))
+                disabled=move || pending.get()
+                on:change=move |ev| {
+                    let ticked = event_target_checked(&ev);
+                    mark(id.clone(), ticked);
+                    save.dispatch(ticked);
+                }
+            />
+            {name}
+        </label>
     }
 }
 
@@ -231,8 +330,14 @@ fn EffortPick(
 
 /// One line in the overview: its stations in order, with what each does.
 #[component]
-fn LineView(card: LineCard, reload: Callback<String>) -> impl IntoView {
+fn LineView(
+    card: LineCard,
+    auto_run: RwSignal<BTreeSet<CityId>>,
+    reload: Callback<String>,
+) -> impl IntoView {
     let line = card.line.clone();
+    // Auto run never approves work tied to a pull request.
+    let own_work = !line.needs_pull_request();
     let track = Station::ALL
         .into_iter()
         .filter_map(|station| {
@@ -242,21 +347,25 @@ fn LineView(card: LineCard, reload: Callback<String>) -> impl IntoView {
             if here.is_empty() {
                 return None;
             }
-            let note = here
-                .iter()
-                .map(|&i| {
-                    let s = &line.stages[i];
-                    match s.kind.executor() {
-                        Executor::Gate => policy_label(s.gate).to_string(),
-                        _ => s.kind.label().to_string(),
-                    }
-                })
-                .collect::<Vec<_>>()
-                .join(", ");
+            let stages: Vec<_> = here.iter().map(|&i| line.stages[i].clone()).collect();
+            let note = move || {
+                let auto = own_work && auto_run.with(|s| !s.is_empty());
+                stages
+                    .iter()
+                    .map(|s| match s.kind.executor() {
+                        Executor::Gate => policy_label(s.gate, auto),
+                        _ => s.kind.label(),
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
             Some(view! {
                 <span class="line-step" class:gate=station.is_gate() title=station_blurb(station)>
                     <b>{station.label()}</b>
-                    {(note != station.label()).then(|| view! { <span class="tiny muted">{format!(" {note}")}</span> })}
+                    {move || {
+                        let note = note();
+                        (note != station.label()).then(|| view! { <span class="tiny muted">{format!(" {note}")}</span> })
+                    }}
                 </span>
             })
         })

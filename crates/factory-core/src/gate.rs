@@ -2,8 +2,10 @@
 //!
 //! Which reviews an item goes through is fixed by its line: a QC stage whose
 //! gate is `always` stops every item, one whose gate is `never` stops none.
-//! Nothing else -- risk, an audit sample, an approved proposal -- changes
-//! that. [`review_reasons`] says what the user should look at when a gate
+//! Nothing about the item -- risk, an audit sample, an approved proposal --
+//! changes that. The one exception is the user's own: a project he put on
+//! auto run passes its new items through ([`crate::flow::auto_approvable`]).
+//! [`review_reasons`] says what the user should look at when a gate
 //! stops; the doubts and guard warnings it adds inform, they never decide.
 
 use crate::work::{TrailKind, WorkItem};

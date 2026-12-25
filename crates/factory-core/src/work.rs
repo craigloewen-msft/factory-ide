@@ -659,8 +659,8 @@ pub struct WorkItem {
     /// delivered work against it.
     #[serde(default)]
     pub spec: Option<String>,
-    /// The Spec stage whose proposal the user approved. Once he has, the
-    /// rework knows the plan was already agreed.
+    /// The Spec stage whose proposal was approved, by the user or by auto
+    /// run. After that the rework knows the plan was already agreed.
     #[serde(default)]
     pub spec_approved: Option<usize>,
     /// The latest checks, from Ship.
@@ -724,6 +724,11 @@ pub struct WorkItem {
     /// Saved for a review that later changes lines without changing orders.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_isolation: Option<crate::Isolation>,
+    /// Whether its project was on auto run when it was created. Only such an
+    /// item can be approved without the user, so turning auto run on never
+    /// touches work that already exists. See [`crate::flow::auto_approvable`].
+    #[serde(default)]
+    pub auto_run: bool,
     /// Stronger isolation than its line's, when the item needs it: untrusted
     /// text, or a port it could not share.
     #[serde(default)]
@@ -859,6 +864,7 @@ impl WorkItem {
             repro_red: None,
             waived: Vec::new(),
             project_isolation: None,
+            auto_run: false,
             isolation: None,
             waiting_on: None,
             doing: None,

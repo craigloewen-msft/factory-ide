@@ -162,8 +162,9 @@ impl fmt::Display for StageKind {
     }
 }
 
-/// Whether a QC gate stops for the user. The line decides, and only the
-/// line: the same stages give the same reviews for every item.
+/// Whether a QC gate stops for the user. The line decides, the same for every
+/// item, except where the user put a project on auto run
+/// ([`crate::flow::auto_approvable`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum GatePolicy {
     /// Every item stops here. `Policy` is what this was called when autonomy

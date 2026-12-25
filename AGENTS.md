@@ -82,6 +82,7 @@ the factory adds):
 | the andon, a stop, a remedy | `ItemState::Stopped`, `StopKind`, `Remedy`, `stop.rs` |
 | a lease, waiting behind someone | `LeaseBook`, `Leased`, `factory/leases.rs` |
 | a QC gate that stops every item, or none | `GatePolicy::Always` / `Never` |
+| auto run | `WorkItem::auto_run`, `flow::auto_approvable`, `Event::AutoApproved` |
 | why this needs you | `gate::review_reasons`, `ReviewReason` |
 | an escape, the shipped ledger | `WatchOutcome::Escaped`, `factory/watch.rs`, `LedgerPage` |
 | the metrics screen | `insights::compute`, `MetricsPage` |
@@ -152,6 +153,7 @@ setting still reads its older `KINGDOM_*` name (`profile::env`):
   kingdoms/<key>/
     kingdom.json               which root this folder is for
     isolation.json             project defaults edited on Plant & resources
+    auto-run.json              projects on auto run, edited on Lines
     plans/<plan-id>.json       one document per plan
     items/WO-n.json            one document per work item
     requests/RQ-n.json         one document per request intake took in
