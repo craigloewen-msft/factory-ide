@@ -59,6 +59,8 @@ crates/
                     stops is the line's alone: `always` or `never`. Pure
     metrics.rs      Throughput, lead time, first-pass yield and its p-chart,
                     escapes, cost, the value stream -- from items. Pure
+    insights.rs     What the metrics screen shows. `insights/time.rs` splits
+                    each order's life into working and waiting time. Pure
     charter.rs      .factory/charter.md, and its sensitive-path globs. Pure
     sample.rs       Placeholder starter plans (proving grounds only)
     mockdata/       The Proving Grounds: synthetic fixtures, in Rust.

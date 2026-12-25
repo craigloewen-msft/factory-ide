@@ -230,6 +230,10 @@
   .dash-filters h1 { margin-right: auto; }
   .measure > .stack { margin: 6px 0 12px; }
   .measure > .stack:empty { display: none; }
+  .time-split { display: flex; flex-direction: column; gap: 6px; }
+  .time-key { display: flex; flex-wrap: wrap; gap: 4px 20px; }
+  .time-key .swatch { display: inline-block; margin-right: 6px; }
+  .waiting .rank-bar i.grey { --tone: var(--amber); }
   .dash-filter select { max-width: 240px; }
   .metric-nav, .modes { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
   .station-switch .on { color: var(--amber); }

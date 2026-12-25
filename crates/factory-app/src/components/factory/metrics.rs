@@ -116,7 +116,12 @@ pub fn MetricsPage() -> impl IntoView {
     });
     let param =
         move |key: &'static str| Memo::new(move |_| query.with(|q| q.get(key)).unwrap_or_default());
-    let (model, tab, station) = (param("model"), param("tab"), param("station"));
+    let (model, tab, station, time) = (
+        param("model"),
+        param("tab"),
+        param("station"),
+        param("time"),
+    );
     let project = Memo::new(move |_| {
         query
             .with(|q| q.get("project"))
@@ -181,9 +186,14 @@ pub fn MetricsPage() -> impl IntoView {
     let body = move || {
         let key = selection.get();
         data.with(|result| match result.as_ref().filter(|(k, _)| k == &key) {
-            Some((_, Ok(m))) => {
-                super::dashboard::panel(m, &tab.get(), station.get() != "ship", key.2, &key.1)
-            }
+            Some((_, Ok(m))) => super::dashboard::panel(
+                m,
+                &tab.get(),
+                station.get() != "ship",
+                key.2,
+                &key.1,
+                &time.get(),
+            ),
             Some((_, Err(e))) => view! {<div class="callout red">{e.to_string()}</div>}.into_any(),
             None => view! {<p class="sub">"Measuring…"</p>}.into_any(),
         })
@@ -198,11 +208,16 @@ pub fn MetricsPage() -> impl IntoView {
                 </div>
                 <div class="metric-nav">
                     <div class="dash-tabs" role="group" aria-label="Metrics views">
-                        {switch("tab",tab,&[("performance","Performance"),("flow","Flow"),("quality","Quality after shipping"),("cost","Cost & usage")])}
+                        {switch("tab",tab,&[("performance","Performance"),("flow","Flow"),("quality","Quality after shipping"),("cost","Cost & usage"),("time","Time spent")])}
                     </div>
-                    <Show when=move || !matches!(tab.get().as_str(),"flow"|"quality"|"cost")>
+                    <Show when=move || !matches!(tab.get().as_str(),"flow"|"quality"|"cost"|"time")>
                         <div class="dash-tabs station-switch" role="group" aria-label="QC station">
                             {switch("station",station,&[("design","Design QC"),("ship","Ship QC")])}
+                        </div>
+                    </Show>
+                    <Show when=move || tab.get() == "time">
+                        <div class="dash-tabs station-switch" role="group" aria-label="Kind of time">
+                            {switch("time",time,&[("working","Working"),("waiting","Waiting"),("both","Both")])}
                         </div>
                     </Show>
                 </div>

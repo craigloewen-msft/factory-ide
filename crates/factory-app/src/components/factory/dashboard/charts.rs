@@ -149,6 +149,7 @@ pub(super) fn columns(
                     let text = match unit {
                         Unit::Count => format!("{} {} · {}", r.value, r.label, pct(Some(r.share))),
                         Unit::Dollars => usd(r.usd),
+                        Unit::Hours => format!("{} {}", amount(unit, r.value), r.label),
                         _ => format!("{} tokens", r.value),
                     };
                     let title = format!("{period} · {text}");
@@ -221,7 +222,7 @@ pub(super) fn first_pass(chart: &[ChartDay], first: &Series, range: DateRange) -
     view! {{lines(points,range,1.,Unit::Count)}<div class="limits-note tiny muted">"Dashed lines: previous 60 days’ average and 3σ limits."{flags}</div>}
 }
 
-pub(super) fn lead(series: &Series, range: DateRange) -> impl IntoView {
+pub(super) fn lead(series: &Series, range: DateRange, unit: Unit) -> impl IntoView {
     let mut max = 1.;
     let points = series
         .iter()
@@ -234,8 +235,8 @@ pub(super) fn lead(series: &Series, range: DateRange) -> impl IntoView {
             let title = format!(
                 "{} · median {} · P90 {}",
                 label(day),
-                span(Some(median as i64)),
-                span(Some(p90 as i64))
+                amount(unit, median),
+                amount(unit, p90)
             );
             Point {
                 day,
@@ -246,7 +247,7 @@ pub(super) fn lead(series: &Series, range: DateRange) -> impl IntoView {
             }
         })
         .collect();
-    lines(points, range, max, Unit::Ms)
+    lines(points, range, max, unit)
 }
 
 fn lines(points: Vec<Point>, range: DateRange, max: f64, unit: Unit) -> AnyView {
@@ -255,10 +256,10 @@ fn lines(points: Vec<Point>, range: DateRange, max: f64, unit: Unit) -> AnyView 
             .into_any();
     }
     let pick = Pick::new(None);
-    let peak = if unit == Unit::Ms {
-        span(Some(max as i64))
-    } else {
+    let peak = if unit == Unit::Count {
         "100%".into()
+    } else {
+        amount(unit, max)
     };
     let tip = RwSignal::new(String::new());
     let x = |day: i64| (day - range.from) as f64 * 98. / (range.days() - 1).max(1) as f64 + 1.;

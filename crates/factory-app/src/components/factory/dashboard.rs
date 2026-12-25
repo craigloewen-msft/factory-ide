@@ -10,13 +10,15 @@ use factory_core::{WatchOutcome, WorkItem};
 use leptos::prelude::*;
 
 mod charts;
+mod time;
 use charts::*;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Unit {
     Tokens,
     Ms,
-    MsPerOrder,
+    Hours,
+    HoursPerOrder,
     Count,
     Dollars,
 }
@@ -35,7 +37,8 @@ fn amount(unit: Unit, v: f64) -> String {
     match unit {
         Unit::Dollars => usd(Some(v)),
         Unit::Tokens => tokens(v),
-        Unit::Ms | Unit::MsPerOrder => span(Some(v as i64)),
+        Unit::Ms => span(Some(v as i64)),
+        Unit::Hours | Unit::HoursPerOrder => time::hours(v as i64),
         Unit::Count => format!("{v:.0}"),
     }
 }
@@ -45,7 +48,8 @@ fn tone(key: &str) -> &'static str {
     match key {
         "accepted" | "verified" | "shipped" => "green",
         "changes" | "rework" | "watching" => "amber",
-        "fix" | "done" | "cost" => "blue",
+        "waiting" | "you" | "queued" | "stopped" | "quiet" => "amber",
+        "fix" | "done" | "cost" | "working" => "blue",
         "closed" | "floor" => "violet",
         "scrapped" | "escaped" => "red",
         _ => "grey",
@@ -158,16 +162,16 @@ fn ranked(rows: &[Row], unit: Unit) -> AnyView {
         .fold(f64::MIN_POSITIVE, f64::max);
     rows.iter()
         .map(|r| {
-            let tip = if unit == Unit::MsPerOrder {
+            let tip = if unit == Unit::HoursPerOrder {
                 format!("{} · {}", amount(unit, r.value), order_count(r.count))
             } else if unit == Unit::Count && r.value == r.count as f64 {
                 format!("{} · {}", order_count(r.count), pct(Some(r.share)))
             } else {
                 format!(
-                    "{} \u{b7} {} \u{b7} {} orders{}",
+                    "{} \u{b7} {} \u{b7} {}{}",
                     amount(unit, r.value),
                     pct(Some(r.share)),
-                    r.count,
+                    order_count(r.count),
                     r.usd
                         .map(|u| format!(" \u{b7} ${u:.2}"))
                         .unwrap_or_default()
@@ -262,6 +266,7 @@ pub(super) fn panel(
     design: bool,
     range: DateRange,
     model: &str,
+    kind: &str,
 ) -> AnyView {
     let led = if model.is_empty() {
         "All models".into()
@@ -272,6 +277,7 @@ pub(super) fn panel(
         "flow" => flow(m, range),
         "quality" => quality(m, range),
         "cost" => cost(m, range, model),
+        "time" => time::time(m, range, kind),
         _ => performance(
             if design {
                 m.design.clone()
@@ -340,7 +346,6 @@ fn flow(m: &Insights, range: DateRange) -> AnyView {
             .sum::<usize>()
     };
     let (shipped, done, scrapped) = (totals("shipped"), totals("done"), totals("scrapped"));
-    let time = m.time.clone();
     view!{
         <div class="measure-grid">
             <Card title="How much work finished?">
@@ -350,11 +355,7 @@ fn flow(m: &Insights, range: DateRange) -> AnyView {
             </Card>
             <Card title="How long did completed orders take?">
                 <div class="summary-stat"><span class="green">{format!("Median {}",span(d.median))}</span><span class="amber">{format!("90th percentile {}",span(d.p90))}</span></div>
-                {lead(&d.lead,range)}
-            </Card>
-            <Card title="Where did that time go?">
-                <p class="small muted">"Waiting on you measures elapsed time, not active review."</p>
-                {breakdown(time,Unit::Ms,d.completed)}
+                {lead(&d.lead,range,Unit::Ms)}
             </Card>
             <Card title="What stopped work or sent it back?">
                 <h3>"Stops in this period"</h3>{ranked(&stopped,Unit::Count)}{undated(missing,"stops")}
@@ -432,7 +433,7 @@ fn cost(m: &Insights, range: DateRange, model: &str) -> AnyView {
                 <p class="small">{usage}</p>
                 <p class="small muted">"Orders finished or last updated in this period. Includes helper calls, not other models’ usage."</p>
                 {partial.then(||view!{<p class="small amber">"Incomplete pricing · known prices only."</p>})}
-                {breakdown(spend,Unit::Tokens,0)}
+                {breakdown(spend,Unit::Tokens,0,&["Stage","Project","Model","Line"])}
                 {models.into_iter().map(|r|view!{<details class="small"><summary>{format!("{} · {} requests",r.model,r.requests)}</summary>{format!("{} orders · {} input tokens · {} output tokens",r.items,r.tokens_in,r.tokens_out)}</details>}).collect_view()}
             </Card>
         </div>
@@ -444,34 +445,41 @@ fn cost(m: &Insights, range: DateRange, model: &str) -> AnyView {
     }.into_any()
 }
 
-/// Stage times are contributions to the average completed order. For a group
-/// of orders, only the measured orders in that group belong in the average.
-fn time_per_order(rows: &mut [Row], stage_completions: Option<usize>) {
+/// Stage times are contributions to the average order. For a group of orders,
+/// only the measured orders in that group belong in the average.
+fn time_per_order(rows: &mut [Row], all_orders: Option<usize>) {
     for row in rows.iter_mut() {
-        let count = stage_completions.unwrap_or(row.count);
+        let count = all_orders.unwrap_or(row.count);
         row.value /= count as f64;
     }
-    if stage_completions.is_none() {
+    if all_orders.is_none() {
         rows.sort_by(|a, b| b.value.total_cmp(&a.value));
     }
 }
 
-fn breakdown(b: Breakdown, unit: Unit, completed: usize) -> impl IntoView {
-    breakdown_with_selection(b, unit, completed, RwSignal::new(0))
+/// `orders` offers an average per order; 0 offers none.
+fn breakdown(
+    b: Breakdown,
+    unit: Unit,
+    orders: usize,
+    groups: &'static [&'static str],
+) -> impl IntoView {
+    breakdown_with_selection(b, unit, orders, groups, RwSignal::new(0))
 }
 
 fn breakdown_with_selection(
     b: Breakdown,
     unit: Unit,
-    completed: usize,
+    orders: usize,
+    groups: &'static [&'static str],
     by: RwSignal<usize>,
 ) -> impl IntoView {
     let avg = RwSignal::new(0);
     let is_model_usage = move || unit == Unit::Tokens && by.get() == 2;
     let views = [b.by_stage, b.by_project, b.by_model, b.by_line];
     view! {
-        <div class="row wrap">{toggle(&["Stage","Project","Model","Line"],by)}
-            {(completed>0).then(||toggle(&["Total","Per order"],avg))}
+        <div class="row wrap">{toggle(groups,by)}
+            {(orders>0).then(||toggle(&["Total","Per order"],avg))}
         </div>
         <div class="ranks" class:model-usage=is_model_usage>{move ||{
             let group = by.get();
@@ -480,8 +488,8 @@ fn breakdown_with_selection(
                 model_usage(rows)
             } else if avg.get() == 1 {
                 let mut averages = rows.clone();
-                time_per_order(&mut averages, (group == 0).then_some(completed));
-                ranked(&averages, Unit::MsPerOrder)
+                time_per_order(&mut averages, (group == 0).then_some(orders));
+                ranked(&averages, Unit::HoursPerOrder)
             } else {
                 ranked(rows, unit)
             }
@@ -616,7 +624,7 @@ mod tests {
         };
         let html = Owner::new().with(|| {
             let by = RwSignal::new(2); // Model
-            breakdown_with_selection(spend, Unit::Tokens, 0, by)
+            breakdown_with_selection(spend, Unit::Tokens, 0, &["Stage"], by)
                 .into_view()
                 .to_html()
         });

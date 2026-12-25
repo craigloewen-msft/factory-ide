@@ -13,6 +13,9 @@ use crate::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+mod time;
+pub use time::{Activity, BuildTime, Spent, TimeSpent, QUIET_MS};
+
 /// Orders to show before expanding a row.
 pub const CONTRIBUTORS: usize = 5;
 
@@ -64,7 +67,7 @@ pub struct Insights {
     /// Verdicts on finished work at QC.
     pub ship: Decisions,
     pub spend: Breakdown,
-    pub time: Breakdown,
+    pub time: TimeSpent,
     pub tools: Vec<ToolRow>,
     /// Why the line stopped, most frequent first.
     pub stops: Vec<Row>,
@@ -180,6 +183,8 @@ pub struct ToolRow {
     pub by_project: Vec<(String, usize)>,
     pub by_model: Vec<(String, usize)>,
     pub contributors: Vec<Contributor>,
+    /// The same orders by the time their calls took, longest first.
+    pub by_time: Vec<Contributor>,
 }
 
 /// The model an item mostly spent on: its costliest, else its build model.
@@ -228,6 +233,7 @@ pub fn compute(
     compute_between(
         items,
         tools,
+        &[],
         Timestamp(now.0 - days * DAY_MS),
         now,
         days,
@@ -236,9 +242,11 @@ pub fn compute(
 }
 
 /// Measures the items active between `start` and `now`, both inclusive.
+/// `activity` is when their runs were doing something, for [`TimeSpent`].
 pub fn compute_between(
     items: &[WorkItem],
     tools: &[ToolUse],
+    activity: &[Activity],
     start: Timestamp,
     now: Timestamp,
     days: i64,
@@ -319,7 +327,7 @@ pub fn compute_between(
         design: decisions(&mine, start, now, days, true),
         ship: decisions(&mine, start, now, days, false),
         spend,
-        time: time(&completed),
+        time: time::time(&mine, &settled, &completed, activity, start, now),
         tools: tool_rows(&scoped, &tools),
         delivery: delivery(&mine, &settled, &completed, start, now),
         usage,
@@ -700,9 +708,15 @@ fn delivery(
 }
 
 fn stage_order() -> Vec<&'static str> {
-    let mut keys: Vec<&str> = vec!["queued"];
-    keys.extend(StageKind::ALL.iter().map(|k| k.key()));
-    keys.extend(["you", "stopped", "unattributed"]);
+    let mut keys: Vec<&str> = StageKind::ALL.iter().map(|k| k.key()).collect();
+    keys.extend([
+        "verify",
+        "you",
+        "queued",
+        "stopped",
+        "quiet",
+        "unattributed",
+    ]);
     keys
 }
 
@@ -765,68 +779,6 @@ fn spend(items: &[&WorkItem], model: Option<&str>) -> Breakdown {
     }
 }
 
-/// Each phase of an item's life and how long it lasted, from its trail.
-pub fn phases(item: &WorkItem) -> Vec<(&'static str, &'static str, i64)> {
-    let mut out = Vec::new();
-    let mut phase: (&str, &str) = ("queued", "Queued");
-    let mut since = item.created_at.map(|t| t.0);
-    for entry in &item.trail {
-        let Some(at) = entry.at.map(|t| t.0) else {
-            continue;
-        };
-        if let Some(start) = since {
-            let ms = (at - start).max(0);
-            if ms > 0 {
-                out.push((phase.0, phase.1, ms));
-            }
-        }
-        since = Some(at);
-        phase = match entry.kind {
-            TrailKind::Dispatched => {
-                let kind = item
-                    .line
-                    .stages
-                    .get(entry.stage)
-                    .map(|s| s.kind)
-                    .unwrap_or(StageKind::Build);
-                (kind.key(), kind.label())
-            }
-            TrailKind::Gated => ("you", "Waiting on you"),
-            TrailKind::Stopped => ("stopped", "Stopped"),
-            TrailKind::Shipped | TrailKind::Scrapped => break,
-            TrailKind::Note | TrailKind::Guarded => phase,
-            _ => ("queued", "Queued"),
-        };
-    }
-    out
-}
-
-fn time(items: &[&WorkItem]) -> Breakdown {
-    let (mut stage, mut project, mut model, mut line) = (
-        Tally::default(),
-        Tally::default(),
-        Tally::default(),
-        Tally::default(),
-    );
-    for item in items {
-        let m = item_model(item);
-        for (key, label, ms) in phases(item) {
-            let v = ms as f64;
-            stage.add(key, label, item, v, None);
-            project.add(item.project.as_str(), item.project.as_str(), item, v, None);
-            model.add(&m, &m, item, v, None);
-            line.add(&item.line.id, &item.line.name, item, v, None);
-        }
-    }
-    let order = stage_order();
-    Breakdown {
-        by_stage: stage.rows(Some(&order)),
-        by_project: project.rows(None),
-        by_model: model.rows(None),
-        by_line: line.rows(None),
-    }
-}
-
 fn tool_rows(items: &[&WorkItem], tools: &[&ToolUse]) -> Vec<ToolRow> {
     let by_id: BTreeMap<&str, &WorkItem> = items.iter().map(|i| (i.id.as_str(), *i)).collect();
     let mut groups: BTreeMap<&str, Vec<&ToolUse>> = BTreeMap::new();
@@ -846,11 +798,15 @@ fn tool_rows(items: &[&WorkItem], tools: &[&ToolUse]) -> Vec<ToolRow> {
             let mut projects: BTreeMap<String, usize> = BTreeMap::new();
             let mut models: BTreeMap<String, usize> = BTreeMap::new();
             let mut who = Tally::default();
+            let mut time = Tally::default();
             for c in &calls {
                 *models.entry(c.model.clone()).or_default() += 1;
                 if let Some(item) = by_id.get(c.item.as_str()) {
                     *projects.entry(item.project.to_string()).or_default() += 1;
                     who.add("calls", "calls", item, 1.0, None);
+                    if let Some(ms) = c.ms {
+                        time.add("ms", "ms", item, ms as f64, None);
+                    }
                 }
             }
             let row = who.rows(None).into_iter().next();
@@ -866,6 +822,11 @@ fn tool_rows(items: &[&WorkItem], tools: &[&ToolUse]) -> Vec<ToolRow> {
                 by_project: count(projects),
                 by_model: count(models),
                 contributors: row.map(|r| r.contributors).unwrap_or_default(),
+                by_time: time
+                    .rows(None)
+                    .pop()
+                    .map(|r| r.contributors)
+                    .unwrap_or_default(),
             }
         })
         .collect();
@@ -940,7 +901,7 @@ mod tests {
         i.verdicts[1].at = Some(start);
         i.verdicts[2].at = Some(end);
         i.verdicts[3].at = None;
-        let m = compute_between(&[i], &[], start, end, 2, &Filter::default());
+        let m = compute_between(&[i], &[], &[], start, end, 2, &Filter::default());
         assert_eq!(
             (
                 m.design.verdicts,
@@ -972,7 +933,7 @@ mod tests {
                 i
             })
             .collect();
-        let m = compute_between(&items, &[], Timestamp(0), NOW, 11, &Filter::default());
+        let m = compute_between(&items, &[], &[], Timestamp(0), NOW, 11, &Filter::default());
         assert_eq!(m.design.verdicts, 16);
         for series in [m.design.daily, m.design.weekly] {
             assert_eq!(series.len(), 2);
@@ -1015,6 +976,7 @@ mod tests {
         let at_finish = |filter: &Filter| {
             compute_between(
                 &items,
+                &[],
                 &[],
                 Timestamp(3 * DAY_MS),
                 Timestamp(4 * DAY_MS - 1),
@@ -1204,36 +1166,6 @@ mod tests {
     }
 
     #[test]
-    fn time_goes_to_the_stage_that_was_working() {
-        let mut i = item(1, "web", Pipeline::bug_fix());
-        let start = i.created_at.unwrap().0;
-        let at = |h: i64, stage, kind| TrailEntry {
-            at: Some(Timestamp(start + h * 3_600_000)),
-            stage,
-            kind,
-            note: String::new(),
-            stop: None,
-        };
-        i.trail = vec![
-            at(1, 0, TrailKind::Dispatched),
-            at(4, 0, TrailKind::Gated),
-            at(6, 0, TrailKind::Shipped),
-        ];
-        i.state = ItemState::Done {
-            note: String::new(),
-        };
-        i.finished_at = Some(Timestamp(start + 6 * 3_600_000));
-        let m = compute(&[i], &[], NOW, 30, &Filter::default());
-        let get = |k: &str| m.time.by_stage.iter().find(|r| r.key == k).map(|r| r.value);
-        assert_eq!(get("queued"), Some(3_600_000.0));
-        assert_eq!(get("you"), Some(7_200_000.0));
-        assert_eq!(
-            m.time.by_stage.iter().map(|r| r.value).sum::<f64>(),
-            6.0 * 3_600_000.0
-        );
-    }
-
-    #[test]
     fn tools_are_ranked_by_use_with_their_cost() {
         let i = item(1, "web", Pipeline::bug_fix());
         let call = |tool: &str, ms, bytes, refused| ToolUse {
@@ -1268,6 +1200,7 @@ mod tests {
         assert_eq!(m.tools[0].refused, 1);
         assert_eq!(m.tools[0].interrupted, 1, "a cut-off call is not a refusal");
         assert_eq!(m.tools[0].avg_ms, Some(2000));
+        assert_eq!(m.tools[0].by_time[0].value, 4000.);
         assert_eq!(m.tools[0].est_tokens, 200);
         assert_eq!(m.tools[1].est_tokens, 1000);
         assert_eq!(m.tools[0].by_project, vec![("web".to_string(), 3)]);
@@ -1277,7 +1210,15 @@ mod tests {
             ..call("grep", None, 0, false)
         };
         let i = item(1, "web", Pipeline::bug_fix());
-        let m = compute_between(&[i], &[late], Timestamp(0), NOW, 30, &Filter::default());
+        let m = compute_between(
+            &[i],
+            &[late],
+            &[],
+            Timestamp(0),
+            NOW,
+            30,
+            &Filter::default(),
+        );
         assert!(m.tools.is_empty(), "a call after the range is left out");
     }
 }

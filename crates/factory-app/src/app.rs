@@ -202,7 +202,7 @@ pub struct KingdomState {
 }
 
 impl KingdomState {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             kingdom: RwSignal::new(Kingdom::unopened()),
             selected: RwSignal::new(None),

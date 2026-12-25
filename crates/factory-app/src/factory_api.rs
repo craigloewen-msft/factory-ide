@@ -685,14 +685,20 @@ pub async fn factory_insights(
     from: String,
     to: String,
 ) -> Result<factory_core::insights::Insights, ServerFnError> {
-    use factory_core::insights::{Filter, ToolUse};
+    use factory_core::insights::{Activity, Filter, ToolUse};
     use factory_core::{Entry, ToolOutcome};
     let k = crate::api::lock()?;
     let mut tools = Vec::new();
+    let mut activity = Vec::new();
     for plan in &k.plans {
         let Some(item) = &plan.managed_by else {
             continue;
         };
+        activity.extend(
+            plan.transcript
+                .iter()
+                .filter_map(|e| Activity::of(item.as_str(), &plan.model, e)),
+        );
         for entry in &plan.transcript {
             let Entry::Tool(t) = entry else { continue };
             let Some(outcome) = &t.outcome else { continue };
@@ -718,6 +724,7 @@ pub async fn factory_insights(
     Ok(factory_core::insights::compute_between(
         &k.items,
         &tools,
+        &activity,
         range.start(),
         range.end(now),
         range.days(),
