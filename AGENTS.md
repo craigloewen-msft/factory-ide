@@ -266,7 +266,8 @@ Two things that actually bite:
   the factory.
   `llm::catalogue::default_id` takes the preference as a parameter for exactly
   this reason; do the same rather than reaching for `std::env::var` in a
-  decision you want to test.
+  decision you want to test. A test that runs `git` itself starts it with
+  `disk::testing::git()`, because a review's push block is inherited too.
 
 ### Finding dead code
 

@@ -1124,7 +1124,8 @@ mod tests {
         let remote = dir.path().join("remote.git");
         let work = dir.path().join("work");
         let git = |cwd: &Path, args: &[&str], env: &[(String, String)]| {
-            std::process::Command::new("git")
+            // Only the block passed in may refuse a push, not an inherited one.
+            crate::disk::testing::git()
                 .args(args)
                 .current_dir(cwd)
                 .envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
@@ -1187,6 +1188,37 @@ mod tests {
         let ordinary =
             Sandbox::new(Workspace::in_place(work.display().to_string())).under(Permissions::Full);
         assert!(child_environment(&ordinary).is_empty());
+    }
+
+    /// WO-401: a review of the factory runs this suite under the review's own
+    /// environment, and the tests that push to a repository they made in a
+    /// temporary folder must still pass there.
+    ///
+    /// Reruns one such test from each group that pushes, in a child process so
+    /// no test running in parallel inherits the block.
+    #[test]
+    fn tests_that_push_to_a_temporary_repository_pass_inside_a_review() {
+        let dir = tempfile::tempdir().unwrap();
+        write_review_hooks(dir.path()).unwrap();
+        let shop = Sandbox::new(Workspace::in_place(dir.path().display().to_string()))
+            .under(Permissions::Review);
+
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "worktree::tests::a_pull_request_is_checked_out_at_its_own_commit",
+                "factory::tests::shipping_an_issue_fix_pushes_and_closes_the_issue",
+            ])
+            .envs(child_environment(&shop))
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        // The count too: a renamed test would otherwise pass by not running.
+        assert!(
+            output.status.success() && stdout.contains("2 passed"),
+            "{stdout}{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 
     /// A checkout of the factory gets both, and `FACTORY_HOME` lands *inside*

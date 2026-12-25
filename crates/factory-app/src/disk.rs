@@ -186,6 +186,8 @@ pub async fn git_with(
 ) -> Result<Output> {
     let Some(project) = windows::project(cwd) else {
         let mut command = tokio::process::Command::new("git");
+        #[cfg(test)]
+        command.env_remove(testing::INHERITED_CONFIG);
         command
             .args(args)
             .envs(env.iter().copied())
@@ -318,6 +320,21 @@ pub fn printed(cwd: &Path, path: &str) -> PathBuf {
     windows::project(cwd)
         .and_then(|p| p.to_linux(path))
         .unwrap_or_else(|| cwd.join(path))
+}
+
+#[cfg(test)]
+pub(crate) mod testing {
+    /// Git reads its `GIT_CONFIG_KEY_n` and `GIT_CONFIG_VALUE_n` variables only
+    /// when this one is set. A review sets them to refuse every push, which
+    /// would also refuse a test's push to a repository it made itself.
+    pub(crate) const INHERITED_CONFIG: &str = "GIT_CONFIG_COUNT";
+
+    /// `git` for a test to run, without the configuration the suite inherited.
+    pub(crate) fn git() -> std::process::Command {
+        let mut command = std::process::Command::new("git");
+        command.env_remove(INHERITED_CONFIG);
+        command
+    }
 }
 
 #[cfg(test)]
