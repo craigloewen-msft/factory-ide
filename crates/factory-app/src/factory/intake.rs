@@ -894,8 +894,8 @@ fn clip(text: &str, most: usize) -> String {
 
 /// Whether the agent on `item` works from words the user did not write or
 /// vouch for: a pull request, or a request from an untrusted source. Such text
-/// could talk it into filing something, so nothing is built from what it files
-/// until the user says so -- even when he let the work itself go ahead.
+/// could talk it into filing something, so what it files is untrusted
+/// too -- even when he let the work itself go ahead.
 fn reads_a_strangers_text(item: &WorkItem, requests: &[Request]) -> bool {
     let about_a_pull = item
         .external
@@ -1977,7 +1977,7 @@ async fn assess_request(id: &RequestId) -> Result<Assessment, String> {
 }
 
 /// Whether an untrusted request may start on `line`: the user has said so, or
-/// will approve its design before any code changes.
+/// its design is approved before any code changes.
 fn may_start(request: &Request, line: Option<&Pipeline>) -> bool {
     request.confirmed || line.is_some_and(|l| request.may_start_unconfirmed(l))
 }
@@ -2207,8 +2207,8 @@ fn dispatch(id: &RequestId, mode: Dispatch) -> Result<WorkItem, String> {
     // The line may have lost its design gate since triage relied on it.
     if unconfirmed && !request.may_start_unconfirmed(&line) {
         return Err(format!(
-            "It comes from an untrusted source, and the {} line would change code before you \
-             approve a design.",
+            "It comes from an untrusted source, and the {} line would change code before a \
+             design is approved.",
             line.name
         ));
     }

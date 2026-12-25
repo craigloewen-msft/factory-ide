@@ -4119,9 +4119,10 @@ async fn an_investigation_goes_where_the_fault_is_and_waits_when_it_must() {
 }
 
 /// What an agent files from a stranger's text starts, sealed, when the line has
-/// the user approve a design first. The stranger's own issue does not.
+/// a design approved first, and on auto run it ships with no input. The
+/// stranger's own issue does not start.
 #[tokio::test]
-async fn a_report_from_a_strangers_text_starts_but_its_design_needs_the_user() {
+async fn a_report_from_a_strangers_text_ships_unattended_on_auto_run() {
     let _gate = GLOBAL_KINGDOM.lock().await;
     let floor = floor_that_heals().await;
     std::fs::write(
@@ -4140,7 +4141,7 @@ async fn a_report_from_a_strangers_text_starts_but_its_design_needs_the_user() {
     let item = engine::item(&fix_filed_as(&filed).await).unwrap();
     assert!(item.design_needs_user && item.auto_run);
     assert_eq!(item.isolation, Some(factory_core::Isolation::Sealed));
-    stop(&item.id, StopKind::Pulled, "test over");
+    ships_unattended(&item.id).await;
 
     let _gh = FakeGh::install(floor._dir.path());
     sources_only("[[source]]\nname = \"i\"\nkind = \"github-issues\"\nprojects = [\"testburg\"]\n");
@@ -4157,8 +4158,9 @@ async fn a_report_from_a_strangers_text_starts_but_its_design_needs_the_user() {
     );
 }
 
-/// Nor does pressing Dispatch on it count as approving that design: he has read
-/// the report by then, and nobody has written the design.
+/// With auto run off, that design waits for the user. Pressing Dispatch does not
+/// count as approving it: he has read the report by then, and nobody has written
+/// the design.
 #[tokio::test]
 async fn dispatching_a_report_from_a_strangers_text_does_not_approve_its_design() {
     let _gate = GLOBAL_KINGDOM.lock().await;
@@ -4168,6 +4170,12 @@ async fn dispatching_a_report_from_a_strangers_text_does_not_approve_its_design(
         designed_line().to_toml(),
     )
     .unwrap();
+    let root = lock().unwrap().root.clone();
+    for project in ["c1", "c2"] {
+        crate::factory_api::set_auto_run(root.clone(), project.into(), false)
+            .await
+            .unwrap();
+    }
     // So that it is the user who dispatches them.
     intake::switch(false).unwrap();
     let from_a_stranger = |i: &mut WorkItem| {
@@ -4192,7 +4200,7 @@ async fn dispatching_a_report_from_a_strangers_text_does_not_approve_its_design(
         assert_eq!(r.state, RequestState::Ready, "{r:#?}");
         let estimate = r.triage.as_ref().unwrap().estimate();
         let item = intake::confirm(&id, r.decisions.len(), estimate).unwrap();
-        assert!(item.auto_run);
+        assert!(item.design_needs_user && !item.auto_run);
         let looking = until(&item.id, "Design QC", |i| {
             matches!(i.state, ItemState::Waiting(_)) || i.state.is_settled()
         })
@@ -4203,21 +4211,17 @@ async fn dispatching_a_report_from_a_strangers_text_does_not_approve_its_design(
             looking.trail
         );
 
+        // Approving it is what lets it build.
         engine::apply(&item.id, Event::Verdict(factory_core::Verdict::Accept)).unwrap();
-        let done = until(&item.id, "the end", |i| i.state.is_settled()).await;
-        assert!(
-            matches!(done.state, ItemState::Shipped { .. }),
-            "{:#?}",
-            done.trail
-        );
-        assert_eq!(done.verdicts.len(), 1, "his approval, and no other");
+        let next = until(&item.id, "past Design QC", |i| i.stage > looking.stage).await;
+        assert_eq!(next.verdicts.len(), 1);
     }
     intake::switch(true).unwrap();
 }
 
-/// Auto run does not approve that design. Once the user has, it does the rest.
+/// Auto run approves that design as it does any other.
 #[tokio::test]
-async fn auto_run_leaves_a_design_from_a_strangers_text_to_the_user() {
+async fn auto_run_approves_a_design_from_a_strangers_text() {
     let _gate = GLOBAL_KINGDOM.lock().await;
     let _floor = floor();
     auto_run(true).await;
@@ -4227,19 +4231,39 @@ async fn auto_run_leaves_a_design_from_a_strangers_text_to_the_user() {
     })
     .unwrap()
     .id;
-    let waiting = |i: &WorkItem| matches!(i.state, ItemState::Waiting(_)) || i.state.is_settled();
-    let looking = until(&item, "Design QC", waiting).await;
-    assert!(looking.auto_run);
-    assert!(
-        matches!(&looking.state, ItemState::Waiting(g) if g.why.contains("stranger")),
-        "{:?}",
-        looking.state
-    );
+    assert!(engine::item(&item).unwrap().auto_run);
+    ships_unattended(&item).await;
+}
 
-    // Approved, it is an order on auto run like any other.
-    engine::apply(&item, Event::Verdict(factory_core::Verdict::Accept)).unwrap();
-    let done = until(&item, "the end", |i| i.state.is_settled()).await;
-    assert_eq!(done.verdicts.len(), 1, "his approval, and no other");
+/// Turned off while the design is being written, auto run leaves it to the user,
+/// and so it does with one created before it was turned on.
+#[tokio::test]
+async fn a_design_from_a_strangers_text_waits_unless_auto_run_covers_it() {
+    let _gate = GLOBAL_KINGDOM.lock().await;
+    let _floor = floor();
+    let create = || {
+        engine::create_with(&CityId::new("c1"), "Add a greeting", designed_line(), |i| {
+            i.design_needs_user = true;
+        })
+        .unwrap()
+        .id
+    };
+    for on_at_first in [true, false] {
+        auto_run(on_at_first).await;
+        let id = create();
+        assert_eq!(engine::item(&id).unwrap().auto_run, on_at_first);
+        auto_run(!on_at_first).await;
+        let looking = until(&id, "Design QC", |i| {
+            matches!(i.state, ItemState::Waiting(_)) || i.state.is_settled()
+        })
+        .await;
+        assert_eq!(looking.stage, 1);
+        assert!(
+            matches!(&looking.state, ItemState::Waiting(g) if g.why.contains("stranger")),
+            "{:#?}",
+            looking.trail
+        );
+    }
 }
 
 // ------------------------------------------------------------ dependencies --

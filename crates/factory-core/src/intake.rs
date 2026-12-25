@@ -613,8 +613,8 @@ impl Request {
                     .is_some_and(|e| e.key.starts_with("pr:")))
     }
 
-    /// Whether the user approves the design of this himself on `line`, whoever
-    /// dispatched it: an agent or a stop filed it from a stranger's text, and
+    /// Whether the design of this waits to be approved on `line`, by the user or
+    /// by auto run, whoever dispatched it: an agent or a stop filed it from a stranger's text, and
     /// the line has a design to approve before any code changes.
     pub fn design_waits_for_the_user(&self, line: &Pipeline) -> bool {
         self.trust == Trust::Untrusted
@@ -623,7 +623,7 @@ impl Request {
     }
 
     /// Whether `line` may start on it unasked although a stranger's text shaped
-    /// it, because its design waits for the user. A stranger's own issue still
+    /// it, because its design is approved first. A stranger's own issue still
     /// waits in intake, and so does anything on Windows, where such work cannot
     /// be sealed.
     pub fn may_start_unconfirmed(&self, line: &Pipeline) -> bool {
@@ -854,8 +854,8 @@ pub fn decide_on_auto_run(
 /// [`decide`] for a request to investigate a stop. How sure triage is, and how
 /// big or risky the work looks, do not hold it: no code changes until its
 /// proposal is approved, by the user or by auto run. A sure repeat is still
-/// joined to what it repeats, and a stranger's text still waits for the user --
-/// in intake, unless the line lets him approve the design
+/// joined to what it repeats, and a stranger's text still waits for the user
+/// in intake, unless the line has its design approved before anything builds
 /// ([`Request::may_start_unconfirmed`], which counts as `confirmed` here).
 pub fn decide_investigation(report: &TriageReport, trust: Trust, confirmed: bool) -> Decision {
     match report.duplicates.first() {

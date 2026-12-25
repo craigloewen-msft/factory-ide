@@ -702,21 +702,16 @@ pub fn auto_approvable(item: &WorkItem) -> bool {
     matches!(&item.state, ItemState::Waiting(g) if !g.before) && auto_run_hold(item).is_none()
 }
 
-/// Why auto run leaves the gate `item` waits at to the user, if it does. The
-/// design of work that a stranger's text had filed is his to approve before any
-/// code changes; once he has, it ships like the rest. What holds an item
-/// whenever it was created comes first.
+/// Why auto run leaves the gate `item` waits at to the user, if it does. What
+/// holds an item whenever it was created comes first.
 fn auto_run_hold(item: &WorkItem) -> Option<AutoRunHold> {
     let answer_instead = item.awaits_issue_decision()
         && item
             .issue_verdict
             .as_ref()
             .is_some_and(|v| v.recommendation == IssueRecommendation::Comment);
-    let his_design = item.design_needs_user && item.line.spec_before_gate(item.stage).is_some();
     if tied_to_pull_request(item) {
         Some(AutoRunHold::PullRequest)
-    } else if his_design {
-        Some(AutoRunHold::StrangersText)
     } else if answer_instead {
         Some(AutoRunHold::AnswerIssue)
     } else if !item.auto_run {
@@ -875,7 +870,7 @@ pub fn enter(item: &mut WorkItem, s: usize, at: Option<Timestamp>) {
                 // Answering an issue posts to GitHub, which only the user may
                 // say yes to: that choice stops even on a `never` gate. So does
                 // an investigation's fix, which nobody asked for, and a design
-                // that came of a stranger's text. Auto run may pass the first.
+                // that came of a stranger's text. Auto run may pass those two.
                 let users_choice = item.line.spec_before_gate(item.stage).is_some()
                     && (item.line.investigates()
                         || item.design_needs_user
@@ -1770,23 +1765,16 @@ mod tests {
     }
 
     #[test]
-    fn auto_run_approves_an_investigations_fix_but_not_a_strangers() {
+    fn auto_run_approves_an_investigations_fix_whoevers_text_it_came_from() {
         let mut i = found(Pipeline::investigate(), Finding::Fix);
         assert!(matches!(i.state, ItemState::Waiting(_)), "{:?}", i.state);
         assert!(advance(&i, Event::AutoApproved, AT).is_err());
         i.auto_run = true;
         assert!(advance(&i, Event::AutoApproved, AT).is_ok());
         i.design_needs_user = true;
-        assert!(advance(&i, Event::AutoApproved, AT).is_err());
-
-        // The user has approved the fix, so the finished work may ship.
-        i.stage = i
-            .line
-            .stages
-            .iter()
-            .rposition(|s| s.kind == StageKind::Qc)
-            .unwrap();
         assert!(advance(&i, Event::AutoApproved, AT).is_ok());
+        i.auto_run = false;
+        assert!(advance(&i, Event::AutoApproved, AT).is_err());
     }
 
     /// What the gate lists once a project's auto run has left it to the user.
@@ -1827,7 +1815,7 @@ mod tests {
         let found = on(found(Pipeline::investigate(), Finding::Fix));
         assert!(explained(found).is_empty(), "it may pass");
 
-        // The gate gives this reason itself, so it is not said twice.
+        // The gate says where it came from; auto run adds only its own reason.
         let mut i = WorkItem::new(
             WorkItemId::numbered(75),
             CityId::new("web"),
@@ -1839,8 +1827,13 @@ mod tests {
         enter(&mut i, 0, AT);
         let i = go(&i, Event::Dispatched);
         let i = go(&i, report(&i, ReportStatus::Done));
-        assert_eq!(explained(i.clone()), says(AutoRunHold::StrangersText));
-        assert_eq!(explained(on(i)), says(AutoRunHold::StrangersText));
+        let stranger = ReviewReason::StrangersText.describe();
+        assert_eq!(
+            explained(i.clone()),
+            [AutoRunHold::CreatedBefore.describe(), stranger.clone()]
+        );
+        assert_eq!(explained(on(i.clone())), [stranger], "it may pass");
+        assert!(advance(&on(i), Event::AutoApproved, AT).is_ok());
 
         for (recommendation, reasons) in [
             (IssueRecommendation::Fix, vec![]),

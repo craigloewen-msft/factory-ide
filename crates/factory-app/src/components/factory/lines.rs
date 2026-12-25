@@ -162,7 +162,8 @@ fn AutoRun(on: RwSignal<BTreeSet<CityId>>) -> impl IntoView {
             <p class="sub">
                 "New requests in these projects start even when triage has doubts, pass Design QC \
                  and Ship QC without you, and ship on their own, even when they weaken tests. That \
-                 includes problems agents report and fixes for orders that stopped. A stage whose \
+                 includes problems agents report and fixes for orders that stopped, even when \
+                 they came from work that read a stranger's text. A stage whose \
                  agent goes in circles or never reports is started again, up to three times."
             </p>
             {move || match choices.get() {
@@ -180,9 +181,8 @@ fn AutoRun(on: RwSignal<BTreeSet<CityId>>) -> impl IntoView {
                         <b>"Still waits for you:"</b>
                         " any other stop, requests already waiting, existing orders, approving \
                          anything tied to a pull request, a request from an untrusted source that \
-                         would change code, one triage would decline, an issue Design would answer \
-                         rather than fix, and the design of anything reported by work that read a \
-                         stranger's text."
+                         would change code, one triage would decline, and an issue Design would \
+                         answer rather than fix."
                     </p>
                 }
                 .into_any(),

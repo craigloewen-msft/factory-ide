@@ -29,8 +29,8 @@ impl ReviewReason {
         match self {
             ReviewReason::Doubt(d) => format!("Not certain: {d}."),
             ReviewReason::GuardWarning(w) => format!("A guard noticed: {w}."),
-            ReviewReason::StrangersText => "It was filed by work that read a stranger's text, \
-                                            so nothing is built until you approve this."
+            ReviewReason::StrangersText => "It was filed by work that read a stranger's text. \
+                                            Nothing has been built from it yet."
                 .into(),
         }
     }
@@ -50,8 +50,6 @@ impl ReviewReason {
 pub enum AutoRunHold {
     /// Approving it merges or pushes to a pull request, or posts there.
     PullRequest,
-    /// It is the design of work filed from a stranger's text.
-    StrangersText,
     /// Design advises answering its issue instead of building.
     AnswerIssue,
     /// It was created while its project was not on auto run.
@@ -65,7 +63,6 @@ impl AutoRunHold {
             AutoRunHold::PullRequest => {
                 "Auto run leaves this to you: it acts on a pull request in your name.".into()
             }
-            AutoRunHold::StrangersText => ReviewReason::StrangersText.describe(),
             AutoRunHold::AnswerIssue => "Auto run leaves this to you: Design advises answering \
                                          this issue instead of fixing it."
                 .into(),

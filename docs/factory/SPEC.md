@@ -19,11 +19,11 @@
 > passes triage's doubts (§4.2). Since WO-393 it also lets through work that
 > weakens tests, which stops any other order (§8): the order's record gives auto
 > run as the reason. Work tied to a pull request still stops. Since WO-383 it
-> approves the fix an investigation of a stop proposes (§7) too, but never the
-> design of a report filed by work that read a stranger's text: he approves that
-> himself. Since WO-396 it also starts a stuck stage again (§7). Since WO-397 an
-> order that waits at QC in a project on auto run says which of these holds it, or
-> that it was created before auto run was turned on.
+> approves the fix an investigation of a stop proposes (§7) too, and since WO-406
+> the design of a report filed by work that read a stranger's text. Since WO-396
+> it also starts a stuck stage again (§7). Since WO-397 an order that waits at QC
+> in a project on auto run says which of these holds it, or that it was created
+> before auto run was turned on.
 
 ## 1. The pivot in one paragraph
 
@@ -156,8 +156,9 @@ duplicate does not hold a request. A request triage declines, one it has no usab
 line for, and one from an untrusted source on a line that changes code still wait.
 The exception, on auto run or not, is a report an agent or a stop filed while
 working from a stranger's text: on a line with a Design and its QC gate before
-anything builds, it starts in a sealed workspace and waits for the user there.
-Its design waits for him even when he dispatched the report himself.
+anything builds, it starts in a sealed workspace. Auto run approves its design
+like any other. Without auto run its design waits for him, even when he
+dispatched the report himself.
 If auto run is turned off before the request starts, its doubts hold it again.
 
 Otherwise the request waits in **Needs you** with a drafted action: dispatch,
@@ -355,8 +356,8 @@ the reason names no cause ("the same call 5 times in a row"): then triage judges
 from the evidence. A later stop of a kind already investigated is not looked
 into, and its card says so. An
 investigation starts whatever its size or risk, because no code changes before
-its proposal is approved, by the user himself when the stopped item was working
-from a stranger's text. It waits for the switch when intake is off.
+its proposal is approved, by the user or by auto run. It waits for the switch when
+intake is off.
 
 **The factory reports on itself.** An agent files a fault in the factory with
 `file_factory_request`, or with `file_request` when it works on the factory's own

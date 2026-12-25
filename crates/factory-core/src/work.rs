@@ -783,8 +783,8 @@ pub struct WorkItem {
     #[serde(default)]
     pub auto_run: bool,
     /// It was filed by an agent or a stop that worked from a stranger's text,
-    /// so the user approves its design himself, whatever the line and auto run
-    /// say. See [`crate::intake::Request::design_waits_for_the_user`].
+    /// so its design waits to be approved, by the user or by auto run, even at
+    /// a gate that never stops. See [`crate::intake::Request::design_waits_for_the_user`].
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub design_needs_user: bool,
     /// Stronger isolation than its line's, when the item needs it: untrusted
