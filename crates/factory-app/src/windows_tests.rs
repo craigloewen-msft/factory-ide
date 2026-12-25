@@ -182,6 +182,75 @@ async fn windows_project_builds_with_the_windows_toolchain() {
     );
 }
 
+/// WO-390: each plan compiled every dependency again. The Windows Cargo must
+/// take the ones the last landed plan compiled, and still build this plan's own
+/// program, though its sources are older than the other's build.
+#[tokio::test]
+#[ignore = "needs WSL, Git for Windows, a Windows Rust toolchain and crates.io"]
+async fn a_new_plan_on_windows_reuses_the_last_ones_dependencies() {
+    let repo = windows_repo();
+    let root = repo.path();
+    let manifest = std::fs::read_to_string(root.join("Cargo.toml")).unwrap();
+    // Its build script writes down a path in the target directory it ran in,
+    // which has gone by the time the second plan's reads it.
+    let lists = windows_repo();
+    let dep = lists.path();
+    let named = "[package]\nname = \"lists\"\nversion = \"0.1.0\"\nedition = \"2021\"\n";
+    std::fs::write(
+        dep.join("Cargo.toml"),
+        format!("{named}links = \"lists\"\n"),
+    )
+    .unwrap();
+    std::fs::write(dep.join("src/lib.rs"), "").unwrap();
+    std::fs::write(
+        dep.join("build.rs"),
+        "fn main() { let out = std::env::var(\"OUT_DIR\").unwrap(); \
+         std::fs::write(format!(\"{out}/data\"), \"fine\").unwrap(); \
+         std::fs::write(format!(\"{out}/list\"), format!(\"{out}/data\")).unwrap(); \
+         println!(\"cargo:LIST={out}/list\"); }",
+    )
+    .unwrap();
+    assert!(git_exe(dep, &["add", "."]).0);
+    assert!(git_exe(dep, &["commit", "-q", "-m", "lists"]).0);
+    let url = windows_path(dep).replace('\\', "/");
+    let manifest = manifest
+        + &format!("[dependencies]\r\nanyhow = \"1\"\r\nlists = {{ git = \"file:///{url}\" }}\r\n");
+    std::fs::write(root.join("Cargo.toml"), manifest).unwrap();
+    std::fs::write(
+        root.join("build.rs"),
+        "fn main() { let list = std::env::var(\"DEP_LISTS_LIST\").unwrap(); \
+         std::fs::read_to_string(std::fs::read_to_string(list).unwrap()).unwrap(); }",
+    )
+    .unwrap();
+    assert!(git_exe(root, &["add", "."]).0);
+    assert!(git_exe(root, &["commit", "-q", "-m", "dependencies"]).0);
+    let run = async |plan: &Workspace| {
+        let input = json!({"cmd": "cargo run", "wait_seconds": 600});
+        let said = done(Bash.run(input, &Sandbox::new(plan.clone())).await);
+        assert!(said.contains("exit code: 0"), "{said}");
+        said
+    };
+    let first = fresh_worktree(root).await;
+    let main = Path::new(&first.path).join("src/main.rs");
+    std::fs::write(main, MAIN_RS.replace("hello", "the first")).unwrap();
+    let said = run(&first).await;
+    assert!(said.contains("Compiling anyhow"), "{said}");
+    let landed = crate::worktree::merge(root, &first, "First").await.unwrap();
+    assert!(matches!(landed, crate::worktree::Finish::Settled(_)));
+
+    let second = fresh_worktree(root).await;
+    let main = Path::new(&second.path).join("src/main.rs");
+    std::fs::write(&main, MAIN_RS.replace("hello", "the second")).unwrap();
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+    let main = std::fs::File::options().write(true).open(main).unwrap();
+    main.set_modified(old).unwrap();
+    drop(main);
+    let said = run(&second).await;
+    assert!(!said.contains("Compiling anyhow"), "{said}");
+    assert!(said.contains("Compiling lists"), "{said}");
+    assert!(said.contains("the second"), "{said}");
+}
+
 /// WSL git saw 30 modified files in guitar-practice-tool where Windows git
 /// saw none: every CRLF file looks changed to a git that does not apply the
 /// checkout's `core.autocrlf`. What QC shows the user must be the real change.

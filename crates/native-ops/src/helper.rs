@@ -39,6 +39,17 @@ pub enum Op {
         to: PathBuf,
     },
     RemoveTree(PathBuf),
+    /// [`crate::seed::keep`].
+    KeepDependencies {
+        from: PathBuf,
+        to: PathBuf,
+        lockfile: PathBuf,
+    },
+    /// [`crate::seed::copy`].
+    CopyDependencies {
+        from: PathBuf,
+        to: PathBuf,
+    },
     Canonical(PathBuf),
     Search(Search),
     Git(Git),
@@ -185,6 +196,14 @@ pub fn handle(op: Op) -> Result<Reply, Failure> {
         }
         Op::RemoveTree(path) => {
             std::fs::remove_dir_all(path)?;
+            Reply::Done
+        }
+        Op::KeepDependencies { from, to, lockfile } => {
+            crate::seed::keep(&from, &to, &lockfile)?;
+            Reply::Done
+        }
+        Op::CopyDependencies { from, to } => {
+            crate::seed::copy(&from, &to)?;
             Reply::Done
         }
         Op::Canonical(path) => Reply::Path(std::fs::canonicalize(path)?),

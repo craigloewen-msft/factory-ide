@@ -866,6 +866,24 @@ The rest followed it: a plan record is Kingdom's bookkeeping, not the user's
 repository's, and `realms/` used to default to a *relative* path, so which
 proving grounds existed depended on where the server was launched from.
 
+**Rust build output stays in the project.** Each plan builds in a target
+directory of its own, `<city>/target/plans/<id>`, which goes when the plan ends.
+When a plan *lands*, the third-party crates it compiled move to
+`<city>/target/plan-seed` first, and each new worktree starts with a copy
+(`native_ops::seed`). What to know before changing it:
+
+- **Never carry the workspace's own crates.** Cargo judges those by modification
+  time, so one built in another checkout can pass as fresh and its old program
+  be run.
+- **Never carry a package that names the old target directory**, in what its
+  build script wrote or printed or in the crate itself. That directory goes when
+  the plan lands, so Cargo builds those packages again (`seed::tied`). One whose
+  build script made a symlink is left too, wherever the link leads.
+- **Copies keep modification times.** Without them Cargo compiles again.
+- **Only landed work is kept**, because build scripts' output is reused as is.
+- **A seed ends 14 days after its first build**, or old versions would pile up.
+- A seed that is missing or cannot be copied leaves the target empty.
+
 A kingdom recorded under the old layout is migrated on open. It **copies** and
 never deletes — a plan record is the one thing disk cannot tell us again, so a
 bug in that path must be survivable.

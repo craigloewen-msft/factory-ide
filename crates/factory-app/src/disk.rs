@@ -25,6 +25,14 @@ fn named(project: &Project, path: &Path) -> Result<PathBuf> {
         .ok_or_else(|| Error::other(format!("{} is not in this project", path.display())))
 }
 
+/// The path by the name the side that works on it knows.
+fn local(path: &Path) -> Result<PathBuf> {
+    match windows::project(path) {
+        Some(p) => named(&p, path),
+        None => Ok(path.to_path_buf()),
+    }
+}
+
 fn done(reply: Reply) -> Result<()> {
     match reply {
         Reply::Done => Ok(()),
@@ -122,11 +130,24 @@ pub fn remove_dir_all(path: impl AsRef<Path>) -> Result<()> {
 
 /// Both must be in one project; the callers rename within a folder.
 pub fn rename(from: &Path, to: &Path) -> Result<()> {
-    let to = match windows::project(to) {
-        Some(p) => named(&p, to)?,
-        None => to.to_path_buf(),
-    };
+    let to = local(to)?;
     done(on(from, |from| Op::Rename { from, to })?)
+}
+
+/// [`native_ops::seed::keep`], within one project.
+pub fn keep_dependencies(from: &Path, to: &Path, lockfile: &Path) -> Result<()> {
+    let (to, lockfile) = (local(to)?, local(lockfile)?);
+    done(on(from, |from| Op::KeepDependencies {
+        from,
+        to,
+        lockfile,
+    })?)
+}
+
+/// [`native_ops::seed::copy`], within one project.
+pub fn copy_dependencies(from: &Path, to: &Path) -> Result<()> {
+    let to = local(to)?;
+    done(on(from, |from| Op::CopyDependencies { from, to })?)
 }
 
 /// The real path, by the name this server uses for it. A link that leaves a

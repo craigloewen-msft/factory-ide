@@ -852,8 +852,9 @@ fn normalise(path: &Path) -> PathBuf {
 /// # Rust build artifacts
 ///
 /// Rust worktrees get separate target directories so builds don't wait on
-/// each other's Cargo lock. When present, sccache can reuse compiled
-/// dependencies without sharing the target directory.
+/// each other's Cargo lock. Each starts with a copy of the dependencies the
+/// last landed plan compiled (`worktree::seed_plan_target`). When present,
+/// sccache can reuse others without sharing the target directory.
 pub fn child_environment(shop: &Sandbox) -> Vec<(String, String)> {
     let mut out = Vec::new();
     if shop.permissions() == Permissions::Review {

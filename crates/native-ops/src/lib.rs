@@ -7,6 +7,7 @@ use std::io::{BufRead, Read};
 use std::path::{Path, PathBuf};
 
 pub mod helper;
+pub mod seed;
 
 /// Folder inside a city where isolated worktrees are cut.
 pub const WORKTREE_DIR: &str = ".kingdom";

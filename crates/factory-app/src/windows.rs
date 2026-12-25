@@ -363,6 +363,10 @@ const SOURCE: &[(&str, &str)] = &[
         include_str!("../../native-ops/src/helper.rs"),
     ),
     (
+        "crates/native-ops/src/seed.rs",
+        include_str!("../../native-ops/src/seed.rs"),
+    ),
+    (
         "crates/windows-helper/Cargo.toml",
         include_str!("../../windows-helper/Cargo.toml"),
     ),

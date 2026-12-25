@@ -143,6 +143,7 @@ pub async fn prepare(
             } else {
                 (WorkspaceMode::PullRequest(pr.clone()), pr.base.clone())
             };
+            seed_plan_target(city_root, &dir).await;
             return Ok(Workspace {
                 mode,
                 path: dir_arg,
@@ -153,6 +154,7 @@ pub async fn prepare(
         }
         WorkspaceMode::InPlace => unreachable!("handled above"),
     };
+    seed_plan_target(city_root, &dir).await;
 
     Ok(Workspace {
         mode: mode.clone(),
@@ -196,13 +198,69 @@ async fn reclaim_plan_target(city_root: &Path, workspace: &Workspace) -> Result<
     Ok(())
 }
 
+/// Read while a plan's target is copied from the seed, and written by whatever
+/// would change either under the copy.
+static SEED: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
+
+/// Where the third-party crates of the last plan to land are kept. No plan
+/// builds in it.
+fn seed(city_root: &Path) -> PathBuf {
+    city_root.join("target/plan-seed")
+}
+
+/// Starts a new Rust worktree with the crates the last landed plan compiled.
+/// Without them the first build is only slower, so a failure is not the plan's.
+async fn seed_plan_target(city_root: &Path, worktree: &Path) {
+    let (seed, worktree) = (seed(city_root), worktree.to_path_buf());
+    let whole = SEED.read().await;
+    let copied = tokio::task::spawn_blocking(move || {
+        // Held by the copy itself: it runs on when whoever asked has gone.
+        let _whole = whole;
+        match crate::tools::plan_cargo_target(&worktree) {
+            Some(target) => crate::disk::copy_dependencies(&seed, &target),
+            None => Ok(()),
+        }
+    })
+    .await;
+    if let Err(e) = copied.map_err(std::io::Error::other).and_then(|r| r) {
+        eprintln!("A worktree starts with an empty build directory: {e}");
+    }
+}
+
+/// Keeps the third-party crates a plan compiled for the ones after it. Only
+/// for work the user accepted: what a build script wrote is reused as it is.
+async fn keep_dependencies(city_root: &Path, workspace: &Workspace) {
+    let Some(target) = plan_target(city_root, workspace) else {
+        return;
+    };
+    let (seed, lockfile) = (
+        seed(city_root),
+        Path::new(&workspace.path).join("Cargo.lock"),
+    );
+    let alone = SEED.write().await;
+    let kept = tokio::task::spawn_blocking(move || {
+        let _alone = alone;
+        match crate::disk::found(&target)? && crate::disk::found(&lockfile)? {
+            true => crate::disk::keep_dependencies(&target, &seed, &lockfile),
+            false => Ok(()),
+        }
+    })
+    .await;
+    if let Err(e) = kept.map_err(std::io::Error::other).and_then(|r| r) {
+        eprintln!("A plan's compiled dependencies were not kept: {e}");
+    }
+}
+
 /// Removes plan targets left by worktrees that are already gone. Active plans
 /// keep their matching `<city>/.kingdom/<id>` directory and are untouched.
 async fn prune_orphaned_plan_targets(city_root: &Path) -> Result<usize, WorktreeError> {
+    // A copy being made has a name of its own, which looks like an orphan's.
+    let no_copies = SEED.write().await;
     let root = city_root.to_path_buf();
     let targets = root.join("target/plans");
     let shown = targets.clone();
     tokio::task::spawn_blocking(move || -> std::io::Result<usize> {
+        let _no_copies = no_copies;
         let entries = match crate::disk::read_dir(&targets) {
             Ok(entries) => entries,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
@@ -559,6 +617,7 @@ pub async fn land(
             "The order changed during verification. Verify it again before landing.".into(),
         ));
     }
+    keep_dependencies(city_root, workspace).await;
     reclaim_plan_target(city_root, workspace).await?;
 
     // Verification can take minutes. Git merges into the current checkout,
@@ -1607,6 +1666,237 @@ mod tests {
             !orphan_target.exists(),
             "a target without a worktree must be pruned"
         );
+    }
+
+    /// Runs Cargo in a plan's worktree as its tools would, and returns what it
+    /// and the program it built said.
+    fn cargo_run(root: &Path, workspace: &Workspace) -> String {
+        let tree = Path::new(&workspace.path);
+        let out = std::process::Command::new(env!("CARGO"))
+            .args(["run", "--manifest-path"])
+            .arg(tree.join("Cargo.toml"))
+            .current_dir(tree)
+            // The dependency is a repository on this disk; its checkout must
+            // not end up in the user's own Cargo home.
+            .env("CARGO_HOME", root.join("target/cargo-home"))
+            .env("CARGO_TARGET_DIR", plan_target(root, workspace).unwrap())
+            .env("CARGO_INCREMENTAL", "0")
+            .env_remove("RUSTC_WRAPPER")
+            .output()
+            .unwrap();
+        let said = [out.stdout, out.stderr].concat();
+        let said = String::from_utf8(said).unwrap();
+        assert!(out.status.success(), "{said}");
+        said
+    }
+
+    /// The repository of [`repo`], as a program that depends on a crate from
+    /// another repository, which has a build script.
+    async fn rust_repo() -> (tempfile::TempDir, tempfile::TempDir) {
+        let (dir, theirs) = (repo().await, repo().await);
+        let manifest = |name: &str, more: &str| {
+            format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n{more}")
+        };
+        let write = |root: &Path, path: &str, body: &str| {
+            let path = root.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, body).unwrap();
+        };
+        let dep = theirs.path();
+        write(dep, "Cargo.toml", &manifest("their-dep", ""));
+        write(
+            dep,
+            "build.rs",
+            "fn main() { let out = std::env::var(\"OUT_DIR\").unwrap(); \
+             std::fs::write(out + \"/made.rs\", \"\\\"from their build script\\\"\").unwrap(); }",
+        );
+        write(
+            dep,
+            "src/lib.rs",
+            "pub const MADE: &str = include!(concat!(env!(\"OUT_DIR\"), \"/made.rs\"));",
+        );
+        let root = dir.path();
+        let needs = format!(
+            "[dependencies]\ntheir-dep = {{ git = \"file://{}\" }}\n",
+            dep.display()
+        );
+        write(root, "Cargo.toml", &manifest("ours", &needs));
+        write(root, "src/main.rs", &program("the base"));
+        write(root, ".gitignore", "/target\n");
+        for at in [dep, root] {
+            git(at, &["add", "."]).await.unwrap();
+            git(at, &["commit", "-m", "a crate"]).await.unwrap();
+        }
+        (dir, theirs)
+    }
+
+    fn program(says: &str) -> String {
+        format!("fn main() {{ println!(\"{says}, {{}}\", their_dep::MADE); }}\n")
+    }
+
+    async fn fresh(root: &Path) -> Workspace {
+        prepare(root, &WorkspaceMode::Fresh, "work").await.unwrap()
+    }
+
+    /// With real Cargo, since what may be reused is Cargo's decision.
+    #[tokio::test]
+    async fn a_new_plan_reuses_only_the_dependencies_the_last_one_compiled() {
+        let (dir, _theirs) = rust_repo().await;
+        let root = dir.path();
+        // Cut first, so its sources are older than everything the other builds:
+        // Cargo would take the other's program for its own.
+        let waiting = fresh(root).await;
+        let first = fresh(root).await;
+        assert!(!plan_target(root, &first).unwrap().exists(), "nothing kept");
+        std::fs::write(
+            Path::new(&first.path).join("src/main.rs"),
+            program("the first"),
+        )
+        .unwrap();
+        let said = cargo_run(root, &first);
+        assert!(said.contains("Compiling their-dep"), "{said}");
+        assert!(
+            said.contains("the first, from their build script"),
+            "{said}"
+        );
+        let landed = merge(root, &first, "First").await.unwrap();
+        assert!(matches!(landed, Finish::Settled(_)));
+        assert!(!plan_target(root, &first).unwrap().exists());
+        seed_plan_target(root, Path::new(&waiting.path)).await;
+
+        let (second, third) = tokio::join!(fresh(root), fresh(root));
+        std::fs::remove_dir_all(plan_target(root, &third).unwrap()).unwrap();
+        for (plan, says) in [(&waiting, "the base"), (&second, "the first")] {
+            let said = cargo_run(root, plan);
+            assert!(!said.contains("Compiling their-dep"), "{said}");
+            assert!(said.contains("Compiling ours"), "{said}");
+            assert!(said.contains(&format!("{says}, from their build script")));
+        }
+    }
+
+    /// Each of these crates holds a path into the landed plan's target, which has
+    /// gone, in a way Cargo does not correct.
+    #[tokio::test]
+    async fn a_new_plan_builds_again_the_dependencies_that_name_the_last_ones_target() {
+        let (dir, theirs) = rust_repo().await;
+        let (root, dep) = (dir.path(), theirs.path());
+        let write = |root: &Path, path: &str, body: &str| {
+            let path = root.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, body).unwrap();
+        };
+        let script = |body: &str| {
+            format!(
+                "use std::{{env::var, fs::write}};\nfn main() {{\n\
+                 let out = var(\"OUT_DIR\").unwrap();\n\
+                 write(format!(\"{{out}}/data\"), \"fine\").unwrap();\n{body}\n}}\n"
+            )
+        };
+        for (name, needs, build, lib) in [
+            ("plain", "", "println!(\"cargo:DIR={out}\");", ""),
+            (
+                "lists",
+                "",
+                "write(format!(\"{out}/list\"), format!(\"{out}/data\")).unwrap();\n\
+                 println!(\"cargo:LIST={out}/list\");",
+                "",
+            ),
+            (
+                "passes",
+                "[dependencies]\nplain = { path = \"../plain\" }\n",
+                "println!(\"cargo:FROM={}\", var(\"DEP_PLAIN_DIR\").unwrap());",
+                "",
+            ),
+            (
+                "linked",
+                "",
+                "let link = |to: &str, at: &str| {\n\
+                 let _ = std::fs::remove_file(format!(\"{out}/{at}\"));\n\
+                 std::os::unix::fs::symlink(to, format!(\"{out}/{at}\")).unwrap();\n};\n\
+                 link(&format!(\"{out}/data\"), \"file\");\nlink(&out, \"folder\");",
+                "",
+            ),
+            (
+                "reads",
+                "",
+                "",
+                "pub fn read() -> String { \
+                 std::fs::read_to_string(concat!(env!(\"OUT_DIR\"), \"/data\")).unwrap() }",
+            ),
+        ] {
+            let manifest = format!(
+                "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\
+                 links = \"{name}\"\n{needs}"
+            );
+            write(dep, &format!("{name}/Cargo.toml"), &manifest);
+            write(dep, &format!("{name}/build.rs"), &script(build));
+            write(dep, &format!("{name}/src/lib.rs"), lib);
+        }
+        let manifest = std::fs::read_to_string(root.join("Cargo.toml")).unwrap();
+        let git_dep = |name: &str| format!("{name} = {{ git = \"file://{}\" }}\n", dep.display());
+        let more = ["lists", "passes", "linked", "reads"].map(git_dep).concat();
+        write(root, "Cargo.toml", &(manifest + &more));
+        write(
+            root,
+            "build.rs",
+            "use std::{env::var, fs::read_to_string};\nfn main() {\n\
+             let list = read_to_string(var(\"DEP_LISTS_LIST\").unwrap()).unwrap();\n\
+             read_to_string(list).unwrap();\n\
+             read_to_string(var(\"DEP_PASSES_FROM\").unwrap() + \"/data\").unwrap();\n}\n",
+        );
+        write(
+            root,
+            "src/main.rs",
+            "fn main() { println!(\"{}, {}\", their_dep::MADE, reads::read()); }\n",
+        );
+        for at in [dep, root] {
+            git(at, &["add", "."]).await.unwrap();
+            git(at, &["commit", "-m", "paths"]).await.unwrap();
+        }
+
+        let first = fresh(root).await;
+        cargo_run(root, &first);
+        let landed = merge(root, &first, "First").await.unwrap();
+        assert!(matches!(landed, Finish::Settled(_)));
+
+        let second = fresh(root).await;
+        let said = cargo_run(root, &second);
+        assert!(said.contains("from their build script, fine"), "{said}");
+        for (name, again) in [
+            ("their-dep", false),
+            ("plain", false),
+            ("lists", true),
+            ("passes", true),
+            ("linked", true),
+            ("reads", true),
+        ] {
+            let compiled = said.contains(&format!("Compiling {name} "));
+            assert_eq!(compiled, again, "{name}: {said}");
+        }
+    }
+
+    /// What the user did not accept must leave nothing for later plans to run.
+    #[tokio::test]
+    async fn an_archived_plans_dependencies_are_not_kept() {
+        let (dir, _theirs) = rust_repo().await;
+        let root = dir.path();
+        let plan = fresh(root).await;
+        cargo_run(root, &plan);
+        let patch = root.join("target/plan.patch");
+        archive(root, &plan, &patch, "Not this").await.unwrap();
+        assert!(!plan_target(root, &plan).unwrap().exists());
+        assert!(!seed(root).exists());
+    }
+
+    #[tokio::test]
+    async fn a_seed_that_cannot_be_copied_leaves_the_plan_to_start_empty() {
+        let (dir, _theirs) = rust_repo().await;
+        let root = dir.path();
+        std::fs::create_dir_all(seed(root).join("debug")).unwrap();
+        std::os::unix::fs::symlink("gone", seed(root).join("debug/dangling")).unwrap();
+        let plan = fresh(root).await;
+        assert!(Path::new(&plan.path).is_dir());
+        assert!(!plan_target(root, &plan).unwrap().exists());
     }
 
     #[test]
