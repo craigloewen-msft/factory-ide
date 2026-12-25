@@ -8,7 +8,7 @@ use super::andon::RemedyBar;
 use super::intake::{risk_class, RestartFromIntake};
 use super::items::{
     check_tally, history, now_doing, outcome_of, pill_of, short_duration, ticking_clock,
-    whereabouts, Stepper,
+    whereabouts, Decision, Stepper,
 };
 use super::waits::Waits;
 use crate::app::KingdomState;
@@ -127,7 +127,7 @@ fn ItemPage(id: Memo<String>) -> impl IntoView {
                 </div>
                 <div class="item-layout">
                     <div class="item-main">
-                        {move || item.get().map(|i| view! { <Packet item=i/> })}
+                        <Packet item=item/>
                     </div>
                     <ItemRail item=item/>
                 </div>
@@ -215,6 +215,77 @@ fn ItemRail(item: Memo<Option<WorkItem>>) -> impl IntoView {
         }
 }
 
+/// What the action bar offers for an item. The bar is redrawn only when this
+/// changes, because what the user is typing goes with it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Offers {
+    decision: Decision,
+    /// The ways out of a stop.
+    remedies: bool,
+    /// "Seen, no action".
+    seeable: bool,
+    /// The generic verdict bar.
+    verdict: bool,
+    /// The verdict is a go-ahead before the build.
+    before: bool,
+    /// The verdict is on a proposal.
+    spec: bool,
+}
+
+impl Offers {
+    /// `has_findings`: its run has filed a pull-request review.
+    fn of(i: &WorkItem, has_findings: bool) -> Self {
+        // Seen, no action: closes a pull request or issue at a gate after
+        // the work, the only place a close is allowed. A review with a
+        // findings packet carries it in the packet's action row instead.
+        let seeable_at_gate =
+            i.external.is_some() && matches!(&i.state, ItemState::Waiting(g) if !g.before);
+        // A pull request's review is judged from its findings packet.
+        // Without findings there is no packet, so the bar stands in for it.
+        let in_packet = is_pull_request_review(i) && has_findings;
+        let seeable = seeable_at_gate && !in_packet;
+        Self {
+            decision: Decision::of(i),
+            remedies: matches!(i.state, ItemState::Stopped { .. }),
+            seeable,
+            // An issue's decision is made from its card at the packet's foot.
+            verdict: matches!(i.state, ItemState::Waiting(_))
+                && !in_packet
+                && !i.awaits_issue_decision()
+                && !feedback_at_gate(i),
+            before: matches!(&i.state, ItemState::Waiting(g) if g.before),
+            spec: i.line.spec_before_gate(i.stage).is_some(),
+        }
+    }
+}
+
+/// Whether the item's run has filed a pull-request review. Tracked, because an
+/// item can arrive before its plan does.
+fn has_findings(state: KingdomState, item: &WorkItem) -> bool {
+    item.run.as_ref().is_some_and(|run| {
+        state
+            .kingdom
+            .with(|k| k.plan(run).is_some_and(|p| p.pr_review.is_some()))
+    })
+}
+
+fn offers(state: KingdomState, item: Memo<Option<WorkItem>>) -> Memo<Option<Offers>> {
+    Memo::new(move |_| item.with(|i| i.as_ref().map(|i| Offers::of(i, has_findings(state, i)))))
+}
+
+/// The colour and heading of the action bar.
+fn standing(item: &WorkItem) -> (&'static str, &'static str) {
+    match &item.state {
+        ItemState::Waiting(g) if g.before => ("callout blue", "Waiting for your go-ahead"),
+        ItemState::Waiting(_) => ("callout blue", "Waiting for your judgement"),
+        ItemState::Stopped { .. } => ("callout red", "Stopped"),
+        _ if item.is_blocked() => ("callout", "Blocked"),
+        ItemState::Running | ItemState::Queued => ("callout green", "On the line"),
+        ItemState::Shipped { .. } | ItemState::Done { .. } => ("callout green", "Finished"),
+        ItemState::Scrapped { .. } => ("callout", "Scrapped"),
+    }
+}
+
 /// What the user can do to an item from where it stands.
 #[component]
 fn ItemActions(item: Memo<Option<WorkItem>>) -> impl IntoView {
@@ -240,90 +311,66 @@ fn ItemActions(item: Memo<Option<WorkItem>>) -> impl IntoView {
         }
     });
 
-    let callout = move || {
-        item.get().map(|i| {
-            let before = matches!(&i.state, ItemState::Waiting(g) if g.before);
-            let spec = i.line.spec_before_gate(i.stage).is_some();
-            // Seen, no action: closes a pull request or issue at a gate after
-            // the work, the only place a close is allowed. A review with a
-            // findings packet carries it in the packet's action row instead.
-            let seeable_at_gate =
-                i.external.is_some() && matches!(&i.state, ItemState::Waiting(g) if !g.before);
-            let (class, head) = match &i.state {
-                ItemState::Waiting(g) if g.before => ("callout blue", "Waiting for your go-ahead"),
-                ItemState::Waiting(_) => ("callout blue", "Waiting for your judgement"),
-                ItemState::Stopped { .. } => ("callout red", "Stopped"),
-                _ if i.is_blocked() => ("callout", "Blocked"),
-                ItemState::Running | ItemState::Queued => ("callout green", "On the line"),
-                ItemState::Shipped { .. } | ItemState::Done { .. } => ("callout green", "Finished"),
-                ItemState::Scrapped { .. } => ("callout", "Scrapped"),
-            };
-            let stoppable = matches!(i.state, ItemState::Running | ItemState::Queued);
-            let stopped = matches!(i.state, ItemState::Stopped { .. });
-            // A pull request's review is judged from its findings packet.
-            // Without findings there is no packet, so the bar stands in for it.
-            let has_findings = i.run.as_ref().is_some_and(|r| {
-                state
-                    .kingdom
-                    .with(|k| k.plan(r).is_some_and(|p| p.pr_review.is_some()))
-            });
-            let in_packet = is_pull_request_review(&i) && has_findings;
-            let seeable = seeable_at_gate && !in_packet;
-            // An issue's decision is made from its card at the packet's foot.
-            let waiting = matches!(i.state, ItemState::Waiting(_))
-                && !in_packet
-                && !i.awaits_issue_decision()
-                && !feedback_at_gate(&i);
-            let id_now = i.id.to_string();
-            let for_remedy = StoredValue::new(i.clone());
+    let looks = Memo::new(move |_| item.with(|i| i.as_ref().map(standing).unwrap_or_default()));
+    let stoppable = move || {
+        item.with(|i| {
+            i.as_ref()
+                .is_some_and(|i| matches!(i.state, ItemState::Running | ItemState::Queued))
+        })
+    };
+    // Its own memo, so its question stays open while the item changes.
+    let restart = Memo::new(move |_| {
+        item.with(|i| {
+            let i = i.as_ref()?;
+            let pr = i.pull_request_number();
+            let settled = i.state.is_settled();
+            i.from_request
+                .as_ref()
+                .filter(|_| !settled || pr.is_some())
+                .map(|r| (r.to_string(), i.id.to_string(), pr.filter(|_| settled)))
+        })
+    });
+    let offers = offers(state, item);
+    let controls = move || {
+        offers.get().map(|o| {
             view! {
-                <div class=class>
-                    <div class="row">
-                        <b>{head}</b>
-                        <span class="muted">{whereabouts(&i)}</span>
-                        <span class="right"></span>
-                        <Show when=move || stoppable>
-                            {
-                                let id = id_now.clone();
-                                view! {
-                                    <button
-                                        class="btn sm danger"
-                                        title="Stop this item where it stands"
-                                        disabled=move || stop.pending().get()
-                                        on:click=move |_| {
-                                            stop.dispatch(id.clone());
-                                        }
-                                    >
-                                        "Stop"
-                                    </button>
-                                }
-                            }
-                        </Show>
-                        {i.from_request.clone().filter(|_| !i.state.is_settled() || i.pull_request_number().is_some()).map(|r| {
-                            let pr = i.pull_request_number().filter(|_| i.state.is_settled());
-                            view! {
-                                <RestartFromIntake request=r.to_string() item=i.id.to_string() pr=pr/>
-                            }
-                        })}
-                    </div>
-                    <Show when=move || stopped>
-                        <super::andon::Investigation item=for_remedy.get_value()/>
-                        <RemedyBar item=for_remedy.get_value()/>
-                    </Show>
-                    <Show when=move || seeable>
-                        <SetAside id=Signal::derive(id)/>
-                    </Show>
-                    <Show when=move || waiting>
-                        <VerdictBar id=Signal::derive(id) before=before spec=spec/>
-                    </Show>
-                </div>
+                {o.remedies.then(|| view! {
+                    <super::andon::Investigation item=item/>
+                    <RemedyBar item=item/>
+                })}
+                {o.seeable.then(|| view! { <SetAside id=Signal::derive(id)/> })}
+                {o.verdict.then(|| view! {
+                    <VerdictBar id=Signal::derive(id) before=o.before spec=o.spec/>
+                })}
             }
         })
     };
 
     view! {
         <div class="item-actions">
-            {callout}
+            <div class=move || looks.get().0>
+                <div class="row">
+                    <b>{move || looks.get().1}</b>
+                    <span class="muted">{move || item.with(|i| i.as_ref().map(whereabouts))}</span>
+                    <span class="right"></span>
+                    <Show when=stoppable>
+                        <button
+                            class="btn sm danger"
+                            title="Stop this item where it stands"
+                            disabled=move || stop.pending().get()
+                            on:click=move |_| {
+                                stop.dispatch(id());
+                            }
+                        >
+                            "Stop"
+                        </button>
+                    </Show>
+                    {move || restart.get().map(|(request, item, pr)| view! {
+                        <RestartFromIntake request=request item=item pr=pr/>
+                    })}
+                </div>
+                {controls}
+            </div>
             {move || waits_id.get().map(|id| view! { <Waits id=id/> })}
             {move || state.error.get().map(|e| view! { <div class="callout red small">{e}</div> })}
         </div>
@@ -1313,22 +1360,108 @@ fn final_report(item: &WorkItem) -> Option<impl IntoView> {
     })
 }
 
+/// What a work item brings to the user, with the decisions made from it.
+///
+/// The parts he only reads are redrawn whenever the item changes. The cards he
+/// types in stand outside them, each drawn once per [`Decision`].
 #[component]
-fn Packet(item: WorkItem) -> impl IntoView {
+fn Packet(item: Memo<Option<WorkItem>>) -> impl IntoView {
     let state = expect_context::<KingdomState>();
-    let id = item.id.to_string();
-    let changes = LocalResource::new({
-        let run = item.run.clone();
-        move || {
-            let run = run.clone();
-            async move {
-                match run {
-                    Some(r) => crate::api::plan_changes(r.to_string()).await.ok(),
-                    None => None,
-                }
-            }
-        }
+    let id = Signal::derive(move || {
+        item.with(|i| i.as_ref().map(|i| i.id.to_string()).unwrap_or_default())
     });
+    // Tracked, not read once: the item can arrive before its plan does (a
+    // fresh load), and the card must appear when the findings land -- the
+    // verdict bar above already hides on them (WO-152).
+    let has_review =
+        Memo::new(move |_| item.with(|i| i.as_ref().is_some_and(|i| has_findings(state, i))));
+    let review = review_card(state, item);
+    let settled_note = Memo::new(move |_| {
+        item.with(|i| {
+            let i = i.as_ref()?;
+            (has_review.get() && !is_pull_request_review(i)).then(|| review_outcome(i))
+        })
+    });
+    let issue = issue_card(item);
+    let feedback = feedback_card(item);
+
+    view! {
+        <div class="card packet">
+            <h2>"Packet"</h2>
+            {move || item.get().map(|i| view! { <PacketLead item=i/> })}
+            {move || review.get().map(|(_, run)| view! { <ReviewPacket item=id run=run/> })}
+            {move || {
+                settled_note.get().map(|note| view! { <p class="muted small review-settled">{note}</p> })
+            }}
+            {move || item.get().map(|i| view! { <PacketFacts item=i/> })}
+            {move || issue.get().map(|(_, verdict, url)| view! {
+                <IssueDecision item=id verdict=verdict url=url/>
+            })}
+            {move || feedback.get().and_then(|(_, design)| {
+                let feedback = item.with_untracked(|i| i.as_ref()?.feedback.clone())?;
+                Some(view! { <FeedbackDecision item=id feedback=feedback design=design/> })
+            })}
+        </div>
+    }
+}
+
+/// The run whose findings an item waits for a verdict on. None once it is given:
+/// the item has left QC, and the card must not offer what it can no longer do.
+fn review_card(
+    state: KingdomState,
+    item: Memo<Option<WorkItem>>,
+) -> Memo<Option<(Decision, PlanId)>> {
+    Memo::new(move |_| {
+        item.with(|i| {
+            let i = i.as_ref().filter(|i| is_pull_request_review(i))?;
+            let run = i.run.clone().filter(|_| has_findings(state, i))?;
+            Some((Decision::of(i), run))
+        })
+    })
+}
+
+/// The issue decision an item waits for: the verdict, and the issue's address.
+fn issue_card(
+    item: Memo<Option<WorkItem>>,
+) -> Memo<Option<(Decision, factory_core::IssueVerdict, String)>> {
+    Memo::new(move |_| {
+        item.with(|i| {
+            let i = i.as_ref().filter(|i| i.awaits_issue_decision())?;
+            Some((
+                Decision::of(i),
+                i.issue_verdict.clone()?,
+                i.external.as_ref()?.url.clone(),
+            ))
+        })
+    })
+}
+
+/// Whether an item waits for a decision on its feedback, and whether that is
+/// the one after Design. Not the plan itself: the card saves the user's edits
+/// to it before a verdict, and must not be redrawn by its own save.
+fn feedback_card(item: Memo<Option<WorkItem>>) -> Memo<Option<(Decision, bool)>> {
+    Memo::new(move |_| {
+        item.with(|i| {
+            let i = i.as_ref().filter(|i| feedback_at_gate(i))?;
+            Some((Decision::of(i), i.line.spec_before_gate(i.stage).is_some()))
+        })
+    })
+}
+
+/// Where a pull-request review went once its verdict was given.
+fn review_outcome(item: &WorkItem) -> &'static str {
+    match &item.state {
+        ItemState::Shipped { .. } => "Approved and merged.",
+        ItemState::Done { .. } => "This review is finished.",
+        ItemState::Stopped { .. } => "Approved, but the merge stopped \u{2014} see above.",
+        ItemState::Scrapped { .. } => "This review was closed.",
+        _ => "Approved \u{2014} on the line to merge. Nothing more is needed from you here.",
+    }
+}
+
+/// The top of the packet: why it needs the user, and the result or proposal.
+#[component]
+fn PacketLead(item: WorkItem) -> impl IntoView {
     let (reasons_needed, before) = match &item.state {
         ItemState::Waiting(g) => (
             g.reasons
@@ -1340,63 +1473,14 @@ fn Packet(item: WorkItem) -> impl IntoView {
         ),
         _ => (Vec::new(), false),
     };
-    let spec = is_spec(&item);
-    let spec_gate = item.line.spec_before_gate(item.stage).is_some();
     let report = final_report(&item);
-    let show_spec = report.is_none();
-    let summary = item
-        .delivered()
-        .filter(|_| !spec_gate && show_spec)
-        .map(str::to_string);
-    let proposal = spec_gate.then(|| {
+    let proposal = item.line.spec_before_gate(item.stage).is_some().then(|| {
         item.spec
             .clone()
             .unwrap_or_else(|| item.delivered().unwrap_or_default().to_string())
     });
-    let reasons = item.risk_reasons.clone();
-    let external = item.external.clone();
-    let decision = item
-        .awaits_issue_decision()
-        .then(|| {
-            item.issue_verdict
-                .clone()
-                .zip(external.as_ref().map(|e| e.url.clone()))
-        })
-        .flatten();
-    let id_signal = Signal::derive(move || id.clone());
-    let feedback = feedback_at_gate(&item)
-        .then(|| item.feedback.clone())
-        .flatten()
-        .map(|f| (f, item.line.spec_before_gate(item.stage).is_some()));
-    // Tracked, not read once: the item can arrive before its plan does (a
-    // fresh load), and the card must appear when the findings land -- the
-    // verdict bar above already hides on them (WO-152). A bool, so the card is
-    // not rebuilt on unrelated changes to the folder.
-    let run = item.run.clone();
-    let has_review = Memo::new(move |_| {
-        run.as_ref().is_some_and(|run| {
-            state
-                .kingdom
-                .with(|k| k.plan(run).is_some_and(|p| p.pr_review.is_some()))
-        })
-    });
-    // Once the verdict is given the item leaves QC: retire the buttons and
-    // say where it went, rather than offer actions it can no longer take.
-    let at_qc = is_pull_request_review(&item);
-    let settled = move || has_review.get() && !at_qc;
-    let run = item.run.clone();
-    let reviewed = move || run.clone().filter(|_| has_review.get() && at_qc);
-    let settled_note = match &item.state {
-        ItemState::Shipped { .. } => "Approved and merged.",
-        ItemState::Done { .. } => "This review is finished.",
-        ItemState::Stopped { .. } => "Approved, but the merge stopped \u{2014} see above.",
-        ItemState::Scrapped { .. } => "This review was closed.",
-        _ => "Approved \u{2014} on the line to merge. Nothing more is needed from you here.",
-    };
 
     view! {
-        <div class="card packet">
-            <h2>"Packet"</h2>
             {(!reasons_needed.is_empty())
                 .then(|| {
                     view! {
@@ -1426,10 +1510,35 @@ fn Packet(item: WorkItem) -> impl IntoView {
                         </section>
                     }
                 })}
-            {move || reviewed().map(|run| view! { <ReviewPacket item=id_signal run=run/> })}
-            {move || {
-                settled().then(|| view! { <p class="muted small review-settled">{settled_note}</p> })
-            }}
+    }
+}
+
+/// The facts under it: risk, request, spec, checks and changes.
+#[component]
+fn PacketFacts(item: WorkItem) -> impl IntoView {
+    let changes = LocalResource::new({
+        let run = item.run.clone();
+        move || {
+            let run = run.clone();
+            async move {
+                match run {
+                    Some(r) => crate::api::plan_changes(r.to_string()).await.ok(),
+                    None => None,
+                }
+            }
+        }
+    });
+    let spec = is_spec(&item);
+    let spec_gate = item.line.spec_before_gate(item.stage).is_some();
+    let show_spec = final_report(&item).is_none();
+    let summary = item
+        .delivered()
+        .filter(|_| !spec_gate && show_spec)
+        .map(str::to_string);
+    let reasons = item.risk_reasons.clone();
+    let external = item.external.clone();
+
+    view! {
             <dl class="kv">
                 <dt>"Risk"</dt>
                 <dd>
@@ -1534,9 +1643,6 @@ fn Packet(item: WorkItem) -> impl IntoView {
                     </Suspense>
                 </dd>
             </dl>
-            {decision.map(|(verdict, url)| view! { <IssueDecision item=id_signal verdict=verdict url=url/> })}
-            {feedback.map(|(feedback, design)| view! { <FeedbackDecision item=id_signal feedback=feedback design=design/> })}
-        </div>
     }
 }
 
@@ -2021,15 +2127,18 @@ mod packet_tests {
         .unwrap();
         assert!(!is_pull_request_review(&after), "accepted item still at QC");
 
-        // The packet's review card must be gated on the item's state, so the
-        // accepted item above shows no buttons.
-        let src = include_str!("order.rs");
-        let start = src.find("let has_review = Memo::new").unwrap();
-        let packet = &src[start..start + src[start..].find("view! {").unwrap()];
-        assert!(
-            packet.contains("is_pull_request_review"),
-            "Packet shows the review's verdict buttons whatever the item's state"
-        );
+        // So the packet's card, which holds the buttons, goes with it.
+        Owner::new().with(|| {
+            i.run = Some(PlanId::new("mine"));
+            let page = Shown::new(i);
+            page.state
+                .kingdom
+                .update(|k| k.plans.push(a_reviewed_run()));
+            let card = review_card(page.state, page.item);
+            assert!(card.get_untracked().is_some());
+            page.change(|i| (i.stage, i.state) = (after.stage, after.state));
+            assert!(card.get_untracked().is_none());
+        });
     }
 
     /// WO-147: the review card holds the "File comments" editor in local
@@ -2071,18 +2180,136 @@ mod packet_tests {
         );
     }
 
-    /// WO-152: `Packet` must notice the plan's findings arriving after the item
-    /// did. A one-shot `state.kingdom.with(..)` in the body leaves an item that
-    /// sits idle at QC with neither the review card nor the verdict bar.
+    /// One order on the page, and how often a view drawn from a memo of it is
+    /// redrawn.
+    struct Shown {
+        state: KingdomState,
+        item: Memo<Option<WorkItem>>,
+    }
+
+    impl Shown {
+        fn new(item: WorkItem) -> Self {
+            let state = KingdomState::new();
+            let id = item.id.clone();
+            state.items.set(vec![item]);
+            let item = Memo::new(move |_| {
+                state
+                    .items
+                    .with(|items| items.iter().find(|i| i.id == id).cloned())
+            });
+            Self { state, item }
+        }
+
+        fn change(&self, change: impl FnOnce(&mut WorkItem)) {
+            self.state.items.update(|items| change(&mut items[0]));
+        }
+
+        /// What reading it returns is how many times it has been drawn.
+        fn draws<T: Clone + PartialEq + Send + Sync + 'static>(of: Memo<T>) -> Memo<usize> {
+            Memo::new(move |drawn: Option<&usize>| {
+                of.track();
+                drawn.map_or(1, |n| n + 1)
+            })
+        }
+    }
+
+    fn a_run(id: &str) -> factory_core::Plan {
+        factory_core::Plan::opened(
+            PlanId::new(id),
+            CityId::new("web"),
+            "do it",
+            &factory_core::ModelChoice::new("mock", None),
+            factory_core::Workspace::in_place("/tmp/web"),
+            factory_core::Isolation::Shared,
+        )
+    }
+
+    fn a_reviewed_run() -> factory_core::Plan {
+        let mut run = a_run("mine");
+        run.submit_review("t", "b", factory_core::Recommendation::Discuss, Vec::new());
+        run
+    }
+
+    /// WO-385: another agent speaking, or a note on the order, must not redraw
+    /// the box the user is typing in. A new stop must.
     #[test]
-    fn packet_review_reacts_to_plan_loading() {
-        let src = include_str!("order.rs");
-        let start = src.find("fn Packet(").unwrap();
-        let body = &src[start..start + src[start..].find("let settled_note").unwrap()];
-        assert!(
-            body.contains("let has_review = Memo::new"),
-            "Packet decides once whether there is a review, so the card never appears when the plan loads late"
-        );
+    fn the_action_bar_is_redrawn_only_for_a_new_decision() {
+        Owner::new().with(|| {
+            let mut stopped = at_qc(Pipeline::bug_fix(), StageKind::Build);
+            stopped.run = Some(PlanId::new("mine"));
+            stopped.state = ItemState::Stopped {
+                why: "boom".into(),
+                kind: factory_core::StopKind::Question,
+            };
+            let page = Shown::new(stopped);
+            let offers = offers(page.state, page.item);
+            let draws = Shown::draws(offers);
+            assert!(offers.get_untracked().unwrap().remedies);
+            assert_eq!(draws.get_untracked(), 1);
+
+            page.state
+                .kingdom
+                .update(|k| k.plans.extend([a_run("mine"), a_run("another")]));
+            page.change(|i| {
+                i.log(None, TrailKind::Note, "You told it to wait for WO-2.");
+                i.depends_on.push(factory_core::Dependency::on("WO-2"));
+                i.note_usage("mock", 10, 10);
+            });
+            assert_eq!(draws.get_untracked(), 1);
+
+            page.change(|i| i.log(None, TrailKind::Stopped, "boom"));
+            assert_eq!(draws.get_untracked(), 2, "a second stop kept the old box");
+
+            page.change(|i| i.state = ItemState::Running);
+            assert_eq!(draws.get_untracked(), 3);
+            assert!(!offers.get_untracked().unwrap().remedies);
+        });
+    }
+
+    /// WO-152: findings that reach the page after the order did bring up the
+    /// review card, and the verdict bar gives way to it.
+    #[test]
+    fn late_findings_swap_the_verdict_bar_for_the_review_card() {
+        Owner::new().with(|| {
+            let mut review = at_qc(Pipeline::pr_review(), StageKind::Review);
+            review.run = Some(PlanId::new("mine"));
+            let page = Shown::new(review);
+            let offers = offers(page.state, page.item);
+            let card = review_card(page.state, page.item);
+            assert!(offers.get_untracked().unwrap().verdict);
+            assert!(card.get_untracked().is_none());
+            page.state
+                .kingdom
+                .update(|k| k.plans.push(a_reviewed_run()));
+            assert!(!offers.get_untracked().unwrap().verdict);
+            assert!(card.get_untracked().is_some());
+        });
+    }
+
+    /// The feedback card saves the user's edits before it sends a verdict, so
+    /// neither that nor a note may redraw it. The next gate must.
+    #[test]
+    fn the_feedback_card_is_not_redrawn_by_its_own_save() {
+        Owner::new().with(|| {
+            let mut waiting = at_qc(Pipeline::bug_fix(), StageKind::Build);
+            waiting.feedback = serde_json::from_value(serde_json::json!({
+                "open": [{"id": "c1", "author": "sam", "said": "Why?"}],
+                "plan": [{"id": "c1", "action": "reply", "reply": "Because."}]
+            }))
+            .unwrap();
+            let page = Shown::new(waiting);
+            let card = feedback_card(page.item);
+            let draws = Shown::draws(card);
+            assert!(card.get_untracked().is_some());
+            assert_eq!(draws.get_untracked(), 1);
+            page.change(|i| {
+                i.feedback.as_mut().unwrap().plan[0].reply = "Edited.".into();
+                i.log(None, TrailKind::Note, "a note");
+            });
+            assert_eq!(draws.get_untracked(), 1);
+            page.change(|i| i.log(None, TrailKind::Gated, "Waiting for QC."));
+            assert_eq!(draws.get_untracked(), 2);
+        });
     }
 
     /// WO-55: a spec waiting at Quality control must say it is the plan to

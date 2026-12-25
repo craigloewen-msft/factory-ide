@@ -7,7 +7,9 @@
 
 use crate::app::KingdomState;
 use crate::factory_api::{ActiveCommand, OutputSource};
-use factory_core::{CheckOutcome, Entry, ItemState, Plan, StageKind, ToolOutcome, WorkItem};
+use factory_core::{
+    CheckOutcome, Entry, ItemState, Plan, StageKind, ToolOutcome, TrailKind, WorkItem, WorkItemId,
+};
 use leptos::prelude::*;
 
 /// How often the item list is refreshed.
@@ -60,6 +62,35 @@ pub(crate) fn edge_of(state: &ItemState) -> &'static str {
         ItemState::Waiting(_) => "waiting",
         ItemState::Stopped { .. } => "stopped",
         _ => "",
+    }
+}
+
+/// Which decision an item asks of the user, to tell one from the next.
+///
+/// A box he types in is drawn once per decision: nothing else about the item
+/// changes this, so his words stay, and a new stop or gate does, so an answer
+/// is never carried over to a question it was not written for.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct Decision {
+    item: WorkItemId,
+    stage: usize,
+    state: &'static str,
+    /// How many times it has stopped or reached a gate. Both are always logged.
+    asked: usize,
+}
+
+impl Decision {
+    pub(crate) fn of(item: &WorkItem) -> Self {
+        Self {
+            item: item.id.clone(),
+            stage: item.stage,
+            state: edge_of(&item.state),
+            asked: item
+                .trail
+                .iter()
+                .filter(|t| matches!(t.kind, TrailKind::Stopped | TrailKind::Gated))
+                .count(),
+        }
     }
 }
 
@@ -369,7 +400,7 @@ pub(crate) fn brought_up_at(item: &WorkItem) -> Option<i64> {
     item.trail
         .iter()
         .rev()
-        .find(|e| e.kind == factory_core::TrailKind::Gated)
+        .find(|e| e.kind == TrailKind::Gated)
         .and_then(|e| e.at)
         .map(|t| t.0)
 }
@@ -725,7 +756,7 @@ mod tests {
         assert_eq!(now_doing(&i, None, 90_000).unwrap().0, "Waiting on you");
         i.log(
             Some(factory_core::Timestamp(20_000)),
-            factory_core::TrailKind::Gated,
+            TrailKind::Gated,
             "ready",
         );
         assert_eq!(
@@ -734,13 +765,40 @@ mod tests {
         );
         i.log(
             Some(factory_core::Timestamp(80_000)),
-            factory_core::TrailKind::Note,
+            TrailKind::Note,
             "a note while it waits",
         );
         assert_eq!(
             now_doing(&i, None, 90_000).unwrap().0,
             "Waiting on you \u{b7} 1m 10s"
         );
+    }
+
+    #[test]
+    fn only_a_new_stop_or_gate_is_a_new_decision() {
+        use factory_core::{Dependency, StopKind};
+        let mut i = item();
+        i.state = ItemState::Stopped {
+            why: "boom".into(),
+            kind: StopKind::Question,
+        };
+        i.log(None, TrailKind::Stopped, "boom");
+        let first = Decision::of(&i);
+
+        i.log(None, TrailKind::Note, "You told it to wait for WO-2.");
+        i.depends_on.push(Dependency::on("WO-2"));
+        i.note_usage("mock", 10, 10);
+        assert_eq!(Decision::of(&i), first);
+
+        // Resumed and stopped again for the same reason, between two polls.
+        i.log(None, TrailKind::Resumed, "Resumed.");
+        i.log(None, TrailKind::Stopped, "boom");
+        let second = Decision::of(&i);
+        assert_ne!(second, first);
+
+        i.state = ItemState::Waiting(Default::default());
+        i.log(None, TrailKind::Gated, "Waiting for QC.");
+        assert_ne!(Decision::of(&i), second);
     }
 
     fn item() -> WorkItem {

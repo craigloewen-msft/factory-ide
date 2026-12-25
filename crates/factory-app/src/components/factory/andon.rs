@@ -5,6 +5,7 @@
 //! that need words -- an answer, a note, a reason -- take them from the box
 //! above the buttons. The same bar is on an item's own page.
 
+use super::items::Decision;
 use super::order::absorb;
 use super::{project_href, rail_clock, since};
 use crate::app::KingdomState;
@@ -182,9 +183,9 @@ pub fn AndonPage() -> impl IntoView {
                     </Show>
                     <For
                         each=move || stopped.get()
-                        // A card is redrawn only when its item moves on, so
-                        // words typed into it survive the floor's polling.
-                        key=|i| (i.id.clone(), i.trail.len())
+                        // A card lasts as long as its stop, so words typed
+                        // into it survive whatever else happens to the item.
+                        key=Decision::of
                         children=move |i| view! { <StopCard item=i now=now/> }
                     />
                 </div>
@@ -211,6 +212,16 @@ fn StopCard(item: WorkItem, now: Memo<Option<Timestamp>>) -> impl IntoView {
         return ().into_any();
     };
     let at = stopped_at(&item);
+    // The card outlives changes to its item, so what they can change is read
+    // from the item as it is now.
+    let live = {
+        let id = item.id.clone();
+        Memo::new(move |_| {
+            state
+                .items
+                .with(|items| items.iter().find(|i| i.id == id).cloned())
+        })
+    };
     let href = project_href(
         &format!("/order/{}", item.id),
         &state.project.get_untracked(),
@@ -219,7 +230,22 @@ fn StopCard(item: WorkItem, now: Memo<Option<Timestamp>>) -> impl IntoView {
         .stage_kind()
         .map(|k| k.label().to_string())
         .unwrap_or_default();
-    let tail: Vec<TrailEntry> = item.trail.iter().rev().take(4).rev().cloned().collect();
+    let tail = move || {
+        live.with(|i| {
+            let trail = i.as_ref().map_or(&[][..], |i| &i.trail);
+            trail[trail.len().saturating_sub(4)..]
+                .iter()
+                .map(|t| {
+                    let (kind, note) = (format!("{:?}", t.kind), t.note.clone());
+                    view! { <li><span class="faint">{kind}</span>" "{note}</li> }
+                })
+                .collect_view()
+        })
+    };
+    let waiting_on = move || {
+        live.with(|i| i.as_ref()?.waiting_on.clone())
+            .map(|w| format!(" · waiting on {w}"))
+    };
     view! {
         <div class="card stop-card">
             <div class="row">
@@ -231,16 +257,11 @@ fn StopCard(item: WorkItem, now: Memo<Option<Timestamp>>) -> impl IntoView {
             <p class="stop-why">{why}</p>
             <div class="small muted">
                 "Raised by "{kind.raised_by()}" at "<b>{stage}</b>
-                {item.waiting_on.clone().map(|w| format!(" · waiting on {w}"))}
+                {waiting_on}
             </div>
-            <ul class="trail-tail tiny">
-                {tail
-                    .into_iter()
-                    .map(|t| view! { <li><span class="faint">{format!("{:?}", t.kind)}</span>" "{t.note}</li> })
-                    .collect_view()}
-            </ul>
-            <Investigation item=item.clone()/>
-            <RemedyBar item=item/>
+            <ul class="trail-tail tiny">{tail}</ul>
+            <Investigation item=live/>
+            <RemedyBar item=live/>
         </div>
     }
     .into_any()
@@ -368,9 +389,10 @@ fn progress_of(found: &WorkItem) -> String {
 
 /// What is looking into a stop, and what it found.
 #[component]
-pub(crate) fn Investigation(item: WorkItem) -> impl IntoView {
+pub(crate) fn Investigation(item: Memo<Option<WorkItem>>) -> impl IntoView {
     let state = expect_context::<KingdomState>();
     let progress = Memo::new(move |_| {
+        let item = item.get()?;
         state.requests.with(|requests| {
             state
                 .items
@@ -392,17 +414,26 @@ pub(crate) fn Investigation(item: WorkItem) -> impl IntoView {
 }
 
 /// The ways out of a stop, as buttons, with a box for the words the ones that
-/// ask for them need.
+/// ask for them need. One bar is for one stop: the caller draws a new one for
+/// the next, and until then only the buttons follow the item.
 #[component]
-pub(crate) fn RemedyBar(item: WorkItem) -> impl IntoView {
+pub(crate) fn RemedyBar(item: Memo<Option<WorkItem>>) -> impl IntoView {
     let state = expect_context::<KingdomState>();
-    let options = factory_core::stop::remedies(&item);
-    let prompts: Vec<String> = options.iter().filter_map(|o| o.asks.clone()).collect();
-    let id = item.id.to_string();
+    let options = Memo::new(move |_| {
+        item.with(|i| i.as_ref().map(factory_core::stop::remedies))
+            .unwrap_or_default()
+    });
+    let prompts = Memo::new(move |_| {
+        options.with(|all| {
+            all.iter()
+                .filter_map(|o| o.asks.clone())
+                .collect::<Vec<_>>()
+        })
+    });
     let (text, set_text) = signal(String::new());
     let act = Action::new(move |kind: &RemedyKind| {
         let kind = *kind;
-        let id = id.clone();
+        let id = item.with_untracked(|i| i.as_ref().map(|i| i.id.to_string()).unwrap_or_default());
         let words = text.get_untracked();
         async move {
             match crate::factory_api::apply_remedy(id, kind, words).await {
@@ -416,54 +447,53 @@ pub(crate) fn RemedyBar(item: WorkItem) -> impl IntoView {
         }
     });
 
-    let buttons = options
-        .into_iter()
-        .map(|o| {
-            let needs_words = o.asks.is_some();
-            let class = if o.primary {
-                "btn sm primary"
-            } else if o.kind == RemedyKind::Scrap {
-                "btn sm danger"
-            } else {
-                "btn sm"
-            };
-            let kind = o.kind;
-            let title = match &o.asks {
-                Some(asks) => format!("{} ({asks})", o.detail),
-                None => o.detail.clone(),
-            };
-            view! {
-                <button
-                    class=class
-                    title=title
-                    disabled=move || {
-                        act.pending().get() || (needs_words && text.with(|t| t.trim().is_empty()))
-                    }
-                    on:click=move |_| {
-                        act.dispatch(kind);
-                    }
-                >
-                    {o.label}
-                </button>
-            }
-        })
-        .collect_view();
-
-    let words = (!prompts.is_empty()).then(|| {
-        view! {
-            <textarea
-                class="verdict-note"
-                rows="2"
-                placeholder=prompts.join(" · ")
-                prop:value=move || text.get()
-                on:input=move |ev| set_text.set(event_target_value(&ev))
-            ></textarea>
-        }
-    });
+    let buttons = move || {
+        options
+            .get()
+            .into_iter()
+            .map(|o| {
+                let needs_words = o.asks.is_some();
+                let class = if o.primary {
+                    "btn sm primary"
+                } else if o.kind == RemedyKind::Scrap {
+                    "btn sm danger"
+                } else {
+                    "btn sm"
+                };
+                let kind = o.kind;
+                let title = match &o.asks {
+                    Some(asks) => format!("{} ({asks})", o.detail),
+                    None => o.detail.clone(),
+                };
+                view! {
+                    <button
+                        class=class
+                        title=title
+                        disabled=move || {
+                            act.pending().get() || (needs_words && text.with(|t| t.trim().is_empty()))
+                        }
+                        on:click=move |_| {
+                            act.dispatch(kind);
+                        }
+                    >
+                        {o.label}
+                    </button>
+                }
+            })
+            .collect_view()
+    };
 
     view! {
         <div class="remedy-bar">
-            {words}
+            <Show when=move || prompts.with(|p| !p.is_empty())>
+                <textarea
+                    class="verdict-note"
+                    rows="2"
+                    placeholder=move || prompts.with(|p| p.join(" · "))
+                    prop:value=move || text.get()
+                    on:input=move |ev| set_text.set(event_target_value(&ev))
+                ></textarea>
+            </Show>
             <div class="row wrap">{buttons}</div>
         </div>
     }
