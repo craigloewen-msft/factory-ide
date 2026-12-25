@@ -228,6 +228,19 @@ impl MockModel {
         {
             return Ok(browse_reply(brief, &prompt));
         }
+        if let Some((tool, input)) = named_call(&prompt) {
+            return Ok(match done_since_last_word(brief) {
+                None => Reply::Acts(Acts::plain(vec![Act {
+                    id: format!("mock-named-call-{}", brief.turns.len()),
+                    tool,
+                    input,
+                }])),
+                Some(result) => Reply::Spoke(Draft {
+                    summary: format!("Called {tool}."),
+                    body: result,
+                }),
+            });
+        }
         let reviewing = brief.tools.iter().any(|t| t.name == "submit_review");
         // A plan fixing a review's findings is the propose-approve-work path
         // whatever its prompt hashes to, so that path can be rehearsed offline
@@ -1213,6 +1226,15 @@ fn reviews_so_far(brief: &Brief) -> usize {
         .count()
 }
 
+/// The one tool call a prompt spells out, as `[[call:TOOL {"its": "input"}]]`,
+/// for a rehearsal that needs a particular call made.
+fn named_call(prompt: &str) -> Option<(String, serde_json::Value)> {
+    let (_, rest) = prompt.split_once("[[call:")?;
+    let (call, _) = rest.rsplit_once("]]")?;
+    let (tool, input) = call.split_once(' ')?;
+    Some((tool.to_string(), serde_json::from_str(input).ok()?))
+}
+
 /// The result of a tool call made since the user last spoke, if there is one.
 ///
 /// What makes a follow-up question start the review loop over -- look, then
@@ -1424,6 +1446,31 @@ mod tests {
             draft.body.contains("a conclusion was reached"),
             "the second pass must answer *from* the tool's result, not ignore it: {}",
             draft.body
+        );
+    }
+
+    #[tokio::test]
+    async fn a_named_call_is_made_once_each_time_it_is_asked_for() {
+        let model = MockModel;
+        let asked = r#"Look [[call:bash {"cmd": "[[ -d . ]] && ls"}]]"#;
+        let mut brief = brief(asked);
+
+        let Reply::Acts(acts) = model.take_turn(&brief).await.unwrap().reply else {
+            panic!("the named call must be made");
+        };
+        assert_eq!(acts.calls[0].tool, "bash");
+        assert_eq!(acts.calls[0].input["cmd"], "[[ -d . ]] && ls");
+
+        let mut call = factory_core::ToolCall::started(
+            acts.calls[0].id.clone(),
+            "bash",
+            acts.calls[0].input.clone(),
+        );
+        call.outcome = Some(factory_core::ToolOutcome::done("Cargo.toml"));
+        brief.turns.push(Turn::Tool(call));
+        assert_eq!(
+            spoken(model.take_turn(&brief).await.unwrap()).body,
+            "Cargo.toml"
         );
     }
 

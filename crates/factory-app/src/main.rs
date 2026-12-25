@@ -121,6 +121,9 @@ async fn main() {
         }
     };
 
+    // Before a kingdom is opened, which starts its work again.
+    factory_app::namespaces::handover::take_over().await;
+
     // Done before anything slow, so a misspelt realm is reported while the
     // reader is still looking at the startup lines. The line it produces is
     // held back to keep the banner in one block below.
@@ -257,6 +260,7 @@ async fn main() {
         }
     }
 
+    factory_app::namespaces::note_running_windows().await;
     stop_the_household();
 }
 
@@ -351,18 +355,15 @@ fn stop_the_household() {
 fn become_build(build: &factory_app::self_update::Build) -> std::io::Error {
     use std::os::unix::process::CommandExt;
 
-    // SAFETY: plain signal and wait calls on this process and its children,
-    // with no pointers but the handler `signal` itself gave back.
+    // The plans' networks go on, with whatever their agents left running.
+    let offer = factory_app::namespaces::handover::offer();
+    offer.stop_the_rest();
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    // SAFETY: a wait on this process's own children, which takes no pointers.
     unsafe {
-        let terminate = libc::signal(libc::SIGTERM, libc::SIG_IGN);
-        stop_the_household();
-        std::thread::sleep(std::time::Duration::from_millis(300));
         // A child outlives the program that started it here, so one nobody
         // collects would stay a zombie of the new server's.
         while libc::waitpid(-1, std::ptr::null_mut(), libc::WNOHANG) > 0 {}
-        // An ignored signal stays ignored in the new program, which would
-        // then not hear Ctrl+C.
-        libc::signal(libc::SIGTERM, terminate);
     }
     std::process::Command::new(&build.exe)
         .args(build.args())

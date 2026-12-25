@@ -39,7 +39,7 @@
 //!   ------                          ----------------------------
 //!   invoke("read_file", args)
 //!     └─ run_inside(...)
-//!          nsenter --mount --pid ──▶ /kingdom-helper --tool read_file '<args>'
+//!          nsenter --mount --pid ──▶ factory-app --tool read_file '<args>'
 //!                                      └─ the same Tool::run, on a filesystem
 //!                                         where only mounted things exist
 //!          ◀── ToolOutcome as JSON ───┘
@@ -68,6 +68,8 @@
 
 use factory_core::ToolOutcome;
 use serde_json::Value;
+use std::os::fd::AsRawFd;
+use std::path::PathBuf;
 
 /// The flag that puts this binary into tool mode. See `main.rs`.
 pub const FLAG: &str = "--tool";
@@ -142,11 +144,18 @@ pub async fn run_inside(
         return Err("this call could not be described to the helper".to_string());
     };
 
-    // The helper as it is named *inside* the root, not on the host: this argv
-    // is executed after `nsenter` has entered the mount namespace, where the
-    // user's `target/` directory is not mounted. See `mount::HELPER_AT`.
+    // Run from an open file, because this argv is executed after `nsenter` has
+    // entered the mount namespace, where the program has no path. It is not
+    // mounted there: a namespace outlives a restart into an update, and would
+    // go on running the tools of the program it was made by.
+    let program = helper_binary()
+        .ok_or("this program could not be found to run the tool with")
+        .and_then(|path| {
+            std::fs::File::open(path).map_err(|_| "this program could not be opened")
+        })?;
+    let program_fd = program.as_raw_fd();
     let mut argv = enter;
-    argv.push(crate::namespaces::mount::HELPER_AT.to_string());
+    argv.push(format!("/proc/self/fd/{program_fd}"));
     argv.push(FLAG.to_string());
     argv.push(encoded);
 
@@ -156,6 +165,14 @@ pub async fn run_inside(
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
+    // SAFETY: one `fcntl` in the child, which may be called there. It leaves
+    // the file open across the exec.
+    unsafe {
+        command.pre_exec(move || match libc::fcntl(program_fd, libc::F_SETFD, 0) {
+            -1 => Err(std::io::Error::last_os_error()),
+            _ => Ok(()),
+        });
+    }
 
     let child = command
         .spawn()
@@ -202,6 +219,22 @@ pub async fn run_inside(
     crate::tools::patch::store_clipboards(shop.plan().as_str(), answer.clipboards);
 
     Ok(answer.outcome)
+}
+
+/// The program to run a tool with: this one, even if its file has since been
+/// replaced.
+///
+/// `None` under the test harness, which is not the server. The live tests name
+/// a built one in `FACTORY_HELPER_BINARY`.
+fn helper_binary() -> Option<PathBuf> {
+    if let Some(named) = crate::profile::env("HELPER_BINARY") {
+        let named = PathBuf::from(named);
+        return named.is_file().then_some(named);
+    }
+    // Cargo puts test harnesses, and only those, in `deps/`.
+    let exe = std::env::current_exe().ok()?;
+    let is_test_harness = exe.parent()?.file_name()? == "deps";
+    (!is_test_harness).then(|| PathBuf::from("/proc/self/exe"))
 }
 
 /// What the server sends the helper: one tool call, whole.

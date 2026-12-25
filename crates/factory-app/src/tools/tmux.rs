@@ -531,6 +531,7 @@ pub async fn dismiss(plan: &factory_core::PlanId) {
     let shop =
         Sandbox::new(factory_core::Workspace::in_place(String::new())).for_plan(plan.clone());
     let socket = socket_for(&shop);
+    let _ = std::fs::remove_file(note_beside(&socket));
 
     // Nothing was ever started, so there is nothing to kill and no reason to
     // fork a process to find that out.
@@ -543,6 +544,111 @@ pub async fn dismiss(plan: &factory_core::PlanId) {
 
     let _ = cli(&socket, &["kill-server"]).await;
     let _ = std::fs::remove_file(&socket);
+}
+
+/// Where a plan's windows are written down when its namespace is ended with
+/// the server, for [`stop_cut_off`] to name them later.
+fn note_beside(socket: &Path) -> PathBuf {
+    socket.with_extension("cut-off")
+}
+
+/// Writes down the windows a plan has running, just before its namespace is
+/// ended and tmux with it.
+pub(crate) async fn note_running(plan: &factory_core::PlanId) {
+    let socket = socket_of(plan);
+    if !socket.exists() {
+        return;
+    }
+    let running = running_windows(&socket).await;
+    if !running.is_empty() {
+        let _ = std::fs::write(note_beside(&socket), serde_json::json!(running).to_string());
+    }
+}
+
+/// Names the windows a plan lost with its last namespace, and stops whatever
+/// of it is still going.
+///
+/// Called only for a plan that has no namespace now. A tmux server never
+/// stamped with one is on this machine's network, so it is not cut off.
+pub(crate) async fn stop_cut_off(plan: &factory_core::PlanId) -> Vec<String> {
+    let socket = socket_of(plan);
+    let note = note_beside(&socket);
+    let mut cut_off: Vec<String> = std::fs::read(&note)
+        .ok()
+        .and_then(|noted| serde_json::from_slice(&noted).ok())
+        .unwrap_or_default();
+    let _ = std::fs::remove_file(&note);
+    if !socket.exists() {
+        return cut_off;
+    }
+    let Ok(Some(network)) = stamp(&socket).await else {
+        return cut_off;
+    };
+    cut_off.extend(running_windows(&socket).await);
+    // tmux gives its id in the plan's own process table, which `stop_beside`
+    // does not find in that network. Those processes go with the holder, which
+    // `reclaim_previous` stops. This is for a server from before plans had one.
+    let pid = cli(&socket, &["display-message", "-p", "#{pid}"]).await;
+    let pid = pid.map(|out| text(&out.stdout)).unwrap_or_default();
+    if let Ok(pid) = pid.trim().parse() {
+        crate::namespaces::net::stop_beside(pid, Path::new(&network));
+    }
+    let _ = cli(&socket, &["kill-server"]).await;
+    let _ = std::fs::remove_file(&socket);
+    cut_off
+}
+
+async fn running_windows(socket: &Path) -> Vec<String> {
+    let listed = cli(socket, &["list-panes", "-s", "-t", SESSION, "-F", RUNNING]).await;
+    let listed = listed.map(|out| text(&out.stdout)).unwrap_or_default();
+    listed.lines().filter_map(running_window).collect()
+}
+
+/// What [`running_window`] reads: one line for each pane.
+const RUNNING: &str = "#{pane_dead}|#{b:default-shell}|#{pane_current_command}|#{window_name}|\
+                       #{pane_start_command}";
+
+/// Names a window and its command, unless it has ended or is a shell with
+/// nothing running in it.
+fn running_window(line: &str) -> Option<String> {
+    let mut fields = line.splitn(5, '|');
+    let (dead, shell, current) = (fields.next()?, fields.next()?, fields.next()?);
+    let (name, started) = (fields.next()?, fields.next()?);
+    if dead == "1" || (started.is_empty() && current == shell) {
+        return None;
+    }
+    let command = if started.is_empty() {
+        current.to_string()
+    } else {
+        given_command(started)
+    };
+    Some(format!("`{name}` (`{command}`)"))
+}
+
+/// The command `tmux_run` was given, out of what tmux shows it started. Any
+/// other command is left as tmux shows it.
+fn given_command(started: &str) -> String {
+    let inner = started
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .unwrap_or(started);
+    let mut plain = String::new();
+    let mut letters = inner.chars();
+    while let Some(c) = letters.next() {
+        plain.push(match c {
+            '\\' => match letters.next() {
+                Some('n') => '\n',
+                Some(escaped) => escaped,
+                None => c,
+            },
+            _ => c,
+        });
+    }
+    plain
+        .strip_prefix("bash -lc '")
+        .and_then(|s| s.strip_suffix('\''))
+        .map(|s| s.replace(r"'\''", "'"))
+        .unwrap_or_else(|| started.to_string())
 }
 
 /// The window option naming the Windows job its command runs in.
@@ -796,15 +902,10 @@ async fn daemon_belongs_here(socket: &Path, plan: &factory_core::PlanId) -> bool
         return true;
     };
 
-    let Ok(out) = cli(socket, &["show-environment", "-g", HOLDER_STAMP]).await else {
+    let Ok(stamped) = stamp(socket).await else {
         return true;
     };
-    let stamped = text(&out.stdout);
-    let Some(stamped) = stamped
-        .trim()
-        .strip_prefix(&format!("{HOLDER_STAMP}="))
-        .map(str::to_string)
-    else {
+    let Some(stamped) = stamped else {
         // No stamp at all: a daemon from before this was introduced, or one
         // whose creation did not get this far. Either way it cannot be shown
         // to belong here, and restarting it is the cheap, safe answer.
@@ -812,6 +913,16 @@ async fn daemon_belongs_here(socket: &Path, plan: &factory_core::PlanId) -> bool
     };
 
     stamped == current.to_string_lossy()
+}
+
+/// The network a tmux server was stamped with, if it was. An error when tmux
+/// could not be asked.
+async fn stamp(socket: &Path) -> Result<Option<String>, String> {
+    let out = cli(socket, &["show-environment", "-g", HOLDER_STAMP]).await?;
+    Ok(text(&out.stdout)
+        .trim()
+        .strip_prefix(&format!("{HOLDER_STAMP}="))
+        .map(str::to_string))
 }
 
 /// One tmux invocation, always against this plan's socket.
@@ -1127,6 +1238,27 @@ mod tests {
             seen.unwrap().trim(),
             format!("plan-init|{}|{bus}", root.display())
         );
+    }
+
+    /// The lines are as tmux 3.6 writes them.
+    #[test]
+    fn a_running_window_is_named_with_the_command_it_was_given() {
+        for (line, named) in [
+            (
+                r#"0|bash|cargo|factory|"bash -lc 'cargo leptos serve'""#,
+                Some("`factory` (`cargo leptos serve`)"),
+            ),
+            (
+                r#"0|bash|python3|web|"bash -lc 'serve \"\$X\" | sed '\\''s/a|b/c/'\\'''""#,
+                Some(r#"`web` (`serve "$X" | sed 's/a|b/c/'`)"#),
+            ),
+            ("0|bash|top|bash|", Some("`bash` (`top`)")),
+            // An idle shell, and a command that has ended.
+            ("0|bash|bash|bash|", None),
+            (r#"1|bash|bash|dead|"bash -lc true""#, None),
+        ] {
+            assert_eq!(running_window(line).as_deref(), named, "{line}");
+        }
     }
 
     /// The isolation is only as good as the pass-through's refusal to be

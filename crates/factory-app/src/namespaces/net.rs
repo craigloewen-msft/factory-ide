@@ -147,7 +147,7 @@ const GUEST_ADDR: &str = "10.0.2.100";
 /// So a well remembers which container it actually reaches, and
 /// [`crate::services::address_for`] asks about that container rather than about
 /// the number.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(super) struct Well {
     /// The relay's pid inside the namespace, so it can be killed with the rest.
     pub(super) pid: u32,
@@ -155,7 +155,7 @@ pub(super) struct Well {
     target: String,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(super) struct Forward {
     pub(super) host_port: u16,
     /// slirp's own handle for this rule, needed to remove it again.
@@ -164,7 +164,7 @@ pub(super) struct Forward {
     /// `127.0.0.1:guest_port` -- present only when one was needed. See
     /// [`relay_needed`] for when it is not: a server that already bound
     /// `0.0.0.0` or `tap0` itself needs no help reaching the forward.
-    relay: Option<u32>,
+    pub(super) relay: Option<u32>,
 }
 
 impl Namespace {
@@ -949,6 +949,16 @@ fn end_holder(holder: u32) {
     factory_browser::sweep_namespace(&theirs);
 }
 
+/// Stops everything that shares `network` with `pid`, but not `pid` itself --
+/// which keeps the namespace from being collected meanwhile, as [`sweep`]
+/// needs. Does nothing if `pid` is not in that network.
+pub(crate) fn stop_beside(pid: u32, network: &std::path::Path) {
+    let its = std::fs::read_link(format!("/proc/{pid}/ns/net")).ok();
+    if its.as_deref() == Some(network) {
+        sweep(network, pid);
+    }
+}
+
 fn remember_pids(api_socket: &std::path::Path, holder: u32, slirp: u32) {
     let table = process_table("self").unwrap_or_default();
     let _ = std::fs::write(
@@ -1130,6 +1140,38 @@ async fn remove_hostfwd(api_socket: &std::path::Path, id: i64) -> Result<(), Str
         "arguments": { "id": id }
     });
     ask(api_socket, &request).await.map(|_| ())
+}
+
+/// Makes slirp's forwards and the record of them agree, by dropping whatever
+/// only one of them has. False when slirp does not answer.
+///
+/// They can differ after a restart: a browser's forward is dropped from the
+/// record, and one being added or removed at that moment is in only one place.
+pub(super) async fn settle_forwards(namespace: &mut Namespace) -> bool {
+    let request = serde_json::json!({ "execute": "list_hostfwd" });
+    let asked = ask(&namespace.api_socket, &request);
+    let answered = tokio::time::timeout(std::time::Duration::from_secs(5), asked).await;
+    let Ok(Ok(reply)) = answered else {
+        return false;
+    };
+    let entries = reply["return"]["entries"].as_array();
+    let Some(entries) = entries.or(reply["entries"].as_array()) else {
+        return false;
+    };
+    let standing: Vec<i64> = entries.iter().filter_map(|e| e["id"].as_i64()).collect();
+
+    namespace.forwards.retain(|_, forward| {
+        let stands = standing.contains(&forward.id);
+        if let (false, Some(relay)) = (stands, forward.relay) {
+            kill(relay);
+        }
+        stands
+    });
+    let known: Vec<i64> = namespace.forwards.values().map(|f| f.id).collect();
+    for id in standing.iter().filter(|id| !known.contains(id)) {
+        let _ = remove_hostfwd(&namespace.api_socket, *id).await;
+    }
+    true
 }
 
 async fn ask(

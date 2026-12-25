@@ -336,7 +336,7 @@ and the user's terminal all prepend `namespaces::enter_prefix`, which is **empty
 for a shared-network plan** — that emptiness is what makes the shared path
 behave exactly as it did before this existed.
 
-Seven things learned by running it:
+Eight things learned by running it:
 
 - **`nsenter` needs `--preserve-credentials`.** Re-entering a namespace you made
   yourself otherwise fails with `setgroups failed`. A test pins the flag: its
@@ -345,7 +345,7 @@ Seven things learned by running it:
   host *is* the namespace's table. Only state `0A` counts.
 - **A forward can only ever land on `tap0`**, and the relay is written in Rust
   rather than reaching for `socat`, which would otherwise become a prerequisite.
-- **The namespace lives in a process, not on disk.** A restarted server has an
+- **The namespace lives in a process, not on disk.** A server started afresh has an
   empty registry while plan records still say `Isolated`, so every entry point
   calls `namespaces::ensure` before reading the prefix, and `reclaim_previous`
   kills what the last server left — identified by namespace and command line,
@@ -356,7 +356,15 @@ Seven things learned by running it:
   found again after a restart regardless — so `ensure_server` compares the
   namespace stamped on the daemon against the one the plan should be in, and
   restarts on a mismatch rather than trusting that a live daemon is the right
-  one.
+  one. When a namespace is lost, by Ctrl+C or a crash, the agent is told which
+  of its windows went before its next step (`tmux::stop_cut_off`). Ctrl+C ends
+  tmux too, so `main` has the windows written down first.
+- **A restart into an update keeps every namespace** (`namespaces/handover.rs`).
+  The process id does not change, so the holders, slirp and relays are still the
+  server's children. They are left out of what the restart stops, and the
+  registry goes to the new program in `~/.factory/handover.json`, which only the
+  same process may use. So a server an agent started with `tmux_run` stays
+  reachable, on the same host port. Checks and browsers do not survive.
 - **Every walled-off plan has its own process table.** Agents clear up with
   `pkill -f`, and one that had rehearsed a copy of the factory stopped the
   user's own server with it: a network of its own did not stop a signal. The
@@ -372,7 +380,7 @@ Seven things learned by running it:
     there to move each new pane by its process id, and systemd moved unrelated
     processes of the user's that had the same number.
   - The holder ignores the signal that stops everything else, so `main` calls
-    `namespaces::shutdown_all` on the way out.
+    `namespaces::shutdown_all` on the way out, except into an update.
 - **Teardown is defined over the namespace, not over a list of pids.** A
   namespace dies when its *last* process does, so one survivor keeps it alive
   for the life of the machine. Killing the holder ends the plan's process table,
@@ -558,10 +566,9 @@ tool runs on a filesystem where only mounted things exist. `ToolOutcome` is
 already `Serialize`, so the wire format is the domain type and there is no
 second shape to keep in step. Four things this pays for:
 
-- **The binary is bound in at `/kingdom-helper`**, as a *file* rather than a
-  directory — a bind onto a `mkdir`ed target fails with `Not a directory` and
-  takes the holder with it. `target/debug/` is not mounted for an arbitrary
-  project, so `nsenter` would otherwise have nothing to execute.
+- **The binary is run from an open file** (`/proc/self/fd/N`), because it has no
+  path in there. It is not mounted: a namespace is kept across a restart into an
+  update, and would go on running the old program's tools.
 - **Permissions travel with the call.** They decide *which* `patch` exists —
   under `Propose` it may write only the plan's draft — so a helper defaulting to
   `Full` would hand a proposing plan the unrestricted editor.
@@ -816,9 +823,10 @@ replaces the running server with a build of it. In order:
 3. The engine starts nothing new while running work finishes, for 15 minutes at
    most. Landings, pushes and posts to GitHub hold `self_update::unbreakable`,
    which the restart always waits for.
-4. The records are frozen, the agents' processes are stopped, and `main` execs
-   the new program. The process id does not change, so `cargo leptos serve`
-   goes on waiting for it. A stage that was cut off is started again.
+4. The records are frozen, the agents' commands and browsers are stopped, and
+   `main` execs the new program. Their networks and `tmux` windows are kept.
+   The process id does not change, so `cargo leptos serve` goes on waiting for
+   it. A stage that was cut off is started again.
 5. Each tab hears the new build's id on the factory-wide socket and reloads, or
    offers to when it holds text the user has typed. That text is kept across
    the reload (`unsent.rs`), and so is what was picked beside it on a new order.

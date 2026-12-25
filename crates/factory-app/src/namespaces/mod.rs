@@ -54,7 +54,8 @@
 //! **The namespace lives in a process, not a name.** A daemon found again by a
 //! stable name -- tmux's socket, most notably -- says nothing about which
 //! *generation* of namespace it was last talking to. See
-//! `tools::tmux::ensure_server` for the mismatch this causes and the fix.
+//! `tools::tmux::ensure_server` for the mismatch this causes and the fix. A
+//! restart into an update keeps the processes: see [`handover`].
 //!
 //! # What this is not
 //!
@@ -66,6 +67,7 @@
 //! saying so plainly is worth more than a guarantee that does not hold.
 //! `tools::Sandbox::root` makes the same admission about paths.
 
+pub mod handover;
 pub mod mount;
 pub mod net;
 
@@ -77,6 +79,7 @@ use std::sync::{Mutex, OnceLock};
 use net::{Forward, Well};
 
 /// One isolated plan's network.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct Namespace {
     /// The holder process. Killing it collects the namespace.
     holder: u32,
@@ -98,6 +101,7 @@ pub struct Namespace {
     ///
     /// Every entry is excluded from [`forwards_of`] -- see its own docs for
     /// why the user's badge must never show one.
+    #[serde(skip)]
     cdp_ports: HashMap<PlanId, u16>,
     /// Service port -> the relay putting a shared service on this namespace's
     /// own loopback. See [`open_wells`].
@@ -381,6 +385,13 @@ pub async fn ensure(plan: &PlanId, request: &Request) -> Result<(), NetworkError
 
     availability()?;
 
+    // What the agent had running under an earlier server of the factory's, in
+    // a namespace that is lost.
+    let cut_off = crate::tools::tmux::stop_cut_off(plan).await;
+    if !cut_off.is_empty() {
+        tell_of_cut_off(plan, &cut_off);
+    }
+
     let mut namespace = Namespace::create(plan, request).await?;
 
     let mut registry = lock();
@@ -397,6 +408,22 @@ pub async fn ensure(plan: &PlanId, request: &Request) -> Result<(), NetworkError
     namespace.host_ports = net::choose_host_ports(plan, &held);
     registry.insert(plan.clone(), namespace);
     Ok(())
+}
+
+/// Tells the agent which of its windows went with its old namespace. Heard
+/// before its next step, so it does not go looking for a server that is gone.
+fn tell_of_cut_off(plan: &PlanId, windows: &[String]) {
+    let Ok(mut kingdom) = crate::api::lock() else {
+        return;
+    };
+    crate::api::update(&mut kingdom, plan, |p| {
+        p.queue(format!(
+            "The factory restarted and this work order has a new private network. These tmux \
+             windows were in the old one, where nothing could reach them, so they were stopped: \
+             {}. Start any you still need again with tmux_run.",
+            windows.join(", ")
+        ));
+    });
 }
 
 fn lock() -> std::sync::MutexGuard<'static, HashMap<PlanId, Namespace>> {
@@ -416,6 +443,20 @@ pub fn shutdown(plan: &PlanId) {
     if let Some(namespace) = namespace {
         namespace.tear_down();
     }
+}
+
+/// Writes down what every plan has running in tmux, for a server about to call
+/// [`shutdown_all`]. Each agent is told by [`ensure`] when it next needs a
+/// namespace.
+pub async fn note_running_windows() {
+    let plans: Vec<PlanId> = lock().keys().cloned().collect();
+    let mut noted = tokio::task::JoinSet::new();
+    for plan in plans {
+        noted.spawn(async move { crate::tools::tmux::note_running(&plan).await });
+    }
+    // Whoever is stopping this server does not wait for long.
+    let all = async { while noted.join_next().await.is_some() {} };
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), all).await;
 }
 
 /// Tears down every plan's network, for a server that is about to stop.
