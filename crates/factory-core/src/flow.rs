@@ -73,8 +73,12 @@ pub enum Event {
     Guarded {
         /// Everything they noticed, in the user's words.
         trips: Vec<String>,
-        /// The ones that weaken tests, which stop the item unless waived.
+        /// The ones that weaken tests, which stop the item unless waived, or
+        /// let through by auto run.
         weakened: Vec<String>,
+        /// Whether the item's project is on auto run now.
+        #[serde(default)]
+        auto_run: bool,
         /// The risk the change carries now. Never lowers the item's.
         risk: Risk,
         reasons: Vec<String>,
@@ -442,6 +446,7 @@ pub fn advance(item: &WorkItem, event: Event, at: Option<Timestamp>) -> Result<W
             Event::Guarded {
                 trips,
                 weakened,
+                auto_run,
                 risk,
                 reasons,
             },
@@ -459,13 +464,23 @@ pub fn advance(item: &WorkItem, event: Event, at: Option<Timestamp>) -> Result<W
             if !trips.is_empty() {
                 next.log(at, TrailKind::Guarded, trips.join("; "));
             }
+            // What auto run let an earlier build do says nothing of this one.
+            next.doubts.retain(|d| !d.starts_with(AUTO_RUN_ALLOWED));
             if !weakened.is_empty() && !item.waives(stop::WAIVE_TESTS) {
-                stop(
-                    &mut next,
-                    format!("The change weakens the tests: {}.", weakened.join("; ")),
-                    StopKind::TestWeakened,
-                    at,
-                );
+                let what = weakened.join("; ");
+                if *auto_run && may_auto_run(item) {
+                    let allowed =
+                        format!("{AUTO_RUN_ALLOWED} the change weakens the tests: {what}");
+                    next.log(at, TrailKind::Guarded, format!("{allowed}."));
+                    next.doubts.push(allowed);
+                } else {
+                    stop(
+                        &mut next,
+                        format!("The change weakens the tests: {what}."),
+                        StopKind::TestWeakened,
+                        at,
+                    );
+                }
             }
         }
 
@@ -619,26 +634,34 @@ pub fn advance(item: &WorkItem, event: Event, at: Option<Timestamp>) -> Result<W
     Ok(next)
 }
 
-/// Whether the QC gate `item` waits at may be passed by auto run: it was
-/// created on auto run, it is not tied to a pull request -- approving one
-/// merges it on GitHub, or posts there, in the user's name -- and Design did
-/// not advise answering its issue instead of building. Nor may an
-/// investigation's proposal: nobody asked for that fix, so the user approves
-/// it before any code changes. Once he has, it ships like the rest.
-pub fn auto_approvable(item: &WorkItem) -> bool {
+/// How a doubt starts that says auto run let a guard's finding through.
+const AUTO_RUN_ALLOWED: &str = "Allowed by auto run:";
+
+/// Whether auto run may decide for the user on `item` at all: it was created
+/// on auto run, and it is not tied to a pull request -- approving one merges
+/// it on GitHub, or posts there, in the user's name.
+fn may_auto_run(item: &WorkItem) -> bool {
     let pull_request = item.pull_request_number().is_some()
         || item.feedback.is_some()
         || item.line.needs_pull_request();
+    item.auto_run && !pull_request
+}
+
+/// Whether the QC gate `item` waits at may be passed by auto run: auto run
+/// may decide on it ([`may_auto_run`]), and Design did not advise answering
+/// its issue instead of building. Nor may an investigation's proposal: nobody
+/// asked for that fix, so the user approves it before any code changes. Once
+/// he has, it ships like the rest.
+pub fn auto_approvable(item: &WorkItem) -> bool {
     let answer_instead = item.awaits_issue_decision()
         && item
             .issue_verdict
             .as_ref()
             .is_some_and(|v| v.recommendation == IssueRecommendation::Comment);
     let unasked_fix = item.line.investigates() && item.line.spec_before_gate(item.stage).is_some();
-    item.auto_run
+    may_auto_run(item)
         && !unasked_fix
         && matches!(&item.state, ItemState::Waiting(g) if !g.before)
-        && !pull_request
         && !answer_instead
 }
 
@@ -2311,8 +2334,68 @@ mod tests {
         Event::Guarded {
             trips: weakened.iter().map(|w| w.to_string()).collect(),
             weakened: weakened.iter().map(|w| w.to_string()).collect(),
+            auto_run: false,
             risk,
             reasons: vec!["touches the tests".into()],
+        }
+    }
+
+    /// The same, while the item's project is on auto run.
+    fn guarded_on_auto_run(weakened: &[&str]) -> Event {
+        let mut event = guarded(weakened, Risk::High);
+        if let Event::Guarded { auto_run, .. } = &mut event {
+            *auto_run = true;
+        }
+        event
+    }
+
+    #[test]
+    fn auto_run_lets_weakened_tests_through_and_says_so() {
+        const ALLOWED: &str = "Allowed by auto run: the change weakens the tests: skips a test";
+        let mut i = building(1);
+        i.auto_run = true;
+        let i = go(&i, guarded_on_auto_run(&["skips a test"]));
+        assert_eq!(i.state, ItemState::Running);
+        assert_eq!(i.risk, Risk::High);
+        assert_eq!(i.doubts, [ALLOWED]);
+        assert!(i.waived.is_empty(), "the next build is judged afresh");
+
+        // A rebuild that puts the test back has nothing to answer for.
+        let restored = go(&i, guarded_on_auto_run(&[]));
+        assert!(restored.doubts.is_empty());
+        // One after auto run was turned off stops.
+        let off = go(&i, guarded(&["skips a test"], Risk::High));
+        assert_eq!(stop_kind(&off), StopKind::TestWeakened);
+        assert!(off.doubts.is_empty());
+
+        let mut i = go(&i, report(&i, ReportStatus::Done));
+        while !matches!(i.state, ItemState::Waiting(_)) {
+            i = go(&i, Event::Dispatched);
+            i = go(&i, report(&i, ReportStatus::Done));
+        }
+        let gated = i.trail.iter().rfind(|t| t.kind == TrailKind::Gated);
+        assert!(gated.unwrap().note.contains(ALLOWED), "{gated:?}");
+        let i = go(&i, Event::AutoApproved);
+        assert_eq!(i.stage_kind(), Some(StageKind::Ship));
+        assert!(i.verdicts.is_empty(), "nobody judged it");
+    }
+
+    #[test]
+    fn weakened_tests_still_stop_what_auto_run_may_not_decide() {
+        let before_auto_run = building(1);
+        let mut feedback = building(2);
+        feedback.auto_run = true;
+        feedback.feedback = Some(Default::default());
+        let mut fix = building(3);
+        fix.auto_run = true;
+        fix.fixes = Some(crate::intake::External {
+            key: "pr:o/r#4".into(),
+            number: 4,
+            url: "https://github.com/o/r/pull/4".into(),
+        });
+        for i in [before_auto_run, feedback, fix] {
+            let i = go(&i, guarded_on_auto_run(&["skips a test"]));
+            assert_eq!(stop_kind(&i), StopKind::TestWeakened, "{}", i.id);
         }
     }
 

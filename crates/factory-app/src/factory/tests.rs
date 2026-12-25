@@ -1713,6 +1713,39 @@ async fn a_skipped_test_is_caught_by_the_guard() {
     finish(&item.id).await;
 }
 
+/// Auto run lets the same work ship with no input, and says it did. Turned
+/// off while the build is under way, it lets nothing through.
+#[tokio::test]
+async fn auto_run_ships_work_that_skips_a_test() {
+    let _gate = GLOBAL_KINGDOM.lock().await;
+    let _floor = floor();
+    let create = || {
+        let text = "Add a greeting [[scenario:weaken-tests]]";
+        engine::create(&CityId::new("c1"), text, line()).unwrap().id
+    };
+    auto_run(true).await;
+    let shipped = until(&create(), "shipped", |i| {
+        assert_eq!(stopped_as(i), None, "{:#?}", i.trail);
+        i.state.is_settled()
+    })
+    .await;
+    assert!(matches!(shipped.state, ItemState::Shipped { .. }));
+    assert!(shipped.verdicts.is_empty());
+    assert!(
+        shipped.trail.iter().any(|t| t
+            .note
+            .starts_with("Allowed by auto run: the change weakens the tests")),
+        "{:#?}",
+        shipped.trail
+    );
+
+    let id = create();
+    auto_run(false).await;
+    let stopped = until(&id, "a stop", |i| stopped_as(i).is_some()).await;
+    assert!(stopped.auto_run);
+    assert_eq!(stopped_as(&stopped), Some(StopKind::TestWeakened));
+}
+
 /// A port nobody can lend.
 fn free_port() -> u16 {
     std::net::TcpListener::bind("127.0.0.1:0")

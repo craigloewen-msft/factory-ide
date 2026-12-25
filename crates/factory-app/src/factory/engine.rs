@@ -649,9 +649,11 @@ async fn guard(item: &WorkItem, bench: &super::executors::Bench) -> Result<bool,
         sensitive: factory_core::charter::sensitive(charter.as_deref()),
         ..Default::default()
     }));
+    let root = lock().map_err(|e| e.to_string())?.root.clone();
     let event = Event::Guarded {
         trips: findings.trips.iter().map(|t| t.describe()).collect(),
         weakened: findings.weakened(),
+        auto_run: on_auto_run(std::path::Path::new(&root), &item.project),
         risk: assessed.risk,
         reasons: assessed.reasons,
     };

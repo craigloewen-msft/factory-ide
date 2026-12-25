@@ -17,7 +17,9 @@
 > without him. Work tied to a pull request, and an issue Design advises
 > answering rather than fixing, still wait for him. So does the fix an
 > investigation of a stop proposes (§7), at Design QC. Since WO-382 auto run also
-> passes triage's doubts (§4.2).
+> passes triage's doubts (§4.2). Since WO-393 it also lets through work that
+> weakens tests, which stops any other order (§8): the order's record gives auto
+> run as the reason. Work tied to a pull request still stops.
 
 ## 1. The pivot in one paragraph
 

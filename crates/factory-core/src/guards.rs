@@ -8,7 +8,8 @@
 //! diffs below.
 //!
 //! What they find feeds [`crate::risk`]. Weakened tests also stop the item
-//! (`StopKind::TestWeakened`) unless the user has waived that for it.
+//! (`StopKind::TestWeakened`) unless the user has waived that for it, or auto
+//! run lets it through.
 
 use crate::risk::RiskSignals;
 use serde::{Deserialize, Serialize};

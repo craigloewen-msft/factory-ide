@@ -6,7 +6,7 @@
 //! written to the user's own `~/.factory/lines/<id>.toml`, copied from the
 //! built-in line first if need be. The exception is auto run, chosen per
 //! project: new requests there pass triage's doubts, and their orders the QC
-//! gates a line would stop them at.
+//! gates a line would stop them at and the guard against weakened tests.
 
 use crate::app::KingdomState;
 use crate::factory_api::LineCard;
@@ -160,7 +160,7 @@ fn AutoRun(on: RwSignal<BTreeSet<CityId>>) -> impl IntoView {
             </div>
             <p class="sub">
                 "New requests in these projects start even when triage has doubts, pass Design QC \
-                 and Ship QC without you, and ship on their own."
+                 and Ship QC without you, and ship on their own, even when they weaken tests."
             </p>
             {move || match choices.get() {
                 None => view! { <p class="sub">"Reading the projects\u{2026}"</p> }.into_any(),
