@@ -501,15 +501,17 @@ async fn routine_model(run: &PlanId, stage: &factory_core::Stage) -> Option<Mode
 }
 
 /// Work that must be sealed cannot run on a Windows project, where nothing can
-/// seal it. Asked before every stage, since a verdict can move an order to a
-/// sealed line after its run was opened.
-fn refuse_sealed_on_windows(item: &WorkItem) -> Result<(), String> {
+/// seal it, until the user lets this order run unsealed. Asked before every
+/// stage, since a verdict can move an order to a sealed line after its run was
+/// opened.
+pub(super) fn refuse_sealed_on_windows(item: &WorkItem) -> Result<(), String> {
     if !item.project.is_windows() || !item.effective_isolation().is_sealed() {
         return Ok(());
     }
     Err(format!(
         "This work must have its own machine, because its line requires that or it came from \
-         someone you don't trust. {}",
+         someone you don't trust. {} If you continue, its agent and the commands it runs can \
+         reach anything your Windows account can.",
         factory_core::Isolation::WINDOWS_WHY
     ))
 }
@@ -518,16 +520,22 @@ fn refuse_sealed_on_windows(item: &WorkItem) -> Result<(), String> {
 /// network of its own after it collided over a port. Only between turns:
 /// what the run already started is on the old network and is stopped first,
 /// because a process cannot be moved into a namespace.
+///
+/// The one way down: a run recorded as sealed on a Windows project, once the
+/// user has let its order run unsealed. It never ran sealed there.
 async fn raise_isolation(run: &PlanId, item: &WorkItem) -> Result<(), String> {
     refuse_sealed_on_windows(item)?;
     let wanted = item.effective_isolation();
     let current = crate::api::snapshot(run)
         .map(|p| p.isolation)
         .unwrap_or_default();
-    if current.at_least(wanted) == current {
+    let unsealed = item.project.is_windows() && item.waives(factory_core::stop::WAIVE_SEAL);
+    if current == wanted || (current.at_least(wanted) == current && !unsealed) {
         return Ok(());
     }
-    crate::namespaces::availability().map_err(|e| e.to_string())?;
+    if wanted.is_isolated() {
+        crate::namespaces::availability().map_err(|e| e.to_string())?;
+    }
     crate::terminal::shutdown(run);
     crate::namespaces::shutdown(run);
     let mut kingdom = lock().map_err(|e| e.to_string())?;

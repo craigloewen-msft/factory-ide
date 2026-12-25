@@ -3656,6 +3656,60 @@ async fn a_stop_is_investigated_once_and_the_same_one_elsewhere_joins_it() {
     assert_eq!(all[2].state, RequestState::Triaging, "another reason");
 }
 
+/// Sealed work on a Windows project stops for the user, who can let that one
+/// order run on this machine. The project here is only named as a Windows one,
+/// so its run is an ordinary local run.
+#[tokio::test]
+async fn sealed_windows_work_goes_on_once_the_user_allows_it() {
+    use factory_core::Isolation::{Sealed, Shared};
+    let _gate = GLOBAL_KINGDOM.lock().await;
+    let _floor = floor_that_investigates();
+    let windows = CityId::new(".win-testburg");
+    {
+        let mut k = lock().unwrap();
+        let mut city = k.cities[0].clone();
+        city.id = windows.clone();
+        k.cities.push(city);
+    }
+    let mut sealed = line();
+    sealed.isolation = Sealed;
+    let id = engine::create(&windows, "Add a greeting", sealed)
+        .unwrap()
+        .id;
+    let is_stopped = |i: &WorkItem| stopped_as(i).is_some();
+    let stopped = until(&id, "a stop", is_stopped).await;
+    assert_eq!(stopped_as(&stopped), Some(StopKind::CannotSeal));
+    assert_eq!(stopped.run, None, "nothing was opened for it");
+    assert!(requests().is_empty(), "a decision, not a problem");
+
+    engine::apply(&id, Event::Resume).unwrap();
+    let again = until(&id, "a second stop", is_stopped).await;
+    assert_eq!(stopped_as(&again), Some(StopKind::CannotSeal));
+
+    remedy(&id, factory_core::RemedyKind::AllowOnce, "");
+    let at_qc = |i: &WorkItem| matches!(i.state, ItemState::Waiting(_)) || is_stopped(i);
+    let built = until(&id, "QC", at_qc).await;
+    assert_eq!(stopped_as(&built), None, "{:#?}", built.trail);
+    let run = built.run.unwrap();
+    let isolation = || crate::api::snapshot(&run).unwrap().isolation;
+    assert_eq!(isolation(), Shared);
+
+    // A run recorded as sealed before Windows projects ran on Windows would
+    // be refused by its turn, so it is moved too.
+    crate::api::update(&mut lock().unwrap(), &run, |p| p.isolation = Sealed);
+    engine::apply(
+        &id,
+        Event::Verdict(factory_core::Verdict::Rework {
+            note: "Say it louder.".into(),
+        }),
+    )
+    .unwrap();
+    let rebuilt = until(&id, "QC again", at_qc).await;
+    assert_eq!(stopped_as(&rebuilt), None, "{:#?}", rebuilt.trail);
+    assert_eq!(isolation(), Shared);
+    finish(&id).await;
+}
+
 /// "The same call 5 times" says how an order stopped, not why, so the second
 /// one's own evidence is looked into as well.
 #[tokio::test]

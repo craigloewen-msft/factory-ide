@@ -698,6 +698,8 @@ fn reroute(
     next.cleared = None;
     next.checks.clear();
     next.doubts.clear();
+    // Allowed for the review; building from the same text is asked about anew.
+    next.waived.retain(|w| w != stop::WAIVE_SEAL);
     next.attempts = 0;
     next.repairs = 0;
     next.pending_effect = None;
@@ -967,7 +969,12 @@ fn apply_remedy(
             if !next.waives(rule) {
                 next.waived.push(rule.to_string());
             }
-            next.log(at, TrailKind::Remedied, format!("Allowed by you: {text}"));
+            let said = if text.is_empty() {
+                format!("{}.", offered.label)
+            } else {
+                text.clone()
+            };
+            next.log(at, TrailKind::Remedied, format!("Allowed by you: {said}"));
             if kind == StopKind::NoRepro {
                 let doubt = format!("no failing repro was kept (allowed: {text})");
                 if !next.doubts.contains(&doubt) {
@@ -2375,5 +2382,41 @@ mod tests {
         assert_eq!(i.effective_isolation(), Isolation::Isolated);
         assert_eq!(i.state, ItemState::Queued);
         assert_eq!(i.stage_kind(), Some(StageKind::Build));
+    }
+
+    #[test]
+    fn sealed_windows_work_runs_unsealed_only_once_the_user_says_so() {
+        let stopped = |project: &str| {
+            let mut i = building(1);
+            i.project = CityId::new(project);
+            i.line.isolation = Isolation::Sealed;
+            go(
+                &i,
+                Event::Stop {
+                    why: "nothing can seal it".into(),
+                    kind: StopKind::CannotSeal,
+                },
+            )
+        };
+        let i = stopped(".win-shop");
+        let resumed = go(&i, Event::Resume);
+        assert_eq!(resumed.effective_isolation(), Isolation::Sealed);
+
+        let allowed = remedy(&i, RemedyKind::AllowOnce, "");
+        assert_eq!(allowed.effective_isolation(), Isolation::Shared);
+        assert_eq!(allowed.state, ItemState::Queued);
+        assert_eq!(allowed.stage, i.stage);
+        let said = |i: &WorkItem| {
+            let mut trail = i.trail.iter().rev();
+            let entry = trail.find(|t| t.kind == TrailKind::Remedied).unwrap();
+            entry.note.clone()
+        };
+        assert_eq!(said(&allowed), "Allowed by you: Continue on this machine.");
+        let noted = remedy(&i, RemedyKind::AllowOnce, "I read the issue.");
+        assert_eq!(said(&noted), "Allowed by you: I read the issue.");
+
+        // A project that can seal it still does.
+        let linux = remedy(&stopped("shop"), RemedyKind::AllowOnce, "");
+        assert_eq!(linux.effective_isolation(), Isolation::Sealed);
     }
 }

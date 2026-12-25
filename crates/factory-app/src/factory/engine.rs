@@ -532,6 +532,12 @@ async fn perform(id: &WorkItemId, effect: Effect, resumed: bool) -> Option<Event
                     return None;
                 }
             }
+            if let Err(why) = super::runs::refuse_sealed_on_windows(&item) {
+                return Some(Event::Stop {
+                    why,
+                    kind: StopKind::CannotSeal,
+                });
+            }
             if let Err(why) = super::leases::hold_ports(&item).await {
                 return Some(collision(why));
             }

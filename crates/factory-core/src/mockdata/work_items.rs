@@ -904,7 +904,12 @@ mod tests {
         for want in ["waiting", "stopped", "shipped", "done", "scrapped"] {
             assert!(states.contains(want), "no {want} item: {states:?}");
         }
-        for kind in StopKind::ALL {
+        // A proving ground has no Windows project, the only kind that cannot
+        // seal its work.
+        for kind in StopKind::ALL
+            .into_iter()
+            .filter(|k| *k != StopKind::CannotSeal)
+        {
             assert!(
                 items.iter().any(|i| i.stop_kind() == Some(kind)),
                 "no {kind:?} stop"

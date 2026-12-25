@@ -40,6 +40,8 @@ pub enum StopKind {
     LoopDetected,
     /// Work it was waiting for was scrapped or declined.
     DependencyLost,
+    /// It must be sealed, and its project is a Windows one, where nothing can be.
+    CannotSeal,
     /// The user pulled the cord.
     #[default]
     Pulled,
@@ -49,7 +51,7 @@ pub enum StopKind {
 }
 
 impl StopKind {
-    pub const ALL: [StopKind; 12] = [
+    pub const ALL: [StopKind; 13] = [
         StopKind::Question,
         StopKind::RepairLoopExhausted,
         StopKind::TestWeakened,
@@ -58,6 +60,7 @@ impl StopKind {
         StopKind::BudgetExceeded,
         StopKind::LoopDetected,
         StopKind::DependencyLost,
+        StopKind::CannotSeal,
         StopKind::NoReport,
         StopKind::ShipRefused,
         StopKind::Pulled,
@@ -76,6 +79,7 @@ impl StopKind {
             StopKind::BudgetExceeded => "Over budget",
             StopKind::LoopDetected => "Going in circles",
             StopKind::DependencyLost => "Dependency lost",
+            StopKind::CannotSeal => "Cannot be isolated",
             StopKind::Pulled => "Stopped by you",
             StopKind::Fault => "Factory fault",
         }
@@ -94,6 +98,7 @@ impl StopKind {
             StopKind::BudgetExceeded => "budget",
             StopKind::LoopDetected => "loop",
             StopKind::DependencyLost => "dependency",
+            StopKind::CannotSeal => "cannot-isolate",
             StopKind::Pulled => "pulled",
             StopKind::Fault => "fault",
         }
@@ -108,7 +113,7 @@ impl StopKind {
             StopKind::ShipRefused => "the ship station",
             StopKind::TestWeakened => "a guard",
             StopKind::NoRepro => "the repro check",
-            StopKind::ResourceCollision => "the plant",
+            StopKind::ResourceCollision | StopKind::CannotSeal => "the plant",
             StopKind::BudgetExceeded => "a budget",
             StopKind::DependencyLost => "the work it waited for",
             StopKind::Pulled => "you",
@@ -131,6 +136,9 @@ impl StopKind {
             StopKind::BudgetExceeded => "An order ran past its line's time or cost budget.",
             StopKind::LoopDetected => "An agent made the same call over and over.",
             StopKind::DependencyLost => "Work it was waiting for was scrapped or declined.",
+            StopKind::CannotSeal => {
+                "An order needs a machine of its own, and Windows projects have none."
+            }
             StopKind::Pulled => "You stopped it.",
             StopKind::Fault => "The factory could not carry out a step.",
         }
@@ -138,8 +146,8 @@ impl StopKind {
 
     /// Whether a stop of this kind is investigated by an order of its own.
     /// Not when the stop is a decision already: a guard's finding the user
-    /// judges, a limit he set, work he dropped that this waited for, or his own
-    /// cord.
+    /// judges, a limit he set, work he dropped that this waited for, a wall his
+    /// project cannot have, or his own cord.
     pub fn is_investigated(&self) -> bool {
         match self {
             StopKind::Question
@@ -153,6 +161,7 @@ impl StopKind {
             StopKind::TestWeakened
             | StopKind::BudgetExceeded
             | StopKind::DependencyLost
+            | StopKind::CannotSeal
             | StopKind::Pulled => false,
         }
     }
@@ -187,6 +196,7 @@ impl StopKind {
             StopKind::TestWeakened => Some(WAIVE_TESTS),
             StopKind::NoRepro => Some(WAIVE_REPRO),
             StopKind::BudgetExceeded => Some(WAIVE_BUDGET),
+            StopKind::CannotSeal => Some(WAIVE_SEAL),
             _ => None,
         }
     }
@@ -198,6 +208,8 @@ pub const WAIVE_TESTS: &str = "tests-weakened";
 pub const WAIVE_REPRO: &str = "repro";
 /// Waived: the line's budget, for this item.
 pub const WAIVE_BUDGET: &str = "budget";
+/// Waived: that this item is sealed, on a Windows project, which cannot do it.
+pub const WAIVE_SEAL: &str = "seal";
 
 /// One way out of a stop.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -208,7 +220,8 @@ pub enum RemedyKind {
     Answer,
     /// Send it back to its build stage with a note, with fresh repair loops.
     SendBack,
-    /// Let it past the rule that stopped it, this once, with a reason.
+    /// Let it past the rule that stopped it, this once, with a reason
+    /// where the remedy asks for one.
     AllowOnce,
     /// Give it a network of its own, so it needs no shared port.
     OwnNetwork,
@@ -382,6 +395,14 @@ pub fn remedies(item: &WorkItem) -> Vec<RemedyOption> {
             &format!("Starts {stage} without waiting for it."),
             None,
         )],
+        StopKind::CannotSeal => vec![option(
+            RemedyKind::AllowOnce,
+            "Continue on this machine",
+            &format!(
+                "Starts {stage} again without a machine of its own. This order will not ask again."
+            ),
+            None,
+        )],
         StopKind::Fault => vec![retry("Try again")],
     };
     // A ship stop is not an agent's to answer.
@@ -507,6 +528,7 @@ mod tests {
                 StopKind::TestWeakened,
                 StopKind::BudgetExceeded,
                 StopKind::DependencyLost,
+                StopKind::CannotSeal,
                 StopKind::Pulled
             ]
         );
@@ -553,6 +575,9 @@ mod tests {
         let mut isolated = rc.clone();
         isolated.isolation = Some(Isolation::Isolated);
         assert_eq!(kinds(&isolated), vec![Retry, Scrap]);
+        let unsealed = stopped(StopKind::CannotSeal, StageKind::Build);
+        assert_eq!(kinds(&unsealed), vec![AllowOnce, Scrap]);
+        assert_eq!(remedies(&unsealed)[0].asks, None, "one press is enough");
         let ship = stopped(StopKind::Pulled, StageKind::Ship);
         assert_eq!(kinds(&ship), vec![Retry, Scrap], "a ship is not an agent's");
     }

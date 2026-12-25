@@ -1012,13 +1012,17 @@ impl WorkItem {
         }
     }
 
-    /// The isolation its runs and checks get: its line's, or stronger.
+    /// The isolation its runs and checks get: its line's, or stronger. On a
+    /// Windows project, sealed work the user let run unsealed is shared.
     pub fn effective_isolation(&self) -> crate::Isolation {
         let wanted = match self.isolation {
             Some(i) => self.line.isolation.at_least(i),
             None => self.line.isolation,
         };
         if self.project.is_windows() {
+            if self.waives(crate::stop::WAIVE_SEAL) {
+                return crate::Isolation::Shared;
+            }
             wanted.on_windows()
         } else {
             wanted

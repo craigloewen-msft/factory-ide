@@ -645,8 +645,9 @@ on both sides, because one bound in WSL can look free from Windows.
 What a Windows project gives up:
 
 - **No network or machine of its own.** Namespaces are a Linux kernel feature.
-  Its work runs directly on this machine, and work that must be sealed is refused
-  (`runs::refuse_sealed_on_windows`).
+  Its work runs directly on this machine, and work that must be sealed stops
+  (`StopKind::CannotSeal`) until the user lets that one order run unsealed.
+  Turning a pull request's review into its fix asks again.
 - **Registration still checks the checkout with WSL's Git**, so that opening a
   folder never waits for the helper to build.
 

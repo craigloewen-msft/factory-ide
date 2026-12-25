@@ -5,6 +5,7 @@
 use factory_core::flow::{advance, enter, Event};
 use factory_core::intake::External;
 use factory_core::pipeline::{Pipeline, StageKind};
+use factory_core::stop::{WAIVE_BUDGET, WAIVE_SEAL};
 use factory_core::{
     CheckOutcome, CheckResult, CityId, Effect, ItemState, ReportStatus, StageReport, Verdict,
     WorkItem, WorkItemId,
@@ -47,6 +48,7 @@ fn fixing_a_pull_requests_findings_keeps_the_same_work_order() {
     item.external = Some(pr.clone());
     item.project_isolation = Some(factory_core::Isolation::Shared);
     item.line.isolation = factory_core::Isolation::Shared;
+    item.waived = vec![WAIVE_SEAL.into(), WAIVE_BUDGET.into()];
     enter(&mut item, 0, None);
 
     // 1-3: triage, review, the findings wait at QC.
@@ -73,6 +75,7 @@ fn fixing_a_pull_requests_findings_keeps_the_same_work_order() {
         Some(pr.key.as_str())
     );
     assert!(i.external.is_none(), "still a read-only review checkout");
+    assert_eq!(i.waived, [WAIVE_BUDGET], "running unsealed is asked anew");
     assert_ne!(i.stage_kind(), Some(StageKind::Triage));
     assert!(!matches!(i.state, ItemState::Done { .. }), "{:?}", i.state);
 
