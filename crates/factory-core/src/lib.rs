@@ -65,7 +65,7 @@ pub use pull_request::{
     Recommendation, ReviewComment, ReviewDecision, ReviewEvent,
 };
 pub use review::*;
-pub use self_update::{ServerBuild, UpdatePhase, UpdateStatus};
+pub use self_update::{RunningVersion, ServerBuild, UpdatePhase, UpdateStatus};
 pub use services::{
     ManifestError, ManifestTrouble, ResourceInventory, ResourceKind, ServiceManifest, ServiceScope,
     ServiceSpec, ServiceState, SharedResource,

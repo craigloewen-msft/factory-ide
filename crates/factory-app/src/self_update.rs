@@ -12,7 +12,7 @@
 //! [`Updater`] decides; [`Steps`] is what it needs done, so the decisions are
 //! tested without compiling anything.
 
-use factory_core::{UpdatePhase, UpdateStatus};
+use factory_core::{RunningVersion, UpdatePhase, UpdateStatus};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Mutex, MutexGuard, OnceLock};
@@ -272,6 +272,10 @@ fn updater() -> &'static Updater {
 /// itself: see [`start`].
 static SOURCE: OnceLock<PathBuf> = OnceLock::new();
 
+/// What this server was built from. Kept for the life of the process: it must
+/// not move when work lands, only when the server is replaced.
+static VERSION: OnceLock<RunningVersion> = OnceLock::new();
+
 /// The build `main` is to restart into.
 fn ready() -> &'static (Mutex<Option<Build>>, Notify) {
     static READY: OnceLock<(Mutex<Option<Build>>, Notify)> = OnceLock::new();
@@ -281,8 +285,9 @@ fn ready() -> &'static (Mutex<Option<Build>>, Notify) {
 /// Learns what this server is and where its source lives, and picks up
 /// anything that landed while it was starting. Called once, by `main`.
 ///
-/// Does nothing under `cargo leptos watch`, which rebuilds by itself, or when
-/// the server was not started from a git checkout of the factory.
+/// Does nothing when the server was not started from a git checkout of the
+/// factory. Under `cargo leptos watch`, which rebuilds by itself, it learns the
+/// version and no more.
 pub async fn start() {
     let args: Vec<String> = std::env::args().collect();
     let Ok(here) = std::env::current_dir().and_then(|d| d.canonicalize()) else {
@@ -292,8 +297,7 @@ pub async fn start() {
     if crate::profile::env(TRIAL).is_some() {
         return;
     }
-    let watched = std::env::var("LEPTOS_WATCH").is_ok_and(|v| v == "true");
-    if watched || !crate::tools::runs_the_factory(&here) || !here.join(".git").exists() {
+    if !crate::tools::runs_the_factory(&here) || !here.join(".git").exists() {
         return;
     }
     let commit = match argument(&args, COMMIT_FLAG) {
@@ -303,9 +307,26 @@ pub async fn start() {
             Err(_) => return,
         },
     };
+    if let Some(version) = version_at(&here, &commit).await {
+        let _ = VERSION.set(version);
+    }
+    if std::env::var("LEPTOS_WATCH").is_ok_and(|v| v == "true") {
+        return;
+    }
     updater().state().current = commit;
     let _ = SOURCE.set(here);
     check();
+}
+
+/// The version `commit` is: how many work items had landed by then, counted by
+/// the line `factory::ship` ends each one's commit with.
+async fn version_at(source: &Path, commit: &str) -> Option<RunningVersion> {
+    let count = ["rev-list", "--count", "--grep=^Factory-Order: ", commit];
+    let landed = git(source, &count).await.ok()?.parse().ok()?;
+    Some(RunningVersion {
+        landed,
+        commit: commit.to_string(),
+    })
 }
 
 /// Resolves when a newer build is ready and it is time to restart into it.
@@ -426,6 +447,7 @@ pub(crate) fn status() -> UpdateStatus {
         supported: SOURCE.get().is_some(),
         on: !crate::profile::settings().self_update_off,
         phase: updater().state().phase.clone(),
+        version: VERSION.get().cloned(),
     }
 }
 
@@ -845,6 +867,29 @@ mod tests {
 
         let next = tokio::time::timeout(Duration::from_millis(30), u.unbreakable()).await;
         assert!(next.is_err(), "the restart is decided");
+    }
+
+    #[tokio::test]
+    async fn the_version_counts_the_work_landed_in_the_running_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        git(repo, &["init", "--quiet"]).await.unwrap();
+        let commit = async |message: &str| {
+            let who = ["-c", "user.name=t", "-c", "user.email=t@t"];
+            let what = ["commit", "--quiet", "--allow-empty", "-m", message];
+            git(repo, &[&who[..], &what[..]].concat()).await.unwrap();
+            git(repo, &["rev-parse", "HEAD"]).await.unwrap()
+        };
+        commit("One\n\nFactory-Order: WO-1").await;
+        commit("By hand, about the Factory-Order: line").await;
+        let running = commit("Two\n\nFixes #7\nFactory-Order: WO-2").await;
+        let newer = commit("Three\n\nFactory-Order: WO-3").await;
+
+        // Work that has landed since is not in the build that is running.
+        let version = version_at(repo, &running).await.unwrap();
+        assert_eq!((version.landed, version.commit), (2, running));
+        assert_eq!(version_at(repo, &newer).await.unwrap().landed, 3);
+        assert_eq!(version_at(repo, "no-such-commit").await, None);
     }
 
     #[test]

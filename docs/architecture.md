@@ -805,7 +805,12 @@ replaces the running server with a build of it. In order:
    offers to when it holds text the user has typed. That text is kept across
    the reload (`unsent.rs`), and so is what was picked beside it on a new order.
 
-It is off under `cargo leptos watch`, and the switch is on Plant & resources.
+The version at the top left is how many work items are in the running build: the
+commits with a `Factory-Order:` line, counted once at start from the commit the
+server was built from. So it moves when an update is running, not when work
+lands.
+
+Updating is off under `cargo leptos watch`, and the switch is on Plant & resources.
 The exec keeps the environment, so a changed `.factory.env` value still needs a
 manual restart.
 

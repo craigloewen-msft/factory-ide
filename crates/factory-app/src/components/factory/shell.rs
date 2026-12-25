@@ -319,6 +319,7 @@ pub fn Shell() -> impl IntoView {
             <div class="brand">
                 <span class="logo"></span>
                 "Factory"
+                <super::update::Version/>
             </div>
             <div class="topbar">
                 <div

@@ -1,5 +1,5 @@
 //! Where the server is in replacing itself with a newer build of its own
-//! source. The server works it out; the top bar and the plant page draw it.
+//! source. The server works it out; the shell and the plant page draw it.
 
 use serde::{Deserialize, Serialize};
 
@@ -39,6 +39,16 @@ pub struct UpdateStatus {
     /// The user's switch.
     pub on: bool,
     pub phase: UpdatePhase,
+    /// `None` when the server does not know which commit it runs.
+    pub version: Option<RunningVersion>,
+}
+
+/// Which build of the factory is running.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunningVersion {
+    /// How many work items have landed in it.
+    pub landed: usize,
+    pub commit: String,
 }
 
 /// Sent first on the factory-wide socket: which build is answering. A tab that

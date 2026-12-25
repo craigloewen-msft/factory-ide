@@ -1,11 +1,37 @@
-//! The factory updating itself: the line in the top bar, and the switch.
+//! The factory updating itself: its version, the line in the top bar, and the
+//! switch.
 
 use crate::app::KingdomState;
-use factory_core::UpdatePhase;
+use factory_core::{RunningVersion, UpdatePhase};
 use leptos::prelude::*;
 
 fn short(commit: &str) -> String {
     commit.chars().take(7).collect()
+}
+
+/// The version as it is shown, and what hovering over it says.
+fn version_label(version: &RunningVersion) -> (String, String) {
+    let RunningVersion { landed, commit } = version;
+    (
+        format!("v{landed}"),
+        format!(
+            "Work orders built into the running factory: {landed}. Commit {}.",
+            short(commit)
+        ),
+    )
+}
+
+/// The running build's version, beside the factory's name.
+#[component]
+pub fn Version() -> impl IntoView {
+    let state = expect_context::<KingdomState>();
+    let version = Memo::new(move |_| state.update.with(|u| u.version.clone()));
+    move || {
+        version.get().map(|v| {
+            let (label, title) = version_label(&v);
+            view! { <small title=title>{label}</small> }
+        })
+    }
 }
 
 /// What the top bar says while `phase` lasts. `None` when there is nothing.
@@ -124,6 +150,19 @@ pub fn UpdateSwitch() -> impl IntoView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_version_is_the_number_of_landed_work_orders() {
+        let (label, title) = version_label(&RunningVersion {
+            landed: 157,
+            commit: "0123456789abcdef".into(),
+        });
+        assert_eq!(label, "v157");
+        assert_eq!(
+            title,
+            "Work orders built into the running factory: 157. Commit 0123456."
+        );
+    }
 
     #[test]
     fn the_top_bar_speaks_only_while_something_is_happening() {
