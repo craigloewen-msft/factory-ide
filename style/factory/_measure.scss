@@ -71,10 +71,39 @@
     .now { color: var(--muted); font-size: 11px; overflow-wrap: anywhere; }
   }
 
+  .auto-run-head {
+    display: flex; align-items: baseline; justify-content: space-between; gap: 10px;
+    .count { color: var(--muted); font-size: 12px; white-space: nowrap; }
+  }
   .auto-run-projects {
-    display: flex; flex-wrap: wrap; gap: 8px 18px;
-    label { display: flex; align-items: center; gap: 6px; min-width: 0; overflow-wrap: anywhere; cursor: pointer; }
-    input { flex: none; margin: 0; accent-color: var(--amber); }
+    display: grid; gap: 8px;
+    grid-template-columns: repeat(auto-fill, minmax(min(200px, 100%), 1fr));
+    label {
+      display: flex; align-items: center; justify-content: space-between; gap: 12px;
+      min-width: 0; padding: 9px 12px; cursor: pointer;
+      background: var(--panel-2); border: 1px solid var(--line); border-radius: 6px;
+      &:hover { border-color: var(--muted); }
+      &:has(:checked) { background: var(--amber-soft); border-color: var(--amber); }
+      &:has(:disabled) { opacity: .6; cursor: progress; }
+    }
+    span { min-width: 0; overflow-wrap: anywhere; }
+    // A checkbox drawn as a switch.
+    input {
+      appearance: none; flex: none; position: relative; margin: 0; cursor: inherit;
+      width: 30px; height: 18px; border-radius: 9px;
+      background: var(--panel-3); border: 1px solid var(--faint);
+      &::before {
+        content: ""; position: absolute; top: 2px; left: 2px; width: 12px; height: 12px;
+        border-radius: 50%; background: var(--muted);
+        @media (prefers-reduced-motion: no-preference) { transition: transform .12s; }
+      }
+      &:checked { background: var(--amber); border-color: var(--amber); }
+      &:checked::before { background: var(--bg); transform: translateX(12px); }
+    }
+  }
+  .auto-run-waits {
+    margin: 12px 0 0; color: var(--muted); font-size: 12px;
+    b { color: var(--text); font-weight: 600; }
   }
   .auto-run .callout { margin: 12px 0 0; }
 

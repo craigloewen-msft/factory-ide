@@ -146,14 +146,21 @@ fn AutoRun(on: RwSignal<BTreeSet<CityId>>) -> impl IntoView {
     });
     view! {
         <section class="default-models auto-run">
-            <h2>"Auto run"</h2>
+            <div class="auto-run-head">
+                <h2>"Auto run"</h2>
+                {move || {
+                    let total = choices.get()?.ok()?.projects.len();
+                    (total > 0).then(|| view! {
+                        <span class="count">
+                            {move || on.with(|s| s.len())} " of " {total}
+                            {if total == 1 { " project on" } else { " projects on" }}
+                        </span>
+                    })
+                }}
+            </div>
             <p class="sub">
-                "New requests in these projects start even when triage has doubts, are \
-                 approved at Design QC and Ship QC without you, and ship on their own. \
-                 Requests and orders already waiting, and anything tied to a pull request, \
-                 still wait for you. So does a request from an untrusted source that would \
-                 change code, one triage would decline, and a fix proposed by an \
-                 investigation of a stopped order, at Design QC."
+                "New requests in these projects start even when triage has doubts, pass Design QC \
+                 and Ship QC without you, and ship on their own."
             </p>
             {move || match choices.get() {
                 None => view! { <p class="sub">"Reading the projects\u{2026}"</p> }.into_any(),
@@ -166,6 +173,13 @@ fn AutoRun(on: RwSignal<BTreeSet<CityId>>) -> impl IntoView {
                             .map(|p| view! { <AutoRunBox root=c.root.clone() id=p.id name=p.name on=on error=error/> })
                             .collect_view()}
                     </div>
+                    <p class="auto-run-waits">
+                        <b>"Still waits for you:"</b>
+                        " requests already waiting, existing orders, anything tied to a pull request, \
+                         a request from an untrusted source that would change code, one triage would \
+                         decline, an issue Design would answer rather than fix, and the fix an \
+                         investigation proposes, at Design QC."
+                    </p>
                 }
                 .into_any(),
             }}
@@ -207,8 +221,10 @@ fn AutoRunBox(
     let shown = id.clone();
     view! {
         <label>
+            <span>{name}</span>
             <input
                 type="checkbox"
+                role="switch"
                 prop:checked=move || on.with(|s| s.contains(&shown))
                 disabled=move || pending.get()
                 on:change=move |ev| {
@@ -217,7 +233,6 @@ fn AutoRunBox(
                     save.dispatch(ticked);
                 }
             />
-            {name}
         </label>
     }
 }
