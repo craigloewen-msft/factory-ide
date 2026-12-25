@@ -763,6 +763,14 @@ pub fn apply(id: &WorkItemId, mut event: Event) -> Result<WorkItem, String> {
             next = flow::advance(&next, Event::AutoApproved, Timestamp::now()).map_err(|r| r.0)?;
             steps.push((stage, Event::AutoApproved, next.clone()));
         }
+        // What is still at a gate waits for the user, who expects auto run to
+        // have passed it.
+        if matches!(next.state, ItemState::Waiting(_)) && on_auto_run(&root, &next.project) {
+            flow::explain_auto_run_hold(&mut next);
+            if let Some((_, _, after)) = steps.last_mut() {
+                *after = next.clone();
+            }
+        }
         k.items[index] = next.clone();
         if let Err(e) = store::save(&root, &next) {
             leptos::logging::warn!("could not save {id}: {e}");

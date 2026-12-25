@@ -21,7 +21,9 @@
 > run as the reason. Work tied to a pull request still stops. Since WO-383 it
 > approves the fix an investigation of a stop proposes (§7) too, but never the
 > design of a report filed by work that read a stranger's text: he approves that
-> himself. Since WO-396 it also starts a stuck stage again (§7).
+> himself. Since WO-396 it also starts a stuck stage again (§7). Since WO-397 an
+> order that waits at QC in a project on auto run says which of these holds it, or
+> that it was created before auto run was turned on.
 
 ## 1. The pivot in one paragraph
 

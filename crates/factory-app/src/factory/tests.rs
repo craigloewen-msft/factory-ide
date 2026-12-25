@@ -504,6 +504,43 @@ async fn auto_run_applies_to_new_orders_only_and_can_be_turned_off() {
     }
 }
 
+/// An order that waits for the user although its project is on auto run says
+/// why, on the gate and in its log. With auto run off there is nothing to say.
+#[tokio::test]
+async fn an_order_auto_run_leaves_to_the_user_says_why() {
+    let _gate = GLOBAL_KINGDOM.lock().await;
+    let _floor = floor();
+    let waiting_at = |stage: usize| {
+        move |i: &WorkItem| i.stage == stage && matches!(i.state, ItemState::Waiting(_))
+    };
+    // What the screens list as the gate's reasons, and the log's last word.
+    let said = |i: &WorkItem| {
+        let ItemState::Waiting(gate) = &i.state else {
+            panic!("not waiting: {:?}", i.state)
+        };
+        let gated = factory_core::TrailKind::Gated;
+        let logged = i.trail.iter().rfind(|t| t.kind == gated);
+        (gate.reasons.clone(), logged.unwrap().note.clone())
+    };
+
+    let id = engine::create(&CityId::new("c1"), "Add a greeting", designed_line())
+        .unwrap()
+        .id;
+    let (reasons, logged) = said(&until(&id, "Design QC", waiting_at(1)).await);
+    assert!(reasons.is_empty(), "auto run is off: {reasons:?}");
+    assert_eq!(logged, "Waiting for QC.");
+
+    auto_run(true).await;
+    engine::apply(&id, Event::Verdict(factory_core::Verdict::Accept)).unwrap();
+    let (reasons, logged) = said(&until(&id, "Ship QC", waiting_at(3)).await);
+    let why = "Auto run is on, but this order was created before that.";
+    assert!(
+        reasons.iter().any(|r| r == why) && logged.contains(why),
+        "the project is on auto run and the order waits without saying why: \
+         reasons {reasons:?}, log {logged:?}"
+    );
+}
+
 /// Triage's doubts about a typed request wait for the user, except in a
 /// project on auto run, where the request starts with nobody pressing anything.
 #[tokio::test]

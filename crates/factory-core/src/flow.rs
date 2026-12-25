@@ -8,7 +8,7 @@
 //! item stops for review, how many repair loops it gets, where rework goes --
 //! is tested as a table without a server.
 
-use crate::gate::{self, ReviewReason};
+use crate::gate::{self, AutoRunHold, ReviewReason};
 use crate::pipeline::{Executor, GatePolicy, Stage, StageKind};
 use crate::stop::{self, Remedy, RemedyKind, StopKind};
 use crate::work::{
@@ -683,31 +683,82 @@ pub fn advance(item: &WorkItem, event: Event, at: Option<Timestamp>) -> Result<W
 const AUTO_RUN_ALLOWED: &str = "Allowed by auto run:";
 
 /// Whether auto run may decide for the user on `item` at all: it was created
-/// on auto run, and it is not tied to a pull request -- approving one merges
-/// it on GitHub, or posts there, in the user's name.
+/// on auto run, and it is not tied to a pull request.
 fn may_auto_run(item: &WorkItem) -> bool {
-    let pull_request = item.pull_request_number().is_some()
-        || item.feedback.is_some()
-        || item.line.needs_pull_request();
-    item.auto_run && !pull_request
+    item.auto_run && !tied_to_pull_request(item)
 }
 
-/// Whether the QC gate `item` waits at may be passed by auto run: auto run
-/// may decide on it ([`may_auto_run`]), and Design did not advise answering
-/// its issue instead of building. Nor may the design of work that a stranger's
-/// text had filed: the user approves that before any code changes. Once he
-/// has, it ships like the rest.
+/// Whether approving `item` merges a pull request on GitHub, or posts there,
+/// in the user's name.
+fn tied_to_pull_request(item: &WorkItem) -> bool {
+    item.pull_request_number().is_some()
+        || item.feedback.is_some()
+        || item.line.needs_pull_request()
+}
+
+/// Whether the QC gate `item` waits at may be passed by auto run: nothing
+/// holds it for the user ([`auto_run_hold`]).
 pub fn auto_approvable(item: &WorkItem) -> bool {
+    matches!(&item.state, ItemState::Waiting(g) if !g.before) && auto_run_hold(item).is_none()
+}
+
+/// Why auto run leaves the gate `item` waits at to the user, if it does. The
+/// design of work that a stranger's text had filed is his to approve before any
+/// code changes; once he has, it ships like the rest. What holds an item
+/// whenever it was created comes first.
+fn auto_run_hold(item: &WorkItem) -> Option<AutoRunHold> {
     let answer_instead = item.awaits_issue_decision()
         && item
             .issue_verdict
             .as_ref()
             .is_some_and(|v| v.recommendation == IssueRecommendation::Comment);
     let his_design = item.design_needs_user && item.line.spec_before_gate(item.stage).is_some();
-    may_auto_run(item)
-        && !his_design
-        && matches!(&item.state, ItemState::Waiting(g) if !g.before)
-        && !answer_instead
+    if tied_to_pull_request(item) {
+        Some(AutoRunHold::PullRequest)
+    } else if his_design {
+        Some(AutoRunHold::StrangersText)
+    } else if answer_instead {
+        Some(AutoRunHold::AnswerIssue)
+    } else if !item.auto_run {
+        Some(AutoRunHold::CreatedBefore)
+    } else {
+        None
+    }
+}
+
+/// Adds why auto run leaves it to the user to the gate `item` has just come to
+/// rest at, and to its log. Only for an item whose project is on auto run now,
+/// which the item does not know. The pull request lines always wait for him,
+/// so there it would say nothing.
+pub fn explain_auto_run_hold(item: &mut WorkItem) {
+    if item.line.needs_pull_request() {
+        return;
+    }
+    let Some(hold) = auto_run_hold(item) else {
+        return;
+    };
+    let ItemState::Waiting(gate) = &mut item.state else {
+        return;
+    };
+    let why = hold.describe();
+    if gate.reasons.contains(&why) {
+        return;
+    }
+    gate.reasons.insert(0, why);
+    gate.why = gate.reasons.join(" ");
+    let note = gated_note(gate);
+    if let Some(entry) = item.trail.last_mut().filter(|t| t.kind == TrailKind::Gated) {
+        entry.note = note;
+    }
+}
+
+/// What the log says of an item that has come to `gate`.
+fn gated_note(gate: &Gate) -> String {
+    if gate.reasons.is_empty() {
+        "Waiting for QC.".to_string()
+    } else {
+        format!("Waiting for QC: {}", gate.why)
+    }
 }
 
 /// Moves a pull request's review onto the line that fixes its findings.
@@ -839,17 +890,13 @@ pub fn enter(item: &mut WorkItem, s: usize, at: Option<Timestamp>) {
                     } else {
                         reasons.join(" ")
                     };
-                    let note = if reasons.is_empty() {
-                        "Waiting for QC.".to_string()
-                    } else {
-                        format!("Waiting for QC: {why}")
-                    };
-                    item.log(at, TrailKind::Gated, note);
-                    item.state = ItemState::Waiting(Gate {
+                    let gate = Gate {
                         why,
                         reasons,
                         before: false,
-                    });
+                    };
+                    item.log(at, TrailKind::Gated, gated_note(&gate));
+                    item.state = ItemState::Waiting(gate);
                     return;
                 }
                 let noted: Vec<String> = gate::review_reasons(item)
@@ -1740,6 +1787,97 @@ mod tests {
             .rposition(|s| s.kind == StageKind::Qc)
             .unwrap();
         assert!(advance(&i, Event::AutoApproved, AT).is_ok());
+    }
+
+    /// What the gate lists once a project's auto run has left it to the user.
+    fn explained(mut item: WorkItem) -> Vec<String> {
+        explain_auto_run_hold(&mut item);
+        let ItemState::Waiting(gate) = item.state else {
+            panic!("{:?}", item.state)
+        };
+        let logged = &item.trail.last().unwrap().note;
+        for reason in &gate.reasons {
+            assert!(gate.why.contains(reason), "{}", gate.why);
+            assert!(logged.contains(reason), "{logged}");
+        }
+        gate.reasons
+    }
+
+    #[test]
+    fn a_gate_auto_run_leaves_to_the_user_says_why() {
+        let says = |hold: AutoRunHold| vec![hold.describe()];
+        let on = |mut i: WorkItem| {
+            i.auto_run = true;
+            i
+        };
+        let plain = at_spec_gate(Pipeline::feature());
+        assert_eq!(explained(plain.clone()), says(AutoRunHold::CreatedBefore));
+        assert!(explained(on(plain.clone())).is_empty(), "it may pass");
+
+        let mut fix = on(plain);
+        fix.fixes = Some(crate::intake::External {
+            key: "pr:o/r#4".into(),
+            number: 4,
+            url: "https://github.com/o/r/pull/4".into(),
+        });
+        assert_eq!(explained(fix.clone()), says(AutoRunHold::PullRequest));
+        fix.auto_run = false;
+        assert_eq!(explained(fix), says(AutoRunHold::PullRequest));
+
+        let found = on(found(Pipeline::investigate(), Finding::Fix));
+        assert!(explained(found).is_empty(), "it may pass");
+
+        // The gate gives this reason itself, so it is not said twice.
+        let mut i = WorkItem::new(
+            WorkItemId::numbered(75),
+            CityId::new("web"),
+            "t",
+            unreviewed_line(),
+            AT,
+        );
+        i.design_needs_user = true;
+        enter(&mut i, 0, AT);
+        let i = go(&i, Event::Dispatched);
+        let i = go(&i, report(&i, ReportStatus::Done));
+        assert_eq!(explained(i.clone()), says(AutoRunHold::StrangersText));
+        assert_eq!(explained(on(i)), says(AutoRunHold::StrangersText));
+
+        for (recommendation, reasons) in [
+            (IssueRecommendation::Fix, vec![]),
+            (IssueRecommendation::Comment, says(AutoRunHold::AnswerIssue)),
+        ] {
+            let i = on(issue_item(unreviewed_line()));
+            let i = go(
+                &i,
+                Event::Reported(StageReport {
+                    issue: Some(answer(recommendation)),
+                    ..report_of(&i)
+                }),
+            );
+            assert_eq!(explained(i), reasons);
+        }
+
+        // Every order on a pull request line waits, auto run or not.
+        let review = reviewed(&at_review(Pipeline::pr_review()), &[]);
+        assert!(explained(review).is_empty());
+    }
+
+    #[test]
+    fn why_auto_run_waits_comes_before_the_gates_other_reasons() {
+        let i = go(
+            &at_spec_gate(unreviewed_line()),
+            Event::Verdict(Verdict::Accept),
+        );
+        let mut i = go(&i, Event::Dispatched);
+        i.doubts.push("the tests are thin".into());
+        let i = go(&i, report(&i, ReportStatus::Done));
+        assert_eq!(
+            explained(i),
+            [
+                AutoRunHold::CreatedBefore.describe(),
+                "Not certain: the tests are thin.".to_string()
+            ]
+        );
     }
 
     #[test]

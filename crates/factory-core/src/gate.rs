@@ -4,7 +4,8 @@
 //! gate is `always` stops every item, one whose gate is `never` stops none.
 //! Nothing about the item -- risk, an audit sample, an approved proposal --
 //! changes that. The one exception is the user's own: a project he put on
-//! auto run passes its new items through ([`crate::flow::auto_approvable`]).
+//! auto run passes its new items through ([`crate::flow::auto_approvable`]),
+//! and [`AutoRunHold`] is why it leaves one to him all the same.
 //! [`review_reasons`] says what the user should look at when a gate
 //! stops; the doubts and guard warnings it adds inform, they never decide.
 
@@ -40,6 +41,37 @@ impl ReviewReason {
             ReviewReason::Doubt(_) => "doubt",
             ReviewReason::GuardWarning(_) => "guard",
             ReviewReason::StrangersText => "stranger",
+        }
+    }
+}
+
+/// Why auto run leaves the gate an item is at to the user.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AutoRunHold {
+    /// Approving it merges or pushes to a pull request, or posts there.
+    PullRequest,
+    /// It is the design of work filed from a stranger's text.
+    StrangersText,
+    /// Design advises answering its issue instead of building.
+    AnswerIssue,
+    /// It was created while its project was not on auto run.
+    CreatedBefore,
+}
+
+impl AutoRunHold {
+    /// In the user's words.
+    pub fn describe(self) -> String {
+        match self {
+            AutoRunHold::PullRequest => {
+                "Auto run leaves this to you: it acts on a pull request in your name.".into()
+            }
+            AutoRunHold::StrangersText => ReviewReason::StrangersText.describe(),
+            AutoRunHold::AnswerIssue => "Auto run leaves this to you: Design advises answering \
+                                         this issue instead of fixing it."
+                .into(),
+            AutoRunHold::CreatedBefore => {
+                "Auto run is on, but this order was created before that.".into()
+            }
         }
     }
 }
