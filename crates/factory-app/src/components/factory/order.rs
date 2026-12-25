@@ -296,6 +296,7 @@ fn ItemActions(item: Memo<Option<WorkItem>>) -> impl IntoView {
                         })}
                     </div>
                     <Show when=move || stopped>
+                        <super::andon::Investigation item=for_remedy.get_value()/>
                         <RemedyBar item=for_remedy.get_value()/>
                     </Show>
                     <Show when=move || seeable>

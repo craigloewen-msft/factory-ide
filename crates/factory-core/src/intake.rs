@@ -11,6 +11,7 @@
 //! request and the line, never on how much is waiting for review.
 
 use crate::pipeline::Pipeline;
+use crate::stop::StopKind;
 use crate::work::{Risk, Size, WorkItemId};
 use crate::{CityId, Timestamp};
 use serde::{Deserialize, Serialize};
@@ -515,6 +516,15 @@ pub struct DispatchReceipt {
     pub decision: Option<IntakeDecision>,
 }
 
+/// The stop a request was filed to investigate.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InvestigatedStop {
+    pub item: WorkItemId,
+    pub kind: StopKind,
+    /// The stop's reason, so the same one on another item can join this.
+    pub why: String,
+}
+
 /// One request that might become work.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Request {
@@ -546,6 +556,9 @@ pub struct Request {
     /// The work order whose agent filed this about the factory itself.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub filed_by: Option<WorkItemId>,
+    /// The stop it asks about, for one the factory filed when an item stopped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub investigates: Option<InvestigatedStop>,
     pub state: RequestState,
     #[serde(default)]
     pub triage: Option<TriageReport>,
@@ -579,8 +592,12 @@ impl Request {
     }
 
     /// PR-only lines need a pull request, and feedback on one's own PR
-    /// enters separately from requests to review someone else's work.
+    /// enters separately from requests to review someone else's work. An
+    /// investigation has a line of its own, which nothing else may use.
     pub fn can_use(&self, line: &Pipeline) -> bool {
+        if self.investigates.is_some() || line.investigates() {
+            return self.investigates.is_some() && line.investigates();
+        }
         !line.needs_pull_request()
             || (line.reviews_pull_request()
                 && self
@@ -629,7 +646,13 @@ impl Request {
         if let Some(a) = &self.author {
             out.push_str(&format!("Reported by: {a}\n"));
         }
-        if let Some(item) = &self.filed_by {
+        if let Some(stop) = &self.investigates {
+            out.push_str(&format!(
+                "Filed by: the factory, because {} stopped ({})\n",
+                stop.item,
+                stop.kind.label()
+            ));
+        } else if let Some(item) = &self.filed_by {
             out.push_str(&format!(
                 "Filed by: the agent on {item}, which ran into it during its own work\n"
             ));
@@ -768,13 +791,29 @@ pub fn decide(
         };
     }
     if trust == Trust::Untrusted && !confirmed && line.builds() {
-        return Decision::NeedsYou {
-            why: "It comes from an untrusted source and the line would change code because \
-                  of it. Confirm to dispatch."
-                .into(),
-        };
+        return untrusted();
     }
     Decision::Dispatch
+}
+
+fn untrusted() -> Decision {
+    Decision::NeedsYou {
+        why: "It comes from an untrusted source and the line would change code because \
+              of it. Confirm to dispatch."
+            .into(),
+    }
+}
+
+/// [`decide`] for a request to investigate a stop. How sure triage is, and how
+/// big or risky the work looks, do not hold it: no code changes until the user
+/// approves what the investigation proposes. A sure repeat is still joined to
+/// what it repeats, and a stranger's text still waits for the user.
+pub fn decide_investigation(report: &TriageReport, trust: Trust, confirmed: bool) -> Decision {
+    match report.duplicates.first() {
+        Some(of) if report.confidence >= AUTO_CONFIDENCE => Decision::Duplicate { of: of.clone() },
+        _ if trust == Trust::Untrusted && !confirmed => untrusted(),
+        _ => Decision::Dispatch,
+    }
 }
 
 #[cfg(test)]
@@ -864,6 +903,33 @@ mod tests {
             ..report()
         };
         assert!(needs_you(&decide(&out, Some(&bug), t, true)));
+    }
+
+    #[test]
+    fn an_investigation_waits_only_for_a_strangers_text() {
+        let daunting = TriageReport {
+            kind: "out-of-scope".into(),
+            confidence: 0.1,
+            size: Size::XL,
+            risk: Risk::High,
+            duplicates: vec!["WO-4".into()],
+            ..report()
+        };
+        let decide = |r: &TriageReport, t, c| decide_investigation(r, t, c);
+        assert_eq!(decide(&daunting, Trust::Trusted, false), Decision::Dispatch);
+        assert!(needs_you(&decide(&daunting, Trust::Untrusted, false)));
+        assert_eq!(
+            decide(&daunting, Trust::Untrusted, true),
+            Decision::Dispatch
+        );
+        let sure = TriageReport {
+            confidence: 0.9,
+            ..daunting
+        };
+        assert_eq!(
+            decide(&sure, Trust::Untrusted, false),
+            Decision::Duplicate { of: "WO-4".into() }
+        );
     }
 
     #[test]
@@ -963,6 +1029,7 @@ mod tests {
             fixes: None,
             since: None,
             filed_by: None,
+            investigates: None,
             state: RequestState::Triaging,
             triage: None,
             decisions: Vec::new(),
@@ -975,6 +1042,7 @@ mod tests {
         };
         let kept = serde_json::to_value(&r).unwrap();
         assert!(kept.get("filed_by").is_none());
+        assert!(kept.get("investigates").is_none());
         assert_eq!(
             serde_json::from_value::<Request>(kept).unwrap(),
             r,
@@ -984,6 +1052,25 @@ mod tests {
         assert!(brief.contains("<<<untrusted"));
         assert_eq!(brief.matches("untrusted>>>").count(), 1);
         assert!(brief.trim_end().ends_with("untrusted>>>"));
+    }
+
+    #[test]
+    fn only_an_investigation_uses_the_investigate_line_and_no_other() {
+        let mut r: Request = serde_json::from_value(serde_json::json!({
+            "id": "RQ-1", "project": "p", "source": "typed", "kind": "manual",
+            "title": "t", "body": "b", "trust": "trusted", "state": "Triaging",
+        }))
+        .unwrap();
+        assert!(r.can_use(&Pipeline::bug_fix()));
+        assert!(!r.can_use(&Pipeline::investigate()));
+        r.investigates = Some(InvestigatedStop {
+            item: WorkItemId::new("WO-9"),
+            kind: StopKind::Question,
+            why: "x".into(),
+        });
+        assert!(!r.can_use(&Pipeline::bug_fix()));
+        assert!(r.can_use(&Pipeline::investigate()));
+        assert!(r.as_brief().contains("WO-9 stopped (Question)"));
     }
 
     #[test]
@@ -1025,6 +1112,7 @@ mod tests {
             fixes: None,
             since: None,
             filed_by: None,
+            investigates: None,
             state,
             triage: None,
             decisions: Vec::new(),

@@ -154,6 +154,7 @@ impl Story {
             summary: summary.into(),
             fixes: Vec::new(),
             issue: None,
+            finding: None,
             feedback: Vec::new(),
             screenshots: Vec::new(),
             evidence: evidence.iter().map(|e| e.to_string()).collect(),

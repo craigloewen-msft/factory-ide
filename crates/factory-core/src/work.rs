@@ -309,6 +309,9 @@ pub struct StageReport {
     /// about each open comment.
     #[serde(default)]
     pub feedback: Vec<crate::feedback::CommentPlan>,
+    /// From Design, for an investigation: what is behind the stop.
+    #[serde(default)]
+    pub finding: Option<Finding>,
     /// The few screenshots the agent picked as showing the change, so the
     /// user sees them at the end of the report without opening the log.
     #[serde(default)]
@@ -322,6 +325,38 @@ pub struct Screenshot {
     pub path: String,
     #[serde(default)]
     pub caption: String,
+}
+
+/// What an investigation concluded about the stop it looked into. Anything
+/// but `Fix` ends the investigation there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Finding {
+    /// A real problem this project can fix. The user approves the fix first.
+    Fix,
+    /// A real problem whose fix is not a change to this project.
+    Outside,
+    NoProblem,
+}
+
+impl Finding {
+    /// Reads the key `report_stage` takes.
+    pub fn from_key(key: &str) -> Option<Self> {
+        match key.trim() {
+            "fix" => Some(Finding::Fix),
+            "outside" => Some(Finding::Outside),
+            "none" => Some(Finding::NoProblem),
+            _ => None,
+        }
+    }
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            Finding::Fix => "Found a problem to fix",
+            Finding::Outside => "Found a problem that cannot be fixed here",
+            Finding::NoProblem => "Found no problem",
+        }
+    }
 }
 
 /// What Design recommends for a GitHub issue: build a fix, or answer it.
@@ -692,6 +727,9 @@ pub struct WorkItem {
     /// Design's recommendation for the GitHub issue the item is about.
     #[serde(default)]
     pub issue_verdict: Option<IssueVerdict>,
+    /// For an investigation: what Design found behind the stop.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finding: Option<Finding>,
     /// The pull request this item's work is a fix for. Its run is cut on the
     /// pull request's branch, and Ship pushes there and merges it on GitHub.
     #[serde(default)]
@@ -855,6 +893,7 @@ impl WorkItem {
             dispatch_receipt: None,
             external: None,
             issue_verdict: None,
+            finding: None,
             fixes: None,
             feedback: None,
             since: None,
@@ -1272,6 +1311,7 @@ mod tests {
             repro: None,
             fixes: vec![],
             issue: None,
+            finding: None,
             feedback: Vec::new(),
             screenshots: Vec::new(),
         });

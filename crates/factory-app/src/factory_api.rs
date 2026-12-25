@@ -85,6 +85,12 @@ pub async fn create_work_item(
             line.name
         )));
     }
+    if !line.takes_requests() {
+        return Err(fail(format!(
+            "The {} line only takes work orders that stopped.",
+            line.name
+        )));
+    }
     crate::factory::engine::create(&project, &request, line).map_err(fail)
 }
 

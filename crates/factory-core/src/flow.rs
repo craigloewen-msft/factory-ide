@@ -12,8 +12,8 @@ use crate::gate::{self, ReviewReason};
 use crate::pipeline::{Executor, GatePolicy, Stage, StageKind};
 use crate::stop::{self, Remedy, RemedyKind, StopKind};
 use crate::work::{
-    CheckOutcome, CheckResult, Effect, Gate, IssueRecommendation, ItemState, Landed, QcVerdict,
-    ReportStatus, Risk, StageReport, TrailKind, Verdict, WatchOutcome, WorkItem,
+    CheckOutcome, CheckResult, Effect, Finding, Gate, IssueRecommendation, ItemState, Landed,
+    QcVerdict, ReportStatus, Risk, StageReport, TrailKind, Verdict, WatchOutcome, WorkItem,
 };
 use crate::Timestamp;
 use serde::{Deserialize, Serialize};
@@ -269,6 +269,9 @@ pub fn advance(item: &WorkItem, event: Event, at: Option<Timestamp>) -> Result<W
                             feedback.plan = report.feedback.clone();
                         }
                     }
+                    if item.stage_kind() == Some(StageKind::Spec) && item.line.investigates() {
+                        next.finding = report.finding;
+                    }
                     let reproducing = item.stage_kind() == Some(StageKind::Reproduce)
                         && !item.waives(stop::WAIVE_REPRO);
                     let repro = report
@@ -276,7 +279,17 @@ pub fn advance(item: &WorkItem, event: Event, at: Option<Timestamp>) -> Result<W
                         .as_deref()
                         .map(str::trim)
                         .filter(|c| !c.is_empty());
+                    // An investigation with nothing to fix here is over.
+                    let answered = next.finding.filter(|f| *f != Finding::Fix);
                     match (reproducing, repro) {
+                        _ if answered.is_some() => {
+                            let label = answered.map(|f| f.label()).unwrap_or_default();
+                            next.doubts.clear();
+                            next.finished_at = at;
+                            next.state = ItemState::Done {
+                                note: format!("{label}: {}", report.summary),
+                            };
+                        }
                         (true, Some(cmd)) => {
                             next.repro = Some(cmd.to_string());
                             next.pending_effect = Some(Effect::ConfirmRed {
@@ -590,7 +603,9 @@ pub fn advance(item: &WorkItem, event: Event, at: Option<Timestamp>) -> Result<W
 /// Whether the QC gate `item` waits at may be passed by auto run: it was
 /// created on auto run, it is not tied to a pull request -- approving one
 /// merges it on GitHub, or posts there, in the user's name -- and Design did
-/// not advise answering its issue instead of building.
+/// not advise answering its issue instead of building. Nor may an
+/// investigation's proposal: nobody asked for that fix, so the user approves
+/// it before any code changes. Once he has, it ships like the rest.
 pub fn auto_approvable(item: &WorkItem) -> bool {
     let pull_request = item.pull_request_number().is_some()
         || item.feedback.is_some()
@@ -600,7 +615,9 @@ pub fn auto_approvable(item: &WorkItem) -> bool {
             .issue_verdict
             .as_ref()
             .is_some_and(|v| v.recommendation == IssueRecommendation::Comment);
+    let unasked_fix = item.line.investigates() && item.line.spec_before_gate(item.stage).is_some();
     item.auto_run
+        && !unasked_fix
         && matches!(&item.state, ItemState::Waiting(g) if !g.before)
         && !pull_request
         && !answer_instead
@@ -716,11 +733,12 @@ pub fn enter(item: &mut WorkItem, s: usize, at: Option<Timestamp>) {
             }
             Executor::Gate => {
                 // Answering an issue posts to GitHub, which only the user may
-                // say yes to: that choice stops even on a `never` gate.
-                let issue_choice = item.issue_verdict.is_some()
-                    && item.issue_number().is_some()
-                    && item.line.spec_before_gate(item.stage).is_some();
-                if stage.gate == GatePolicy::Always || issue_choice {
+                // say yes to: that choice stops even on a `never` gate. So does
+                // an investigation's fix, which nobody asked for.
+                let users_choice = item.line.spec_before_gate(item.stage).is_some()
+                    && (item.line.investigates()
+                        || (item.issue_verdict.is_some() && item.issue_number().is_some()));
+                if stage.gate == GatePolicy::Always || users_choice {
                     let reasons: Vec<String> = gate::review_reasons(item)
                         .iter()
                         .map(ReviewReason::describe)
@@ -1233,6 +1251,7 @@ mod tests {
             repro: None,
             fixes: vec![],
             issue: None,
+            finding: None,
             feedback: Vec::new(),
             screenshots: Vec::new(),
         })
@@ -1480,6 +1499,45 @@ mod tests {
         assert_eq!(fix.stage_kind(), Some(StageKind::Build));
     }
 
+    fn found(line: Pipeline, finding: Finding) -> WorkItem {
+        let mut i = WorkItem::new(WorkItemId::numbered(73), CityId::new("web"), "t", line, AT);
+        enter(&mut i, 0, AT);
+        let i = go(&i, Event::Dispatched);
+        go(
+            &i,
+            Event::Reported(StageReport {
+                finding: Some(finding),
+                ..report_of(&i)
+            }),
+        )
+    }
+
+    #[test]
+    fn an_investigation_ends_at_design_unless_there_is_something_to_fix() {
+        for finding in [Finding::Outside, Finding::NoProblem] {
+            let i = found(Pipeline::investigate(), finding);
+            let ItemState::Done { note } = &i.state else {
+                panic!("{:?}", i.state)
+            };
+            assert!(note.starts_with(finding.label()), "{note}");
+            assert_eq!(i.finding, Some(finding));
+            assert!(i.finished_at.is_some());
+        }
+
+        // A fix waits for the user, even where the line's gate would not.
+        let mut line = Pipeline::investigate();
+        line.stages[2].gate = GatePolicy::Never;
+        let i = found(line, Finding::Fix);
+        assert!(matches!(i.state, ItemState::Waiting(_)), "{:?}", i.state);
+        let i = go(&i, Event::Verdict(Verdict::Accept));
+        assert_eq!(i.stage_kind(), Some(StageKind::Reproduce));
+
+        // Elsewhere a finding means nothing.
+        let i = found(Pipeline::bug_fix(), Finding::NoProblem);
+        assert!(matches!(i.state, ItemState::Waiting(_)), "{:?}", i.state);
+        assert!(i.finding.is_none());
+    }
+
     #[test]
     fn an_issue_verdict_is_ignored_off_an_issue() {
         let mut line = unreviewed_line();
@@ -1565,6 +1623,23 @@ mod tests {
             },
         );
         assert!(refused(&stopped));
+    }
+
+    #[test]
+    fn auto_run_never_approves_what_an_investigation_proposes() {
+        let mut i = found(Pipeline::investigate(), Finding::Fix);
+        i.auto_run = true;
+        assert!(matches!(i.state, ItemState::Waiting(_)), "{:?}", i.state);
+        assert!(advance(&i, Event::AutoApproved, AT).is_err());
+
+        // The user has approved the fix, so the finished work may ship.
+        i.stage = i
+            .line
+            .stages
+            .iter()
+            .rposition(|s| s.kind == StageKind::Qc)
+            .unwrap();
+        assert!(advance(&i, Event::AutoApproved, AT).is_ok());
     }
 
     #[test]
@@ -1871,6 +1946,7 @@ mod tests {
             repro: None,
             fixes: vec![],
             issue: None,
+            finding: None,
             feedback: Vec::new(),
             screenshots: Vec::new(),
         });
@@ -2111,6 +2187,7 @@ mod tests {
             Event::Reported(StageReport {
                 fixes: fixes.iter().map(|f| f.to_string()).collect(),
                 issue: None,
+                finding: None,
                 ..report_of(i)
             }),
         )

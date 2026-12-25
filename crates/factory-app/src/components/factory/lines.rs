@@ -148,7 +148,8 @@ fn AutoRun(on: RwSignal<BTreeSet<CityId>>) -> impl IntoView {
             <p class="sub">
                 "New orders in these projects are approved at Design QC and Ship QC without \
                  you, and ship on their own. Existing orders, and anything tied to a pull \
-                 request, still wait for you."
+                 request, still wait for you. So does a fix proposed by an investigation of \
+                 a stopped order, at Design QC."
             </p>
             {move || match choices.get() {
                 None => view! { <p class="sub">"Reading the projects\u{2026}"</p> }.into_any(),
@@ -338,6 +339,7 @@ fn LineView(
     let line = card.line.clone();
     // Auto run never approves work tied to a pull request.
     let own_work = !line.needs_pull_request();
+    let investigates = line.investigates();
     let track = Station::ALL
         .into_iter()
         .filter_map(|station| {
@@ -348,11 +350,14 @@ fn LineView(
                 return None;
             }
             let stages: Vec<_> = here.iter().map(|&i| line.stages[i].clone()).collect();
+            // The user always approves what an investigation proposes.
+            let always_his = investigates && station == Station::DesignQc;
             let note = move || {
-                let auto = own_work && auto_run.with(|s| !s.is_empty());
+                let auto = own_work && !always_his && auto_run.with(|s| !s.is_empty());
                 stages
                     .iter()
                     .map(|s| match s.kind.executor() {
+                        Executor::Gate if always_his => policy_label(GatePolicy::Always, auto),
                         Executor::Gate => policy_label(s.gate, auto),
                         _ => s.kind.label(),
                     })

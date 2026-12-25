@@ -226,6 +226,7 @@ pub(crate) fn ItemCard(item: WorkItem) -> impl IntoView {
         // `change` was removed; orders made on it keep their tag.
         "change" | "feature" => "feat",
         "pr-review" => "review",
+        "investigate" => "investigate",
         _ => "chore",
     };
 

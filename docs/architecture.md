@@ -128,6 +128,8 @@ crates/
                     agent files: about its own project
                     (file_on_own_project), or from another project about the
                     factory (file_from_run), on the floor's factory checkout.
+                    And what a stop files (investigate): an order that finds
+                    out what is behind it
                     And the GitHub projects no source reads (uncovered)
     factory_api.rs  The work-item, intake, remedy and plant server fns the
                     factory screens use                  (both targets)

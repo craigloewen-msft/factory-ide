@@ -484,7 +484,7 @@ fn spawn(root: String, id: WorkItemId, effect: Effect, resumed: bool) {
             Ok(Some(event)) => Some(event),
             Ok(None) => None,
             Err(_) => Some(Event::Stop {
-                why: "The factory hit an internal error carrying this out.".into(),
+                why: stop::INTERNAL_ERROR.into(),
                 kind: StopKind::Fault,
             }),
         };
@@ -636,7 +636,7 @@ fn why_silent(item: &WorkItem) -> String {
         .and_then(|r| lock().ok()?.plan(r).cloned());
     match plan {
         Some(p) if p.status == PlanStatus::Failed && !p.summary.is_empty() => p.summary,
-        _ => "the turn ended without calling report_stage".into(),
+        _ => stop::ENDED_WITHOUT_REPORTING.into(),
     }
 }
 
@@ -734,6 +734,12 @@ pub fn apply(id: &WorkItemId, mut event: Event) -> Result<WorkItem, String> {
     if matches!(next.state, ItemState::Stopped { .. }) {
         if let Some(run) = &next.run {
             crate::turns::halt(run);
+        }
+    }
+
+    if !matches!(before.state, ItemState::Stopped { .. }) {
+        if let Err(e) = super::intake::investigate(&next) {
+            leptos::logging::warn!("{id} stopped, but no investigation was filed: {e}");
         }
     }
 
@@ -1002,6 +1008,17 @@ pub fn accept_report(
                 .into(),
         );
     }
+    if item.line.stages.get(stage).map(|s| s.kind) == Some(StageKind::Spec)
+        && item.line.investigates()
+        && matches!(report.status, factory_core::ReportStatus::Done)
+        && report.finding.is_none()
+    {
+        return Err(
+            "This work investigates a stopped work order. Pass `finding` (`fix`, `outside` or \
+             `none`), then report again."
+                .into(),
+        );
+    }
     if item.line.stages.get(stage).map(|s| s.kind) == Some(StageKind::Spec) {
         let written = draft
             .and_then(|d| std::fs::read_to_string(d).ok())
@@ -1017,6 +1034,7 @@ pub fn accept_report(
         repro: report.repro,
         fixes: report.fixes,
         issue: report.issue,
+        finding: report.finding,
         feedback: report.feedback,
         screenshots: report.screenshots,
     });

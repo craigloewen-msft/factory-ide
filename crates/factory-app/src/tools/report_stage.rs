@@ -37,7 +37,8 @@ impl Tool for ReportStage {
          At a Design stage for feedback on the user's own pull request, also pass \
          `feedback`: one entry per open comment, with its `id`, an `action` (`reply`, \
          `resolve` or `fix`), the `reply` to post, the `fix` to make, and whether to \
-         `resolve` the thread. \
+         `resolve` the thread. At a Design stage that investigates a stopped work order, \
+         also pass `finding`: `fix`, `outside` or `none`. \
          If you tested in a browser, also pass `screenshots`: the two to five that best show \
          what changed, each a `.kingdom/artifacts/` path from a screenshot or `browser_test` \
          result with a one-line caption; they are shown at the end of your report. This must \
@@ -93,6 +94,11 @@ impl Tool for ReportStage {
                         "required": ["id", "action"]
                     }
                 },
+                "finding": {
+                    "type": "string",
+                    "enum": ["fix", "outside", "none"],
+                    "description": "Design, for an investigation of a stopped work order only: a problem to fix here, a real problem that is not this project's to fix, or no problem."
+                },
                 "issue": {
                     "type": "object",
                     "description": "Design, for a GitHub issue only: fix it or answer it. Draft the comment either way.",
@@ -132,6 +138,7 @@ pub struct Report {
     pub fixes: Vec<String>,
     pub issue: Option<factory_core::IssueVerdict>,
     pub feedback: Vec<factory_core::CommentPlan>,
+    pub finding: Option<factory_core::Finding>,
     pub screenshots: Vec<Screenshot>,
 }
 
@@ -249,6 +256,14 @@ fn read(input: &Value) -> Result<Report, Refusal> {
             })
         }
     };
+    let finding = match input.get("finding") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(
+            v.as_str()
+                .and_then(factory_core::Finding::from_key)
+                .ok_or_else(|| bad("`finding` must be `fix`, `outside` or `none`"))?,
+        ),
+    };
     let feedback = feedback(input.get("feedback")).map_err(|d| bad(&d))?;
     let screenshots = screenshots(input.get("screenshots")).map_err(|d| bad(&d))?;
     Ok(Report {
@@ -260,6 +275,7 @@ fn read(input: &Value) -> Result<Report, Refusal> {
         repro,
         fixes,
         issue,
+        finding,
         screenshots,
     })
 }
@@ -319,6 +335,20 @@ mod tests {
         assert!(
             read(&json!({"attempt": 1, "status": "done", "summary": "x", "fixes": "no"})).is_err()
         );
+    }
+
+    #[test]
+    fn a_finding_is_one_of_three() {
+        let with = |finding: Value| {
+            read(&json!({"attempt": 1, "status": "done", "summary": "x", "finding": finding}))
+                .map(|r| r.finding)
+        };
+        assert_eq!(with(Value::Null).unwrap(), None);
+        assert_eq!(
+            with(json!("none")).unwrap(),
+            Some(factory_core::Finding::NoProblem)
+        );
+        assert!(with(json!("maybe")).is_err());
     }
 
     #[test]

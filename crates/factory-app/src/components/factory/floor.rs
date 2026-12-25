@@ -316,7 +316,7 @@ fn OrderComposer() -> impl IntoView {
                     .await
                     .unwrap_or_default()
                     .into_iter()
-                    .filter(|l| !l.needs_pull_request())
+                    .filter(|l| l.takes_requests())
                     .map(|l| (l.id, l.name))
                     .collect::<Vec<_>>(),
                 None => Vec::new(),

@@ -617,6 +617,7 @@ async fn an_orphaned_effect_is_picked_up_after_a_restart() {
             repro: None,
             fixes: vec![],
             issue: None,
+            finding: None,
             feedback: Vec::new(),
             screenshots: Vec::new(),
         });
@@ -2217,6 +2218,7 @@ async fn a_pull_request_review_cannot_report_done_without_findings() {
         repro: None,
         fixes: vec![],
         issue: None,
+        finding: None,
         feedback: Vec::new(),
         screenshots: Vec::new(),
     };
@@ -2682,6 +2684,7 @@ async fn designs_report_on_an_issue_needs_a_recommendation() {
         repro: None,
         fixes: vec![],
         issue: None,
+        finding: None,
         feedback: Vec::new(),
         screenshots: Vec::new(),
     };
@@ -3341,4 +3344,255 @@ async fn a_project_that_is_not_on_github_is_not_listed() {
     let listed = intake::uncovered().await;
     assert_eq!(listed.len(), 1);
     assert!(listed[0].repository.is_err());
+}
+
+// ------------------------------------------------- investigating a stop --
+
+/// `floor`, with an `investigate` line on the mock whose fix is one Build.
+fn floor_that_investigates() -> Floor {
+    let floor = floor_with_the_factory();
+    std::fs::write(
+        crate::profile::home().join("lines/investigate.toml"),
+        "name = \"Investigate\"\naccepts = [\"investigation\"]\n\
+         [[stage]]\nkind = \"spec\"\nmodel = \"mock\"\n\
+         [[stage]]\nkind = \"qc\"\ngate = \"always\"\n\
+         [[stage]]\nkind = \"build\"\nmodel = \"mock\"\n\
+         [[stage]]\nkind = \"qc\"\ngate = \"always\"\n",
+    )
+    .unwrap();
+    floor
+}
+
+fn stop(id: &WorkItemId, kind: StopKind, why: &str) {
+    engine::apply(
+        id,
+        Event::Stop {
+            why: why.into(),
+            kind,
+        },
+    )
+    .unwrap();
+}
+
+/// An order is blocked, and what looks into it takes each of its three ways out.
+#[tokio::test]
+async fn a_blocked_order_is_investigated() {
+    let _gate = GLOBAL_KINGDOM.lock().await;
+    let _floor = floor_that_investigates();
+    for finding in ["fix", "outside", "none"] {
+        let id = engine::create(
+            &CityId::new("c1"),
+            &format!("Add a page [[scenario:report-blocked]] [[finding:{finding}]]"),
+            line(),
+        )
+        .unwrap()
+        .id;
+        until(&id, "a stop", |i| {
+            matches!(i.state, ItemState::Stopped { .. })
+        })
+        .await;
+        let filed: Vec<_> = requests()
+            .into_iter()
+            .filter(|r| r.investigates.as_ref().is_some_and(|s| s.item == id))
+            .collect();
+        assert_eq!(filed.len(), 1, "{filed:#?}");
+        assert_eq!(filed[0].project, CityId::new("c1"));
+        for known in ["Add a page", "it needs a decision", "report_stage"] {
+            assert!(filed[0].body.contains(known), "{known}: {}", filed[0].body);
+        }
+        assert!(engine::item(&id)
+            .unwrap()
+            .trail
+            .iter()
+            .any(|t| t.note.contains(filed[0].id.as_str())));
+
+        let RequestState::Dispatched { item: looking } = settled(&filed[0].id).await.state else {
+            panic!("an investigation starts by itself: {filed:#?}");
+        };
+        let ended = until(&looking, "a finding", |i| {
+            matches!(i.state, ItemState::Waiting(_)) || i.state.is_settled()
+        })
+        .await;
+        if finding == "fix" {
+            assert_eq!(ended.finding, Some(factory_core::Finding::Fix));
+            assert_eq!(ended.stage, 1, "the user approves before any code changes");
+            finish(&looking).await;
+        } else {
+            assert!(
+                matches!(&ended.state, ItemState::Done { note } if note.starts_with("Found")),
+                "{:?}",
+                ended.state
+            );
+        }
+        assert!(
+            matches!(engine::item(&id).unwrap().state, ItemState::Stopped { .. }),
+            "the stopped order still waits for the user"
+        );
+        stop(&id, StopKind::Pulled, "test over");
+    }
+}
+
+#[tokio::test]
+async fn a_stop_is_investigated_once_and_the_same_one_elsewhere_joins_it() {
+    let _gate = GLOBAL_KINGDOM.lock().await;
+    let _floor = floor_that_investigates();
+    let order = || with_a_run("c1", |_| ()).0;
+    let (first, second, third) = (order(), order(), order());
+
+    for kind in StopKind::ALL.into_iter().filter(|k| !k.is_investigated()) {
+        stop(&first, kind, "a decision already");
+    }
+    assert!(requests().is_empty());
+
+    engine::apply(&first, Event::Resume).unwrap();
+    stop(&first, StopKind::ShipRefused, "GitHub is down");
+    engine::apply(&first, Event::Resume).unwrap();
+    stop(&first, StopKind::ShipRefused, "GitHub is still down");
+    assert_eq!(requests().len(), 1, "once for this kind of stop");
+
+    stop(&second, StopKind::ShipRefused, "GitHub is down");
+    stop(&third, StopKind::ShipRefused, "The branch is protected");
+    let all = requests();
+    assert_eq!(all.len(), 3);
+    assert_eq!(
+        all[1].state,
+        RequestState::Duplicate {
+            of: all[0].id.as_str().into()
+        }
+    );
+    assert!(
+        !all[1].is_unread_duplicate(),
+        "nothing for the user to read"
+    );
+    assert_eq!(all[2].state, RequestState::Triaging, "another reason");
+}
+
+/// "The same call 5 times" says how an order stopped, not why, so the second
+/// one's own evidence is looked into as well.
+#[tokio::test]
+async fn orders_that_stop_in_the_same_empty_words_are_each_investigated() {
+    let _gate = GLOBAL_KINGDOM.lock().await;
+    let _floor = floor_that_investigates();
+    let silent = format!(
+        "Build ended 3 times without reporting. Last time: {}",
+        factory_core::stop::ENDED_WITHOUT_REPORTING
+    );
+    let looped = "The agent made the same `bash` call 5 times in a row, so it was stopped.";
+    for (kind, why) in [
+        (StopKind::LoopDetected, looped),
+        (StopKind::NoReport, silent.as_str()),
+    ] {
+        let mut looking = Vec::new();
+        for _ in 0..2 {
+            stop(&with_a_run("c1", |_| ()).0, kind, why);
+            let filed = requests().pop().unwrap();
+            let RequestState::Dispatched { item } = settled(&filed.id).await.state else {
+                panic!("not looked into by itself: {:#?}", requests());
+            };
+            looking.push(item);
+        }
+        assert_ne!(looking[0], looking[1]);
+    }
+}
+
+#[tokio::test]
+async fn an_investigation_that_stops_is_not_investigated() {
+    let _gate = GLOBAL_KINGDOM.lock().await;
+    let _floor = floor_that_investigates();
+    let id = engine::create(
+        &CityId::new("c1"),
+        "Add a page [[scenario:report-blocked]] [[finding:blocked]]",
+        line(),
+    )
+    .unwrap()
+    .id;
+    until(&id, "a stop", |i| {
+        matches!(i.state, ItemState::Stopped { .. })
+    })
+    .await;
+    let filed = requests()[0].id.clone();
+    let RequestState::Dispatched { item } = settled(&filed).await.state else {
+        panic!("not dispatched");
+    };
+    let looking = until(&item, "a stop", |i| {
+        matches!(i.state, ItemState::Stopped { .. })
+    })
+    .await;
+    assert_eq!(requests().len(), 1, "{:#?}", requests());
+    assert_eq!(
+        intake::own_project_for(&looking.run.unwrap()),
+        None,
+        "nor may it file work of its own"
+    );
+}
+
+#[tokio::test]
+async fn an_investigation_goes_where_the_fault_is_and_waits_when_it_must() {
+    let _gate = GLOBAL_KINGDOM.lock().await;
+    let _floor = floor_that_investigates();
+    let (faulted, _) = with_a_run("c1", |_| ());
+    stop(&faulted, StopKind::Fault, "No workspace");
+    let r = requests().pop().unwrap();
+    assert_eq!(r.project, CityId::new("c2"), "the factory's own project");
+
+    // Held, not dropped, while intake is off.
+    intake::switch(false).unwrap();
+    intake::triage(&r.id).await;
+    engine::tick();
+    assert_eq!(intake::request(&r.id).unwrap().state, RequestState::Ready);
+
+    // A pull request's words are a stranger's.
+    let (review, _) = with_a_run("c1", |i| {
+        i.external = Some(factory_core::External {
+            key: "pr:acme/testburg#7".into(),
+            number: 7,
+            url: "u".into(),
+        })
+    });
+    stop(&review, StopKind::Question, "Which one?");
+    let r = requests().pop().unwrap();
+    assert_eq!(r.project, CityId::new("c1"));
+    intake::triage(&r.id).await;
+    let r = intake::request(&r.id).unwrap();
+    assert!(
+        matches!(&r.state, RequestState::NeedsYou { why } if why.contains("untrusted")),
+        "{r:#?}"
+    );
+    intake::switch(true).unwrap();
+}
+
+/// On auto run too, nothing an investigation proposes is built until the user
+/// says so.
+#[tokio::test]
+async fn auto_run_leaves_an_investigations_fix_to_the_user() {
+    let _gate = GLOBAL_KINGDOM.lock().await;
+    let _floor = floor_that_investigates();
+    auto_run(true).await;
+    let id = engine::create(
+        &CityId::new("c1"),
+        "Add a page [[scenario:report-blocked]] [[finding:fix]]",
+        line(),
+    )
+    .unwrap()
+    .id;
+    until(&id, "a stop", |i| {
+        matches!(i.state, ItemState::Stopped { .. })
+    })
+    .await;
+    let RequestState::Dispatched { item } = settled(&requests()[0].id).await.state else {
+        panic!("not dispatched: {:#?}", requests());
+    };
+    let waiting = |i: &WorkItem| matches!(i.state, ItemState::Waiting(_)) || i.state.is_settled();
+    let looking = until(&item, "Design QC", waiting).await;
+    assert!(looking.auto_run);
+    assert_eq!(looking.stage, 1, "{:?}", looking.state);
+
+    // Approved, it is an order on auto run like any other.
+    engine::apply(&item, Event::Verdict(factory_core::Verdict::Accept)).unwrap();
+    let done = until(&item, "the end", |i| i.state.is_settled()).await;
+    assert_eq!(
+        done.verdicts.len(),
+        1,
+        "his approval of the fix, and no other"
+    );
 }

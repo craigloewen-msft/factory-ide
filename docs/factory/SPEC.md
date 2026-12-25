@@ -15,7 +15,8 @@
 > **Auto run (WO-376):** the user can put a project on auto run on the Lines
 > screen. Orders created there afterwards are approved at Design QC and Ship QC
 > without him. Work tied to a pull request, and an issue Design advises
-> answering rather than fixing, still wait for him.
+> answering rather than fixing, still wait for him. So does the fix an
+> investigation of a stop proposes (§7), at Design QC.
 
 ## 1. The pivot in one paragraph
 
@@ -302,6 +303,31 @@ diagnosis, and **one-click remedies** specific to its kind:
 | `LoopDetected` / `Stale` | Nudge with a note · take over · scrap |
 | `Conflict` | Let the integrator retry · take over |
 | `MainRed` | Holds every Ship on the project until green; the integrator bisects |
+
+**A stop is investigated.** When an item stops on a problem, the factory files a
+request to find out what is behind it, and the stopped item goes on waiting for
+the user. The request takes the `investigate` line: the bug-fix stages, with a
+Design that first decides whether there is a problem at all. It files a
+`Finding`:
+
+- `fix`: a real problem this project can fix. The proposal waits for the user,
+  then runs like any bug fix.
+- `outside`: a real problem, but not one a change to this project fixes. The
+  investigation ends and says what to do.
+- `none`: no problem. It ends and says why.
+
+`TestWeakened`, `BudgetExceeded` and `Pulled` are not investigated: each is
+already a decision for the user. `NoReport`, `LoopDetected`, `ResourceCollision`
+and `Fault` are filed on the factory's own project when it is on the floor.
+
+An item is investigated once per kind of stop, and an investigation never is. A
+stop for the same reason as one already being looked into joins that one, unless
+the reason names no cause ("the same call 5 times in a row"): then triage judges
+from the evidence. A later stop of a kind already investigated is not looked
+into, and its card says so. An
+investigation starts whatever its size or risk, because no code changes before
+the user approves; but it waits for him in Intake when the stopped item was
+working from a stranger's text, and for the switch when intake is off.
 
 ## 8. Verification
 

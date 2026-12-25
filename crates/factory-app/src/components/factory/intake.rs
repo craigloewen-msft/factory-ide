@@ -69,13 +69,19 @@ fn source_icon(kind: SourceKind) -> &'static str {
     }
 }
 
-/// A link to the work order whose agent filed `request`, if one did.
+/// A link to the work order whose agent, or whose stop, filed `request`.
 fn filed_by(request: &Request) -> Option<impl IntoView> {
     let project = expect_context::<KingdomState>().project;
-    request.filed_by.as_ref().map(|item| {
+    let stopped = request.investigates.as_ref().map(|s| &s.item);
+    let said = if stopped.is_some() {
+        " \u{b7} investigates "
+    } else {
+        " \u{b7} filed by "
+    };
+    stopped.or(request.filed_by.as_ref()).map(|item| {
         let href = project_href(&format!("/order/{item}"), &project.get_untracked());
         view! {
-            " \u{b7} filed by "
+            {said}
             // The click must reach `window`, where the router listens, or the
             // browser reloads the whole app.
             <a href=href>{item.to_string()}</a>
@@ -1195,6 +1201,7 @@ mod tests {
             fixes: None,
             since: None,
             filed_by: None,
+            investigates: None,
             state,
             triage: None,
             decisions: Vec::new(),

@@ -11,6 +11,11 @@ use crate::work::{ItemState, TrailKind, WorkItem};
 use crate::{Isolation, Timestamp};
 use serde::{Deserialize, Serialize};
 
+/// Why a run went silent, when its turn ended with nothing wrong to show.
+pub const ENDED_WITHOUT_REPORTING: &str = "the turn ended without calling report_stage";
+/// Why an item stopped when the engine's own task for it crashed.
+pub const INTERNAL_ERROR: &str = "The factory hit an internal error carrying this out.";
+
 /// What pulled the cord.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub enum StopKind {
@@ -121,6 +126,47 @@ impl StopKind {
             StopKind::LoopDetected => "An agent made the same call over and over.",
             StopKind::Pulled => "You stopped it.",
             StopKind::Fault => "The factory could not carry out a step.",
+        }
+    }
+
+    /// Whether a stop of this kind is investigated by an order of its own.
+    /// Not when the stop is a decision already: a guard's finding the user
+    /// judges, a limit he set, or his own cord.
+    pub fn is_investigated(&self) -> bool {
+        match self {
+            StopKind::Question
+            | StopKind::ShipRefused
+            | StopKind::RepairLoopExhausted
+            | StopKind::NoRepro
+            | StopKind::NoReport
+            | StopKind::LoopDetected
+            | StopKind::ResourceCollision
+            | StopKind::Fault => true,
+            StopKind::TestWeakened | StopKind::BudgetExceeded | StopKind::Pulled => false,
+        }
+    }
+
+    /// Whether the cause is likelier in the factory than in the project the
+    /// item works on, so its investigation belongs on the factory's own.
+    pub fn is_about_the_factory(&self) -> bool {
+        matches!(
+            self,
+            StopKind::NoReport
+                | StopKind::LoopDetected
+                | StopKind::ResourceCollision
+                | StopKind::Fault
+        )
+    }
+
+    /// Whether `why`, the reason a stop of this kind gave, says what went
+    /// wrong, so two stops in the same words have the same cause. Some reasons
+    /// are a fixed sentence that says only how the item stopped.
+    pub fn names_a_cause(&self, why: &str) -> bool {
+        match self {
+            StopKind::LoopDetected | StopKind::NoRepro => false,
+            StopKind::NoReport => !why.ends_with(ENDED_WITHOUT_REPORTING),
+            StopKind::Fault => why != INTERNAL_ERROR,
+            _ => true,
         }
     }
 
@@ -408,6 +454,36 @@ mod tests {
             kind,
         };
         item
+    }
+
+    #[test]
+    fn a_stop_that_is_already_a_decision_is_not_investigated() {
+        let left_alone: Vec<_> = StopKind::ALL
+            .into_iter()
+            .filter(|k| !k.is_investigated())
+            .collect();
+        assert_eq!(
+            left_alone,
+            [
+                StopKind::TestWeakened,
+                StopKind::BudgetExceeded,
+                StopKind::Pulled
+            ]
+        );
+        assert!(StopKind::ALL
+            .iter()
+            .all(|k| k.is_investigated() || !k.is_about_the_factory()));
+    }
+
+    #[test]
+    fn a_fixed_sentence_names_no_cause() {
+        let silent = format!("Build ended 3 times. Last time: {ENDED_WITHOUT_REPORTING}");
+        assert!(!StopKind::NoReport.names_a_cause(&silent));
+        assert!(StopKind::NoReport.names_a_cause("Last time: the gateway gave no answer."));
+        assert!(!StopKind::Fault.names_a_cause(INTERNAL_ERROR));
+        assert!(StopKind::Fault.names_a_cause("No workspace"));
+        assert!(!StopKind::LoopDetected.names_a_cause("The same `bash` call 5 times."));
+        assert!(StopKind::ShipRefused.names_a_cause("GitHub is down"));
     }
 
     fn kinds(item: &WorkItem) -> Vec<RemedyKind> {

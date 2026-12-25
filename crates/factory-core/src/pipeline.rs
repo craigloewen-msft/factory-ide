@@ -392,6 +392,23 @@ impl Pipeline {
         )
     }
 
+    /// The line an investigation of a stopped item takes: a bug fix whose
+    /// Design first finds out whether there is anything to fix, and which
+    /// ends there when there is not (see [`crate::work::Finding`]).
+    pub fn investigate() -> Self {
+        Self {
+            id: "investigate".into(),
+            name: "Investigate".into(),
+            accepts: vec!["investigation".into()],
+            ..Self::bug_fix()
+        }
+    }
+
+    /// Whether the line investigates stopped items.
+    pub fn investigates(&self) -> bool {
+        self.accepts.iter().any(|a| a == "investigation")
+    }
+
     /// Whether the line reviews someone else's pull request.
     pub fn reviews_pull_request(&self) -> bool {
         self.accepts.iter().any(|a| a == "pr")
@@ -407,6 +424,8 @@ impl Pipeline {
     pub fn brief(&self, kind: StageKind) -> &'static str {
         if kind == StageKind::Spec && self.answers_feedback() {
             FEEDBACK_BRIEF
+        } else if kind == StageKind::Spec && self.investigates() {
+            INVESTIGATE_BRIEF
         } else if kind == StageKind::Review && self.reviews_pull_request() {
             PR_REVIEW_BRIEF
         } else {
@@ -420,6 +439,7 @@ impl Pipeline {
             Self::feature(),
             Self::pr_review(),
             Self::pr_feedback(),
+            Self::investigate(),
         ]
     }
 
@@ -427,6 +447,12 @@ impl Pipeline {
     /// and so can only be fed from the pull requests screen or intake.
     pub fn needs_pull_request(&self) -> bool {
         self.accepts.iter().any(|a| a == "pr" || a == "own-pr")
+    }
+
+    /// Whether an ordinary request may go on this line. The others are fed
+    /// only by a pull request or by a stopped item.
+    pub fn takes_requests(&self) -> bool {
+        !self.needs_pull_request() && !self.investigates()
     }
 
     /// Whether any of its agents change the work, as opposed to only reading
@@ -885,6 +911,19 @@ comment, `{id, action, reply, fix, resolve}`. Replies are posted as the user, on
 approves them: write them in his voice, short and specific, and promise nothing he has not \
 decided.";
 
+/// Design on an investigation: is there a problem, and is it ours to fix?
+pub const INVESTIGATE_BRIEF: &str = "Another work order stopped, and this one finds out why. \
+Decide whether there is a real problem behind the stop. The request holds what is known: check it \
+against the code, and run what you need to be sure. The stopped order's worktree is evidence: \
+read it if you can reach it, and never change it. Do not fix anything yet. Pass `finding` to \
+report_stage: `fix` when there is a real problem this project's code can fix, `outside` when the \
+problem is real but the fix is not a change to this project (a setting, a machine, a service, \
+another project, a decision only the user can make), or `none` when nothing is wrong. For `fix`, \
+write the full proposal as markdown at `.kingdom/draft.md` -- the cause, what you will change and \
+how it will be tested -- and put a short version in your report; the user approves it before any \
+code changes. For `outside` and `none` the order ends with your report: say in `summary`, in a \
+few plain sentences, what happened and what the user should do about the stopped order.";
+
 pub const PR_REVIEW_BRIEF: &str =
     "Review this pull request. First say what it claims to do. Then test \
      that claim: build and run it, and if anything a browser can show changed, walk that \
@@ -1146,6 +1185,21 @@ signals = ["issue_reopened"]
             .iter()
             .filter(|s| s.kind == StageKind::Qc)
             .all(|s| s.gate == GatePolicy::Always));
+    }
+
+    #[test]
+    fn an_investigation_is_a_bug_fix_that_first_asks_whether_there_is_a_bug() {
+        let line = Pipeline::investigate();
+        assert_eq!(line.stages, Pipeline::bug_fix().stages);
+        assert_eq!(line.brief(StageKind::Spec), INVESTIGATE_BRIEF);
+        assert_eq!(line.brief(StageKind::Build), StageKind::Build.brief());
+        assert!(line.investigates() && !line.takes_requests());
+        let open: Vec<_> = Pipeline::built_ins()
+            .into_iter()
+            .filter(|l| l.takes_requests())
+            .map(|l| l.id)
+            .collect();
+        assert_eq!(open, ["bug-fix", "feature"]);
     }
 
     #[test]

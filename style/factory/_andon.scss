@@ -37,6 +37,14 @@
   }
 }
 
+// What is looking into a stop, on its card and on the order's own page.
+.investigation {
+  margin: 8px 0 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  a { text-decoration: underline; }
+}
+
 .andon td.num, .plant td.num { text-align: right; font-variant-numeric: tabular-nums; }
 .andon tr.faint td { color: var(--faint); }
 

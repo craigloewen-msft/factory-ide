@@ -706,6 +706,10 @@ impl MockModel {
 ///   where the run is offered the tool.
 /// - `[[scenario:file-request]]` -- the same, about the project it works on.
 ///
+/// An investigation of a stopped order reads `[[finding:NAME]]` out of that
+/// order's request, which its own quotes: `fix` (the default), `outside`,
+/// `none`, or `blocked` to stop in its turn.
+///
 /// Otherwise Reproduce leaves `.factory-demo/<item>.repro.sh`, which fails
 /// until Build has written `.factory-demo/<item>.md`: red, then green.
 fn managed_reply(brief: &Brief, prompt: &str) -> Reply {
@@ -723,7 +727,12 @@ fn managed_reply(brief: &Brief, prompt: &str) -> Reply {
         .to_string();
     let building = header.contains(" -- Build,");
     let reproducing = header.contains(" -- Reproduce,");
-    let marker = Scenario::marker(prompt).unwrap_or_default();
+    let investigating = prompt.contains(factory_core::pipeline::INVESTIGATE_BRIEF);
+    let finding = investigating.then(|| finding_asked(brief));
+    let marker = match finding.as_deref() {
+        Some("blocked") => "report-blocked".to_string(),
+        _ => Scenario::marker(prompt).unwrap_or_default(),
+    };
 
     let since: Vec<&factory_core::ToolCall> = brief
         .turns
@@ -748,6 +757,7 @@ fn managed_reply(brief: &Brief, prompt: &str) -> Reply {
         });
     }
 
+    let finding = finding.filter(|f| f != "blocked");
     let repro_script = format!(".factory-demo/{item}.repro.sh");
     let repro = (reproducing && marker != "no-repro").then(|| format!("bash {repro_script}"));
     let report = |id: &str, attempt: u64, status: &str, summary: String, evidence: Vec<String>| {
@@ -759,6 +769,9 @@ fn managed_reply(brief: &Brief, prompt: &str) -> Reply {
         });
         if let Some(repro) = &repro {
             input["repro"] = serde_json::Value::String(repro.clone());
+        }
+        if let Some(finding) = &finding {
+            input["finding"] = serde_json::Value::String(finding.clone());
         }
         Reply::Acts(Acts::plain(vec![Act {
             id: id.to_string(),
@@ -986,6 +999,20 @@ fn managed_review(city: &str) -> Reply {
         ])
         .saying("I'll write the findings down and file them."),
     )
+}
+
+/// The `[[finding:NAME]]` a stopped order's request asks its investigation for.
+fn finding_asked(brief: &Brief) -> String {
+    brief
+        .turns
+        .iter()
+        .filter_map(|t| match t {
+            Turn::Message(m) if m.speaker == Speaker::User => Some(m.body.as_str()),
+            _ => None,
+        })
+        .find_map(|body| Some(body.split_once("[[finding:")?.1.split_once("]]")?.0))
+        .unwrap_or("fix")
+        .to_string()
 }
 
 /// Triage, rehearsed: a deterministic reading of a `[TRIAGE …]` prompt.

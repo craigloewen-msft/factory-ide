@@ -9,7 +9,8 @@ use super::order::absorb;
 use super::{project_href, rail_clock, since};
 use crate::app::KingdomState;
 use factory_core::{
-    ItemState, RemedyKind, StopKind, Timestamp, TrailEntry, TrailKind, WorkItem, WorkItemId,
+    CityId, Finding, ItemState, ProjectFilter, RemedyKind, Request, RequestState, StopKind,
+    Timestamp, TrailEntry, TrailKind, WorkItem, WorkItemId,
 };
 use leptos::prelude::*;
 
@@ -238,10 +239,156 @@ fn StopCard(item: WorkItem, now: Memo<Option<Timestamp>>) -> impl IntoView {
                     .map(|t| view! { <li><span class="faint">{format!("{:?}", t.kind)}</span>" "{t.note}</li> })
                     .collect_view()}
             </ul>
+            <Investigation item=item.clone()/>
             <RemedyBar item=item/>
         </div>
     }
     .into_any()
+}
+
+/// Where the investigation of a stop has got to: the request or order looking
+/// into it, as a link, and what to say after its number.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Progress {
+    id: String,
+    path: String,
+    says: String,
+    /// The project whose request `path` opens. Intake shows only the projects
+    /// in the filter, and an investigation may be on the factory's own.
+    project: Option<CityId>,
+    /// It looked into an earlier stop of this kind, not the one shown.
+    earlier: bool,
+}
+
+impl Progress {
+    /// The link, under a filter wide enough to show what it opens.
+    fn href(&self, filter: &ProjectFilter) -> String {
+        let mut filter = filter.clone();
+        if let Some(p) = self.project.as_ref().filter(|p| !filter.includes(p)) {
+            filter.toggle(p);
+        }
+        project_href(&self.path, &filter)
+    }
+}
+
+/// Follows `item`'s stop to whatever is looking into it. An investigation that
+/// repeats another leads to that one. `None` if nothing was filed for the stop.
+fn investigation_of(
+    item: &WorkItem,
+    requests: &[Request],
+    items: &[WorkItem],
+    intake_on: bool,
+) -> Option<Progress> {
+    let ItemState::Stopped { kind, why } = &item.state else {
+        return None;
+    };
+    let (mut request, stop) = requests.iter().find_map(|r| {
+        let stop = r.investigates.as_ref()?;
+        (stop.item == item.id && stop.kind == *kind).then_some((r, stop))
+    })?;
+    // One investigation per kind of stop, so this may be a later stop. The
+    // same words mean the same stop only if they name a cause; failing that,
+    // it is the one the request was filed after.
+    let stopped = stopped_at(item);
+    let before_this = |at: Option<Timestamp>| at.zip(stopped).is_some_and(|(at, s)| at < s);
+    let filed_before = before_this(request.received_at);
+    let same_cause = stop.why == *why && kind.names_a_cause(why);
+    let earlier = stop.why != *why || (!same_cause && filed_before);
+    // A repeat only ever names something older, so this ends; the bound is
+    // for a record edited by hand.
+    for _ in 0..requests.len() {
+        let on = match &request.state {
+            RequestState::Dispatched { item } => item.to_string(),
+            RequestState::Duplicate { of } => of.clone(),
+            state => {
+                let says = match state {
+                    RequestState::NeedsYou { why } => {
+                        format!("would investigate, and waits for you in Intake. {why}")
+                    }
+                    RequestState::Declined { .. } => "would have investigated; declined.".into(),
+                    RequestState::Ready if !intake_on => {
+                        "will investigate once intake is on.".into()
+                    }
+                    _ => "will investigate.".into(),
+                };
+                let id = request.id.as_str().to_string();
+                return Some(Progress {
+                    path: format!("/intake?request={id}"),
+                    id,
+                    says,
+                    project: Some(request.project.clone()),
+                    earlier,
+                });
+            }
+        };
+        if let Some(next) = requests.iter().find(|r| r.id.as_str() == on) {
+            request = next;
+            continue;
+        }
+        let found = items.iter().find(|i| i.id.as_str() == on);
+        // It was over when the same thing stopped the item once more. A fix
+        // that shipped before the request was even filed is not this: triage
+        // knew of it, and the factory is still running the build without it.
+        let came_back =
+            same_cause && filed_before && found.is_some_and(|i| before_this(i.finished_at));
+        let says = match found {
+            Some(i) if came_back && matches!(i.state, ItemState::Shipped { .. }) => {
+                "shipped a fix, but this order stopped again for the same reason.".into()
+            }
+            Some(i) => progress_of(i),
+            None => "is investigating.".into(),
+        };
+        return Some(Progress {
+            path: format!("/order/{on}"),
+            id: on,
+            says,
+            project: None,
+            earlier: earlier || came_back,
+        });
+    }
+    None
+}
+
+/// How the order looking into a stop stands, to follow its number.
+fn progress_of(found: &WorkItem) -> String {
+    let fixing = found.finding == Some(Finding::Fix) || !found.line.investigates();
+    match &found.state {
+        ItemState::Done { note } => format!("is done. {note}"),
+        ItemState::Shipped { .. } => "fixed the problem.".into(),
+        ItemState::Scrapped { .. } => "was looking into it, and was scrapped.".into(),
+        ItemState::Stopped { .. } => "was looking into it, and has stopped too.".into(),
+        ItemState::Waiting(_) if found.line.spec_before_gate(found.stage).is_some() => {
+            "found a problem and proposes a fix. It waits for your approval.".into()
+        }
+        ItemState::Waiting(_) => "has a fix waiting for you.".into(),
+        ItemState::Running | ItemState::Queued if fixing => "is fixing the problem.".into(),
+        ItemState::Running | ItemState::Queued => "is investigating.".into(),
+    }
+}
+
+/// What is looking into a stop, and what it found.
+#[component]
+pub(crate) fn Investigation(item: WorkItem) -> impl IntoView {
+    let state = expect_context::<KingdomState>();
+    let progress = Memo::new(move |_| {
+        state.requests.with(|requests| {
+            state
+                .items
+                .with(|items| investigation_of(&item, requests, items, state.intake_on.get()))
+        })
+    });
+    move || {
+        progress.get().map(|p| {
+            let href = p.href(&state.project.get());
+            view! {
+                <p class="investigation small">
+                    {p.earlier.then_some("This stop was not investigated. An earlier one like it was: ")}
+                    <a href=href>{p.id}</a>
+                    " "{p.says}
+                </p>
+            }
+        })
+    }
 }
 
 /// The ways out of a stop, as buttons, with a box for the words the ones that
@@ -325,7 +472,7 @@ pub(crate) fn RemedyBar(item: WorkItem) -> impl IntoView {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use factory_core::{CityId, Pipeline};
+    use factory_core::Pipeline;
 
     fn stop(at: i64, kind: StopKind) -> TrailEntry {
         TrailEntry {
@@ -355,6 +502,151 @@ mod tests {
         };
         let running = make("WO-2");
         assert_eq!(resumable(&[stopped, running]), vec!["WO-1".to_string()]);
+    }
+
+    #[test]
+    fn a_stop_leads_to_what_is_looking_into_it() {
+        let make = |id: &str, line: Pipeline, state: ItemState| {
+            let mut i = WorkItem::new(WorkItemId::new(id), CityId::new("c"), "x", line, None);
+            i.state = state;
+            i
+        };
+        let stopped = make(
+            "WO-1",
+            Pipeline::bug_fix(),
+            ItemState::Stopped {
+                why: "boom".into(),
+                kind: StopKind::Question,
+            },
+        );
+        let request = |id: &str, item: &str, state: RequestState| -> Request {
+            let mut r: Request = serde_json::from_value(serde_json::json!({
+                "id": id, "project": "c", "source": "s", "kind": "agent-report",
+                "title": "t", "body": "b", "trust": "trusted", "state": "Triaging",
+                "investigates": { "item": item, "kind": "Question", "why": "boom" },
+            }))
+            .unwrap();
+            r.state = state;
+            r
+        };
+        let of = |requests: &[Request], items: &[WorkItem], on| {
+            investigation_of(&stopped, requests, items, on).map(|p| (p.path, p.says))
+        };
+
+        assert_eq!(of(&[], &[], true), None);
+        let (path, says) = of(&[request("RQ-1", "WO-1", RequestState::Ready)], &[], false).unwrap();
+        assert_eq!(path, "/intake?request=RQ-1");
+        assert!(says.contains("once intake is on"), "{says}");
+
+        // Its own request repeats another order's, which was dispatched.
+        let joined = [
+            request(
+                "RQ-1",
+                "WO-9",
+                RequestState::Dispatched {
+                    item: WorkItemId::new("WO-2"),
+                },
+            ),
+            request(
+                "RQ-2",
+                "WO-1",
+                RequestState::Duplicate { of: "RQ-1".into() },
+            ),
+        ];
+        let line = Pipeline::investigate;
+        let running = make("WO-2", line(), ItemState::Running);
+        let (path, says) = of(&joined, &[running], true).unwrap();
+        assert_eq!(path, "/order/WO-2");
+        assert_eq!(says, "is investigating.");
+        let done = make(
+            "WO-2",
+            line(),
+            ItemState::Done {
+                note: "Found no problem: a typo.".into(),
+            },
+        );
+        let (_, says) = of(&joined, &[done], true).unwrap();
+        assert_eq!(says, "is done. Found no problem: a typo.");
+
+        // Resumed, and stopped again for another reason: that was not looked into.
+        let earlier = |item: &WorkItem, r: &Request| {
+            investigation_of(item, std::slice::from_ref(r), &[], true)
+                .unwrap()
+                .earlier
+        };
+        let mut again = stopped.clone();
+        let mut own = request("RQ-1", "WO-1", RequestState::Ready);
+        own.received_at = Some(Timestamp(5));
+        again.trail = vec![stop(9, StopKind::Question)];
+        assert!(!earlier(&again, &own), "the same cause, still there");
+        again.state = ItemState::Stopped {
+            why: "bang".into(),
+            kind: StopKind::Question,
+        };
+        assert!(earlier(&again, &own));
+
+        // The same words again, when they name no cause.
+        let looped = StopKind::LoopDetected;
+        own.investigates.as_mut().unwrap().kind = looped;
+        again.state = ItemState::Stopped {
+            why: "boom".into(),
+            kind: looped,
+        };
+        assert!(earlier(&again, &own));
+        again.trail = vec![stop(4, looped)];
+        assert!(!earlier(&again, &own), "filed for this very stop");
+
+        // A fix shipped, and the same thing stopped the order after it.
+        let mut fixed = make(
+            "WO-2",
+            line(),
+            ItemState::Shipped {
+                commit: "c".into(),
+                into: "main".into(),
+            },
+        );
+        fixed.finished_at = Some(Timestamp(7));
+        let told = |filed: i64, stopped_at: i64| {
+            let mut item = stopped.clone();
+            item.trail = vec![stop(stopped_at, StopKind::Question)];
+            let on = RequestState::Dispatched {
+                item: fixed.id.clone(),
+            };
+            let mut r = request("RQ-1", "WO-1", on);
+            r.received_at = Some(Timestamp(filed));
+            let p = investigation_of(&item, &[r], std::slice::from_ref(&fixed), true).unwrap();
+            (p.earlier, p.says)
+        };
+        assert_eq!(told(5, 4), (false, "fixed the problem.".into()));
+        let (earlier, says) = told(5, 9);
+        assert!(earlier && says.contains("stopped again"), "{says}");
+        assert_eq!(
+            told(9, 9),
+            (false, "fixed the problem.".into()),
+            "joined to a fix that had already shipped"
+        );
+
+        let mut round = joined;
+        round[0].state = RequestState::Duplicate { of: "RQ-2".into() };
+        assert_eq!(of(&round, &[], true), None, "a loop in the record ends");
+    }
+
+    #[test]
+    fn a_link_to_a_request_shows_the_project_it_is_on() {
+        let link = |project: Option<&str>, filter: &str| {
+            Progress {
+                id: "RQ-1".into(),
+                path: "/intake?request=RQ-1".into(),
+                says: String::new(),
+                project: project.map(CityId::new),
+                earlier: false,
+            }
+            .href(&ProjectFilter::from_query(filter))
+        };
+        assert_eq!(link(Some("b"), "a"), "/intake?request=RQ-1&project=a,b");
+        assert_eq!(link(Some("a"), "a"), "/intake?request=RQ-1&project=a");
+        assert_eq!(link(Some("b"), ""), "/intake?request=RQ-1");
+        assert_eq!(link(None, "a"), "/intake?request=RQ-1&project=a");
     }
 
     #[test]

@@ -11,13 +11,19 @@
 //! The intake switch (`Settings::intake_paused`) stops polling and dispatch,
 //! not triage: switched off, cleared requests from sources wait as `Ready`.
 //! An order the user typed is dispatched whatever the switch says.
+//!
+//! An item that stops on a problem files a request too ([`investigate`]): a
+//! second item, on the `investigate` line, finds out what is behind the stop.
 
 use super::{engine, lines};
 use crate::api::lock;
 use crate::github;
 use crate::llm::{Brief, Budget, CityBrief, Reply, SystemPrompt};
 use crate::tools::runs_the_factory;
-use factory_core::intake::{decide, Decision, DispatchReceipt, Estimate, IntakeAction};
+use factory_core::intake::{
+    decide, decide_investigation, Decision, DispatchReceipt, Estimate, IntakeAction,
+    InvestigatedStop,
+};
 use factory_core::risk::{assess, RiskSignals};
 use factory_core::{
     CityId, External, IntakeOverview, ModelChoice, Pipeline, PlanId, Request, RequestId,
@@ -382,6 +388,8 @@ pub struct Arrival {
     pub since: Option<String>,
     /// The work order whose agent filed it, if one did.
     pub filed_by: Option<WorkItemId>,
+    /// The stop it asks about, for an investigation.
+    pub investigates: Option<InvestigatedStop>,
 }
 
 /// Records a new request for triage. `None` when it is already recorded --
@@ -436,6 +444,7 @@ fn receive_locked(
         fixes: arrival.fixes,
         since: arrival.since,
         filed_by: arrival.filed_by,
+        investigates: arrival.investigates,
         state: RequestState::Triaging,
         triage: None,
         decisions: Vec::new(),
@@ -487,15 +496,15 @@ pub fn factory_project_for(run: &PlanId) -> Option<CityId> {
 
 /// The project a run may file requests about its own work on: the one it is
 /// working on. `None` when the run is not a work order's own, or when an agent
-/// filed that order -- otherwise filed work could file more without end.
+/// or a stop filed that order -- otherwise filed work could file more without end.
 pub fn own_project_for(run: &PlanId) -> Option<CityId> {
     let k = lock().ok()?;
     let item = k.item(k.plan(run)?.managed_by.as_ref()?)?;
-    let filed_by_an_agent = item
-        .from_request
-        .as_ref()
-        .is_some_and(|id| k.request(id).is_none_or(|r| r.filed_by.is_some()));
-    (!filed_by_an_agent).then(|| item.project.clone())
+    let not_asked_for = item.from_request.as_ref().is_some_and(|id| {
+        k.request(id)
+            .is_none_or(|r| r.filed_by.is_some() || r.investigates.is_some())
+    });
+    (!not_asked_for).then(|| item.project.clone())
 }
 
 /// Takes in a request about the factory from the agent on `run`.
@@ -573,6 +582,7 @@ fn file_on(
                 fixes: None,
                 since: None,
                 filed_by: Some(item.id.clone()),
+                investigates: None,
             },
         )?
         .ok_or("That request is already recorded.")?;
@@ -594,6 +604,199 @@ fn file_on(
     }
     engine::nudge();
     Ok(id)
+}
+
+/// The line investigations take.
+const INVESTIGATE_LINE: &str = "investigate";
+
+/// Files a request to find out what is behind `item`'s stop, if stops of its
+/// kind are investigated. Each item is investigated once per kind of stop, and
+/// an investigation never is, so this cannot go round. A stop for the very same
+/// reason as one already being looked into joins that one, unasked: an outage
+/// that stops ten items is one investigation. A reason that names no cause
+/// proves nothing, so triage reads the evidence for those.
+pub(super) fn investigate(item: &WorkItem) -> Result<Option<RequestId>, String> {
+    let factory_core::ItemState::Stopped { why, kind } = &item.state else {
+        return Ok(None);
+    };
+    if !kind.is_investigated() || item.line.investigates() {
+        return Ok(None);
+    }
+    let projects: Vec<(CityId, PathBuf)> = {
+        let k = lock().map_err(|e| e.to_string())?;
+        k.cities
+            .iter()
+            .map(|c| (c.id.clone(), c.checkout(&k.root)))
+            .collect()
+    };
+    let is_the_factory = |id: &CityId| {
+        projects
+            .iter()
+            .any(|(p, path)| p == id && runs_the_factory(path))
+    };
+    let project = if kind.is_about_the_factory() && !is_the_factory(&item.project) {
+        projects
+            .iter()
+            .map(|(id, _)| id)
+            .find(|id| is_the_factory(id))
+            .unwrap_or(&item.project)
+            .clone()
+    } else {
+        item.project.clone()
+    };
+
+    let id = {
+        let mut k = lock().map_err(|e| e.to_string())?;
+        if k.requests.iter().any(|r| {
+            r.investigates
+                .as_ref()
+                .is_some_and(|s| s.item == item.id && s.kind == *kind)
+        }) {
+            return Ok(None);
+        }
+        let same = k
+            .requests
+            .iter()
+            .filter(|r| kind.names_a_cause(why) && r.project == project)
+            .filter(|r| {
+                r.investigates
+                    .as_ref()
+                    .is_some_and(|s| s.kind == *kind && s.why == *why)
+            })
+            .find_map(|r| match &r.state {
+                RequestState::Dispatched { item } => k
+                    .item(item)
+                    .filter(|i| !i.state.is_settled())
+                    .map(|i| i.id.to_string()),
+                state => state.is_open().then(|| r.id.as_str().to_string()),
+            });
+        let trust = if reads_a_strangers_text(item, &k.requests) {
+            Trust::Untrusted
+        } else {
+            Trust::Trusted
+        };
+        let run = item.run.as_ref().and_then(|id| k.plan(id));
+        let body = stop_evidence(item, *kind, why, run);
+        let request = receive_locked(
+            &mut k,
+            Arrival {
+                project,
+                source: "Stopped work orders".into(),
+                kind: SourceKind::AgentReport,
+                trust,
+                line_hint: Some(INVESTIGATE_LINE.into()),
+                title: format!(
+                    "Investigate {}: {}",
+                    item.id,
+                    clip(why.lines().next().unwrap_or(kind.label()), 100)
+                ),
+                body,
+                author: None,
+                labels: Vec::new(),
+                external: None,
+                fixes: None,
+                since: None,
+                filed_by: None,
+                investigates: Some(InvestigatedStop {
+                    item: item.id.clone(),
+                    kind: *kind,
+                    why: why.clone(),
+                }),
+            },
+        )?
+        .ok_or("That stop is already recorded.")?;
+        if let Some(of) = same {
+            let root = PathBuf::from(&k.root);
+            let mut joined = request.clone();
+            joined.triage = Some(TriageReport {
+                duplicates: vec![of.clone()],
+                confidence: 1.0,
+                rationale: "The same stop is being investigated already.".into(),
+                model: "rule".into(),
+                ..fallback(&joined, &lines::all().0)
+            });
+            joined.state = RequestState::Duplicate { of };
+            save(&root, &joined).map_err(|e| format!("Could not record the request: {e}"))?;
+            if let Some(kept) = k.requests.iter_mut().find(|r| r.id == joined.id) {
+                *kept = joined;
+            }
+        }
+        request.id
+    };
+    engine::amend(&item.id, |i| {
+        let mut next = i.clone();
+        next.log(
+            Timestamp::now(),
+            factory_core::TrailKind::Note,
+            format!("Filed {} to investigate this stop.", id.as_str()),
+        );
+        Some(next)
+    })?;
+    Ok(Some(id))
+}
+
+/// How much of a stopped item's record its investigation is told.
+const EVIDENCE_LOG: usize = 8;
+const EVIDENCE_CALLS: usize = 6;
+
+/// What is known about a stop, for the agent that investigates it.
+fn stop_evidence(
+    item: &WorkItem,
+    kind: factory_core::StopKind,
+    why: &str,
+    run: Option<&factory_core::Plan>,
+) -> String {
+    let mut out = format!(
+        "{} stopped at {} on the {} line. Find out whether there is a real problem behind it.\n\n\
+         Kind of stop: {}. {}\n\nThe reason it gave:\n{}\n\nWhat {} was asked to do:\n{}\n",
+        item.id,
+        item.stage_label(),
+        item.line.name,
+        kind.label(),
+        kind.when(),
+        clip(why, 4000),
+        item.id,
+        clip(item.request.trim(), 2000),
+    );
+    out.push_str("\nThe end of its log:\n");
+    let from = item.trail.len().saturating_sub(EVIDENCE_LOG);
+    for entry in &item.trail[from..] {
+        out.push_str(&format!("- {}\n", clip(&entry.note, 400)));
+    }
+    let Some(run) = run else { return out };
+    let calls: Vec<_> = run
+        .transcript
+        .iter()
+        .filter_map(|e| match e {
+            factory_core::Entry::Tool(call) => Some(call),
+            _ => None,
+        })
+        .collect();
+    if !calls.is_empty() {
+        out.push_str("\nIts agent's last tool calls:\n");
+        for call in &calls[calls.len().saturating_sub(EVIDENCE_CALLS)..] {
+            out.push_str(&format!(
+                "- {} {}\n  {}\n",
+                call.tool,
+                clip(&call.input.to_string(), 300),
+                clip(call.report().trim(), 500).replace('\n', "\n  ")
+            ));
+        }
+    }
+    let branch = run.workspace.branch.as_deref().unwrap_or("no branch");
+    out.push_str(&format!(
+        "\nIts work so far is on {branch}, in {}.\n",
+        run.workspace.path
+    ));
+    out
+}
+
+/// `text`, cut to at most `most` characters with a mark where it was cut.
+fn clip(text: &str, most: usize) -> String {
+    match text.char_indices().nth(most) {
+        Some((end, _)) => format!("{}\u{2026}", &text[..end]),
+        None => text.to_string(),
+    }
 }
 
 /// Whether the agent on `item` works from words the user did not write or
@@ -668,6 +871,7 @@ pub fn order(project: &CityId, text: &str) -> Result<Request, String> {
         fixes: None,
         since: None,
         filed_by: None,
+        investigates: None,
     })?
     .ok_or_else(|| "That order is already recorded.".to_string())
 }
@@ -743,6 +947,7 @@ pub async fn review_pull_request(project: &CityId, number: u64) -> Result<WorkIt
         fixes: None,
         since,
         filed_by: None,
+        investigates: None,
     })?
     .ok_or("That pull request is already taken in; see Intake.")?;
     dispatch(&received.id, Dispatch::DirectReview)
@@ -910,6 +1115,7 @@ pub async fn fix_line(project: &CityId, pr: &External, title: &str, findings: &s
         unread: false,
         since: None,
         filed_by: None,
+        investigates: None,
         state: RequestState::Triaging,
         triage: None,
         decisions: Vec::new(),
@@ -925,7 +1131,7 @@ pub async fn fix_line(project: &CityId, pr: &External, title: &str, findings: &s
 /// The line `chosen` names, if it builds and works on a branch; else the
 /// project's bug-fix line.
 pub(crate) fn pick_fix_line(lines: &[Pipeline], chosen: Option<&str>) -> Pipeline {
-    let fits = |l: &&Pipeline| l.builds() && !l.needs_pull_request();
+    let fits = |l: &&Pipeline| l.builds() && l.takes_requests();
     chosen
         .and_then(|id| lines.iter().filter(fits).find(|l| l.id == id))
         .or_else(|| lines.iter().filter(fits).find(|l| l.id == "bug-fix"))
@@ -1315,6 +1521,7 @@ fn apply_sync(
             fixes: None,
             since,
             filed_by: None,
+            investigates: None,
         })
         .map(|r| r.is_some())
     };
@@ -1474,7 +1681,8 @@ pub async fn triage(id: &RequestId) {
                 )
             }
         };
-        r.unread = matches!(decision, Decision::Duplicate { .. });
+        // Joining an investigation is routine: nothing for the user to read.
+        r.unread = r.investigates.is_none() && matches!(decision, Decision::Duplicate { .. });
         r.state = match decision {
             Decision::Dispatch => RequestState::Ready,
             Decision::Duplicate { of } => RequestState::Duplicate { of },
@@ -1531,10 +1739,12 @@ async fn assess_request(id: &RequestId) -> Result<(TriageReport, Decision), Stri
             .ok_or("Its project is no longer in this factory.")?;
         // Only the factory runs an old build after a fix ships. In any other
         // project, meeting the problem again means it is not fixed.
+        let stopped = request.investigates.as_ref().map(|s| &s.item);
+        let filed_by = request.filed_by.as_ref().or(stopped);
         let about_own_project = k
             .items
             .iter()
-            .any(|i| Some(&i.id) == request.filed_by.as_ref() && i.project == request.project);
+            .any(|i| Some(&i.id) == filed_by && i.project == request.project);
         let since = if about_own_project {
             None
         } else {
@@ -1557,8 +1767,12 @@ async fn assess_request(id: &RequestId) -> Result<(TriageReport, Decision), Stri
                     .filter(|i| i.project == request.project && may_be_repeated(i, &request, since))
                     .map(|i| (i.id.to_string(), i.title.clone())),
             )
-            // The user has said it is not these.
-            .filter(|(id, _)| !request.not_duplicate_of.contains(id))
+            // The user has said it is not these, and the item whose stop is
+            // being looked into is not itself the looking.
+            .filter(|(id, _)| {
+                !request.not_duplicate_of.contains(id)
+                    && stopped.is_none_or(|item| item.as_str() != id)
+            })
             .collect();
         (
             request,
@@ -1614,6 +1828,9 @@ async fn assess_request(id: &RequestId) -> Result<(TriageReport, Decision), Stri
 }
 
 fn decide_request(request: &Request, report: &TriageReport, line: Option<&Pipeline>) -> Decision {
+    if request.investigates.is_some() {
+        return decide_investigation(report, request.trust, request.confirmed);
+    }
     let decision = decide(report, line, request.trust, request.confirmed);
     // A model can copy the IDs of affected work into `duplicates` even
     // when it correctly diagnoses a different problem in its rationale.
@@ -1655,7 +1872,7 @@ pub fn triage_prompt(
          Lines:\n",
         request.id.as_str()
     );
-    for l in lines.iter().filter(|l| !l.needs_pull_request()) {
+    for l in lines.iter().filter(|l| l.takes_requests()) {
         out.push_str(&format!(
             "- {}: {} (takes {})\n",
             l.id,
@@ -1669,6 +1886,13 @@ pub fn triage_prompt(
     }
     for (id, title) in candidates {
         out.push_str(&format!("- {id}: {title}\n"));
+    }
+    if request.investigates.is_some() {
+        out.push_str(
+            "\nThis request asks why a work order stopped. It repeats only work on the same \
+             cause, not work that merely stopped the same way. When a title above does \
+             not say what the cause was, it is not a repeat.\n",
+        );
     }
     out.push_str("\nThe request:\n");
     out.push_str(&request.as_brief());
