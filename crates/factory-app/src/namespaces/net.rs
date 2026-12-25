@@ -103,6 +103,16 @@ use std::sync::{Mutex, OnceLock};
 const HOST_PORT_LOW: u16 = 40000;
 const HOST_PORT_HIGH: u16 = 49999;
 
+/// Where the blocks of ports that keep their number on the host come from.
+///
+/// Below [`HOST_PORT_LOW`] and below Linux's usual ephemeral range (32768 up),
+/// so neither a random forward nor an outgoing connection lands in one.
+const HOST_BLOCKS_LOW: u16 = 20000;
+const HOST_BLOCKS_HIGH: u16 = 29999;
+
+/// How many ports one plan's block holds.
+pub(super) const HOST_BLOCK: u16 = 16;
+
 /// How many times a port draw is retried before giving up.
 const PORT_ATTEMPTS: usize = 40;
 
@@ -249,7 +259,7 @@ pub fn forwards_of(plan: &PlanId) -> Vec<(u16, u16)> {
 /// Returns true when anything changed, so the caller can avoid publishing an
 /// event for a poll that found nothing.
 pub async fn reconcile(plan: &PlanId) -> bool {
-    let (listening, known, api_socket, holder, cdp) = {
+    let (listening, known, api_socket, holder, cdp, host_ports) = {
         let registry = lock();
         let Some(namespace) = registry.get(plan) else {
             return false;
@@ -260,6 +270,7 @@ pub async fn reconcile(plan: &PlanId) -> bool {
             namespace.api_socket.clone(),
             namespace.holder,
             namespace.cdp_ports.values().copied().collect::<Vec<u16>>(),
+            namespace.host_ports,
         )
     };
 
@@ -284,7 +295,7 @@ pub async fn reconcile(plan: &PlanId) -> bool {
 
     // New: something started listening, so give it a door on the host.
     for guest in new {
-        if let Some(forward) = add_forward(&api_socket, holder, guest).await {
+        if let Some(forward) = add_forward(&api_socket, holder, guest, host_ports).await {
             if let Some(ns) = lock().get_mut(plan) {
                 ns.forwards.insert(guest, forward);
                 changed = true;
@@ -388,9 +399,23 @@ fn watchers() -> &'static Mutex<std::collections::HashSet<PlanId>> {
 /// allocated, so two plans can pick the same number; rather than coordinate,
 /// this asks and moves on when refused, which is both simpler and correct under
 /// a race with a process that is not ours at all.
-async fn add_forward(api_socket: &std::path::Path, holder: u32, guest: u16) -> Option<Forward> {
-    for _ in 0..PORT_ATTEMPTS {
-        let host_port = random_port();
+///
+/// A port in the plan's own block (`host_ports`) asks for its own number
+/// first. If something else has taken it since, a random one is still better
+/// than no forward: the user can open the server from the ports badge.
+async fn add_forward(
+    api_socket: &std::path::Path,
+    holder: u32,
+    guest: u16,
+    host_ports: Option<u16>,
+) -> Option<Forward> {
+    let keeps_number = host_ports.is_some_and(|first| in_block(first, guest));
+    for attempt in 0..PORT_ATTEMPTS {
+        let host_port = if keeps_number && attempt == 0 {
+            guest
+        } else {
+            random_port()
+        };
         // Bind it ourselves first. slirp would tell us too, but this also
         // catches a port some *other* program on the machine holds, which is
         // the collision that matters to the user. Dropped immediately: this is
@@ -399,6 +424,12 @@ async fn add_forward(api_socket: &std::path::Path, holder: u32, guest: u16) -> O
             continue;
         }
         if let Ok(id) = add_hostfwd(api_socket, host_port, guest).await {
+            if keeps_number && host_port != guest {
+                leptos::logging::warn!(
+                    "port {guest} is taken on this machine, so a plan's server on it \
+                     was forwarded to {host_port} instead"
+                );
+            }
             let relay = spawn_relay(holder, guest).await;
             return Some(Forward {
                 host_port,
@@ -506,6 +537,42 @@ async fn spawn_relay_between(holder: u32, bind: &str, target: &str) -> Option<u3
             None
         }
     }
+}
+
+/// Whether a port is in the block starting at `first`.
+fn in_block(first: u16, port: u16) -> bool {
+    (first..first + HOST_BLOCK).contains(&port)
+}
+
+/// Picks the block of ports that keep their number on the host for a plan.
+///
+/// Every other forward gets a random host port, which is no use to a program
+/// outside the plan that is told to connect to the number the server bound --
+/// the WSL container runtime VM connecting back to `127.0.0.1` is the case this
+/// was made for. A block per plan lets several plans do that at once.
+///
+/// `held` is the first port of every block other plans have. The search starts
+/// at a place set by the plan's id, so a plan usually gets the same block again
+/// after a server restart.
+pub(super) fn choose_host_ports(plan: &PlanId, held: &[u16]) -> Option<u16> {
+    choose_block(plan, |first| {
+        !held.contains(&first)
+            && (first..first + HOST_BLOCK)
+                .all(|port| std::net::TcpListener::bind(("127.0.0.1", port)).is_ok())
+    })
+}
+
+/// The first block that is `free`, in the order this plan tries them.
+fn choose_block(plan: &PlanId, free: impl Fn(u16) -> bool) -> Option<u16> {
+    use std::hash::{DefaultHasher, Hash as _, Hasher as _};
+
+    let blocks = (HOST_BLOCKS_HIGH - HOST_BLOCKS_LOW + 1) / HOST_BLOCK;
+    let mut hasher = DefaultHasher::new();
+    plan.as_str().hash(&mut hasher);
+    let start = (hasher.finish() % u64::from(blocks)) as u16;
+    (0..blocks)
+        .map(|step| HOST_BLOCKS_LOW + (start + step) % blocks * HOST_BLOCK)
+        .find(|first| free(*first))
 }
 
 /// A port in the forwarding range.
@@ -688,6 +755,8 @@ impl Namespace {
             // its own -- and where to stand in it.
             scratch: mount_plan.as_ref().map(|plan| plan.root.clone()),
             workdir: mount_plan.map(|plan| plan.workdir),
+            // `ensure` picks these, once it can see what other plans hold.
+            host_ports: None,
         })
     }
 
@@ -1244,6 +1313,7 @@ pub(crate) fn pretend_wells_are_open(plan: &PlanId, targets: &[&str]) {
         wells: HashMap::new(),
         workdir: None,
         scratch: None,
+        host_ports: None,
     });
     for (index, target) in targets.iter().enumerate() {
         let port = target
@@ -1656,6 +1726,7 @@ mod tests {
                 wells: HashMap::new(),
                 workdir: None,
                 scratch: None,
+                host_ports: None,
             },
         );
         *namespaces().lock().unwrap() = registry;
@@ -1845,6 +1916,7 @@ mod tests {
                 wells,
                 workdir: None,
                 scratch: None,
+                host_ports: None,
             },
         );
 
@@ -1867,5 +1939,141 @@ mod tests {
             "the dead tunnel is still reported as the plan's loopback: {opened:?}"
         );
         assert!(stopped, "the relay to the dead tunnel was left running");
+    }
+
+    /// Two plans never share a block, and a block in use on the host is skipped.
+    #[test]
+    fn each_plan_gets_a_free_block_of_its_own() {
+        let plan = PlanId::new("plan-with-ports");
+        let first = choose_block(&plan, |_| true).expect("every block is free");
+        assert_eq!(choose_block(&plan, |_| true), Some(first), "it is stable");
+
+        let mut seen = std::collections::HashSet::new();
+        while let Some(block) = choose_block(&plan, |b| !seen.contains(&b)) {
+            assert!(block >= HOST_BLOCKS_LOW && block + (HOST_BLOCK - 1) <= HOST_BLOCKS_HIGH);
+            assert_eq!((block - HOST_BLOCKS_LOW) % HOST_BLOCK, 0, "blocks overlap");
+            seen.insert(block);
+        }
+        assert_eq!(seen.len(), 625, "every block is tried before giving up");
+
+        let ours = choose_host_ports(&plan, &[]).expect("some block is free");
+        assert_ne!(choose_host_ports(&plan, &[ours]), Some(ours), "held");
+        let _busy = std::net::TcpListener::bind(("127.0.0.1", ours + 7)).unwrap();
+        assert_ne!(choose_host_ports(&plan, &[]), Some(ours), "busy");
+    }
+
+    /// A port in the plan's block keeps its number unless it is taken; any
+    /// other port never does, or a plan's `:3000` would take the user's.
+    #[tokio::test]
+    async fn only_a_port_in_the_block_keeps_its_number() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        // Stands in for slirp, agreeing to everything it is asked.
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("slirp.sock");
+        let slirp = tokio::net::UnixListener::bind(&socket).unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = slirp.accept().await {
+                let mut request = Vec::new();
+                let _ = stream.read_to_end(&mut request).await;
+                let _ = stream.write_all(br#"{"return":{"id":1}}"#).await;
+            }
+        });
+        let first = choose_host_ports(&PlanId::new("plan-keeping-numbers"), &[]).unwrap();
+        // No such holder, so no relay is started and no namespace is needed.
+        let forward = |guest, block| {
+            let socket = socket.clone();
+            async move {
+                add_forward(&socket, u32::MAX, guest, block)
+                    .await
+                    .expect("slirp agreed")
+                    .host_port
+            }
+        };
+        let elsewhere = HOST_PORT_LOW..=HOST_PORT_HIGH;
+
+        let last = first + HOST_BLOCK - 1;
+        assert_eq!(forward(first, Some(first)).await, first);
+        assert_eq!(forward(last, Some(first)).await, last);
+        assert!(elsewhere.contains(&forward(last + 1, Some(first)).await));
+        assert!(elsewhere.contains(&forward(3000, Some(first)).await));
+        assert!(elsewhere.contains(&forward(first, None).await));
+
+        let _taken = std::net::TcpListener::bind(("127.0.0.1", first)).unwrap();
+        assert!(elsewhere.contains(&forward(first, Some(first)).await));
+    }
+
+    /// The whole path against real namespaces: a command reads the variable,
+    /// serves on that port, and the host reaches it on the same number.
+    ///
+    /// The server binds `0.0.0.0` because the relay a loopback server needs is
+    /// this binary's `--relay` mode, which the test harness does not have.
+    #[tokio::test]
+    #[ignore = "creates real namespaces; needs slirp4netns, python3 and user namespaces"]
+    async fn a_plans_own_port_answers_on_the_same_number_on_the_host() {
+        let plans = ["plan-host-ports-live-a", "plan-host-ports-live-b"].map(PlanId::new);
+        let mut blocks = Vec::new();
+        for plan in &plans {
+            super::super::ensure(plan, &Request::network_only())
+                .await
+                .expect("a network namespace must come up");
+            let mut argv = super::super::enter_prefix(plan);
+            argv.extend(["sh", "-c"].map(String::from));
+            argv.push(
+                "echo $FACTORY_HOST_PORT_BASE; cd /usr/share; \
+                 exec python3 -m http.server $FACTORY_HOST_PORT_BASE --bind 0.0.0.0 \
+                 >/dev/null 2>&1"
+                    .to_string(),
+            );
+            let mut server = std::process::Command::new(&argv[0])
+                .args(&argv[1..])
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .expect("the namespace must be enterable");
+            let mut said = String::new();
+            std::io::BufRead::read_line(
+                &mut std::io::BufReader::new(server.stdout.take().unwrap()),
+                &mut said,
+            )
+            .unwrap();
+            blocks.push(said.trim().parse::<u16>().expect("the variable is set"));
+            std::thread::spawn(move || server.wait());
+        }
+
+        let mut answered = Vec::new();
+        for (plan, port) in plans.iter().zip(&blocks) {
+            for _ in 0..50 {
+                reconcile(plan).await;
+                if forwards_of(plan) == [(*port, *port)] {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+            answered.push(http_status(*port));
+        }
+        for plan in &plans {
+            super::super::shutdown(plan);
+        }
+
+        assert_ne!(blocks[0], blocks[1], "two plans were given one block");
+        for status in answered {
+            assert!(status.starts_with("HTTP/1.0 200"), "{status:?}");
+        }
+    }
+
+    /// The first line a server on the host's loopback answers with.
+    fn http_status(port: u16) -> String {
+        use std::io::{Read as _, Write as _};
+        let Ok(mut stream) = std::net::TcpStream::connect(("127.0.0.1", port)) else {
+            return "refused".to_string();
+        };
+        let _ = stream.write_all(b"GET / HTTP/1.0\r\n\r\n");
+        let mut answer = Vec::new();
+        let _ = stream.read_to_end(&mut answer);
+        String::from_utf8_lossy(&answer)
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .to_string()
     }
 }

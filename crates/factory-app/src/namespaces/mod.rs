@@ -121,7 +121,14 @@ pub struct Namespace {
     /// Where a sealed plan's root was assembled, so it can be swept away with
     /// the plan. `None` for a plan that has no filesystem of its own.
     scratch: Option<PathBuf>,
+    /// The first of the [`net::HOST_BLOCK`] ports that keep their number on
+    /// the host. Chosen in [`ensure`]; `None` only when every block was taken.
+    host_ports: Option<u16>,
 }
+
+/// The variable telling a plan's commands where its block of ports that keep
+/// their number on the host begins. See [`net::choose_host_ports`].
+const HOST_PORT_VARIABLE: &str = "FACTORY_HOST_PORT_BASE";
 
 /// Every namespace this server is holding.
 ///
@@ -290,6 +297,13 @@ impl Namespace {
         }
 
         argv.push("--".to_string());
+
+        // Set here rather than in `tools::child_environment`, so everything
+        // that enters the namespace gets it and nothing outside one does.
+        if let Some(first) = self.host_ports {
+            argv.push("env".to_string());
+            argv.push(format!("{HOST_PORT_VARIABLE}={first}"));
+        }
         argv
     }
 }
@@ -357,7 +371,7 @@ pub async fn ensure(plan: &PlanId, request: &Request) -> Result<(), NetworkError
 
     availability()?;
 
-    let namespace = Namespace::create(plan, request).await?;
+    let mut namespace = Namespace::create(plan, request).await?;
 
     let mut registry = lock();
     // Another turn may have raced us here while we were spawning. Keep the one
@@ -367,6 +381,10 @@ pub async fn ensure(plan: &PlanId, request: &Request) -> Result<(), NetworkError
         namespace.tear_down();
         return Ok(());
     }
+    // Chosen under the registry lock, so two plans starting together cannot be
+    // given the same block.
+    let held: Vec<u16> = registry.values().filter_map(|ns| ns.host_ports).collect();
+    namespace.host_ports = net::choose_host_ports(plan, &held);
     registry.insert(plan.clone(), namespace);
     Ok(())
 }
@@ -452,6 +470,7 @@ mod tests {
             wells: HashMap::new(),
             workdir: None,
             scratch: None,
+            host_ports: None,
         };
         let prefix = namespace.enter_prefix();
 
@@ -467,6 +486,15 @@ mod tests {
         // The terminator, so a command starting with a dash is not read as a
         // flag to nsenter itself.
         assert_eq!(prefix.last().map(String::as_str), Some("--"));
+
+        // The plan's own ports are announced after it, to the command itself.
+        let namespace = Namespace {
+            host_ports: Some(20_016),
+            ..namespace
+        };
+        assert!(namespace
+            .enter_prefix()
+            .ends_with(&["--", "env", "FACTORY_HOST_PORT_BASE=20016"].map(String::from)));
     }
 
     /// A plan with no namespace gets an empty prefix.
@@ -525,6 +553,7 @@ mod tests {
                 wells: HashMap::new(),
                 workdir: None,
                 scratch: None,
+                host_ports: Some(20_000),
             },
         );
 

@@ -348,8 +348,12 @@ fn shared_machine_block(isolation: factory_core::Isolation) -> String {
          its loopback is yours alone, so bind whatever port the project expects \
          -- :3000 here is not the user's :3000, and the ports you open are \
          forwarded back to him. Nothing you start can collide with another plan, \
-         so do not invent an unusual port. Stop long-running processes when you \
-         are done with them."
+         so do not invent an unusual port. The exception is a server that \
+         something outside this plan must reach on the same port number, such as \
+         a WSL container runtime VM connecting back to 127.0.0.1: use one of the \
+         16 ports starting at $FACTORY_HOST_PORT_BASE, which keep their number on \
+         the user's machine, and allow a few seconds for a new one to answer \
+         there. Stop long-running processes when you are done with them."
             .to_string()
     } else {
         "On ports and long-running processes. This machine is shared -- the \
@@ -1312,6 +1316,10 @@ mod tests {
             assert!(
                 rendered.contains("bind whatever port the project expects"),
                 "{isolation:?} has a loopback of its own and should be told so: {rendered}"
+            );
+            assert!(
+                rendered.contains("$FACTORY_HOST_PORT_BASE"),
+                "{isolation:?} has ports that keep their number and should be told so: {rendered}"
             );
             assert!(
                 !rendered.contains("Never kill a process you did not start"),

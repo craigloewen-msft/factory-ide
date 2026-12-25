@@ -380,6 +380,24 @@ runs with `--disable-host-loopback`, so the user's own `127.0.0.1:3000` answers
 nothing from inside. That is the collision being prevented, with one surprising
 consequence: such a plan cannot browse the factory's own server.
 
+**Sixteen ports keep their number on the host.** Every listener in an isolated
+or sealed plan is forwarded to the host's `127.0.0.1`, normally on a random port
+from 40000 to 49999. That is no use to a program that is told to connect back to
+the number the server bound, which is what the WSL container runtime VM does. So
+each plan also gets a block of 16 ports from 20000-29999, forwarded at the same
+number, and its commands find the first in `FACTORY_HOST_PORT_BASE`:
+
+```bash
+python3 -m http.server "$FACTORY_HOST_PORT_BASE" --bind 127.0.0.1
+```
+
+A project's own script can write `${FACTORY_HOST_PORT_BASE:-14500}` to work
+outside the factory too. Read it each time: the block can change when the server
+restarts. A new listener takes a second or two to answer on the host. If another
+program has taken the number, the server logs it and uses a random port. A
+program whose port cannot be changed still needs the host network, set per
+project on Plant & resources.
+
 **It is not a security boundary.** A process in the namespace still has the
 whole filesystem and the user's uid. It cannot take another plan's port; it can
 still delete his home directory. The same admission `Sandbox::root` makes about

@@ -237,6 +237,11 @@ installs a host route, so you can open that address from your own machine too.
 Nothing is published on your loopback, so a shared resource can never take a
 port from you.
 
+This is about reaching a resource from a plan. For the opposite, something
+outside reaching a server a plan started (such as the WSL container runtime VM
+connecting back to `127.0.0.1`), see `FACTORY_HOST_PORT_BASE` in
+[`architecture.md`](architecture.md#how-far-a-plan-is-walled-off).
+
 ## The two levels
 
 When you declare a resource you choose how far it is shared. That choice decides

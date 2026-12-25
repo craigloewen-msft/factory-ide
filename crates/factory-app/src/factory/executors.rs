@@ -152,6 +152,9 @@ async fn enter(bench: &Bench) -> Result<Vec<String>, String> {
     crate::namespaces::ensure(run, &request)
         .await
         .map_err(|e| format!("The checks could not enter this work's own network: {e}\n"))?;
+    // A check that runs before any turn, as after a server restart, still
+    // needs what it serves forwarded.
+    crate::namespaces::net::watch(run);
     let prefix = crate::namespaces::enter_prefix(run);
     if prefix.is_empty() {
         return Err("This work's own network could not be entered, so no check was run.\n".into());
