@@ -23,7 +23,7 @@ impl Tool for FileFactoryRequest {
         "File a request to fix or improve the factory: the system running you, which gives \
          you your tools, workspace, networking, shared resources and stages. Use it when a \
          fault or a missing feature in the factory gets in the way of your work. Do not use \
-         it for bugs in the project you are working on, for a package or program this machine \
+         it for bugs in the project you are working on (see file_request), for a package or program this machine \
          lacks, or for a mistake of your own that you can correct. File each problem once.\n\n\
          The request goes to the factory's own project and is triaged there; it will not be \
          fixed during your stage. Carry on with your work afterwards. If you cannot go on \
@@ -48,7 +48,7 @@ impl Tool for FileFactoryRequest {
     }
 
     async fn run(&self, input: Value, shop: &Sandbox) -> ToolOutcome {
-        let filed = read(&input).and_then(|(title, body)| {
+        let filed = read(NAME, &input).and_then(|(title, body)| {
             crate::factory::intake::file_from_run(shop.plan(), &title, &body)
                 .map_err(Refusal::Refused)
         });
@@ -62,8 +62,9 @@ impl Tool for FileFactoryRequest {
     }
 }
 
-/// The title on one line, and the body as the request keeps it.
-fn read(input: &Value) -> Result<(String, String), Refusal> {
+/// The title on one line, and the body as the request keeps it. Shared with
+/// `file_request`, which takes the same fields.
+pub(super) fn read(tool: &str, input: &Value) -> Result<(String, String), Refusal> {
     let text = |key: &str| {
         input
             .get(key)
@@ -71,7 +72,7 @@ fn read(input: &Value) -> Result<(String, String), Refusal> {
             .map(str::trim)
             .filter(|t| !t.is_empty())
             .ok_or_else(|| Refusal::BadArguments {
-                tool: NAME.to_string(),
+                tool: tool.to_string(),
                 detail: format!("`{key}` is missing or empty"),
             })
     };
@@ -97,7 +98,7 @@ mod tests {
         let full = json!({
             "title": " Ports\n collide ", "what_happened": "a", "needed": "b", "evidence": "c",
         });
-        let (title, body) = read(&full).unwrap();
+        let (title, body) = read(NAME, &full).unwrap();
         assert_eq!(title, "Ports collide");
         assert_eq!(
             body,
@@ -106,7 +107,7 @@ mod tests {
         for key in ["title", "what_happened", "needed", "evidence"] {
             let mut missing = full.clone();
             missing[key] = json!("  ");
-            let why = read(&missing).unwrap_err().to_string();
+            let why = read(NAME, &missing).unwrap_err().to_string();
             assert!(why.contains(key), "{why}");
         }
     }

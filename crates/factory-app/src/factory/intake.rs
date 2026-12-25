@@ -22,7 +22,7 @@ use factory_core::risk::{assess, RiskSignals};
 use factory_core::{
     CityId, External, IntakeOverview, ModelChoice, Pipeline, PlanId, Request, RequestId,
     RequestState, Size, SourceCard, SourceKind, SourceSpec, SourcesFile, Speaker, Timestamp,
-    TriageReport, Trust, Turn, WorkItem, WorkItemId,
+    TriageReport, Trust, Turn, UncoveredProject, WorkItem, WorkItemId,
 };
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -209,25 +209,101 @@ pub fn sources_path() -> PathBuf {
     crate::profile::home().join("sources.toml")
 }
 
-/// The user's `sources.toml`. No file still takes in every open pull request for
-/// review, so they arrive without any setup.
-pub fn sources() -> Result<SourcesFile, String> {
+/// What `sources.toml` says until there is one: every open pull request is taken
+/// in for review, so they arrive without any setup.
+const DEFAULT_SOURCES: &str = "[[source]]\nname = \"Pull requests\"\nkind = \"pull-requests\"\n";
+
+fn sources_text() -> Result<String, String> {
     match std::fs::read_to_string(sources_path()) {
-        Ok(text) => SourcesFile::parse(&text),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(SourcesFile {
-            sources: vec![SourceSpec {
-                name: "Pull requests".into(),
-                kind: SourceKind::PullRequests,
-                projects: vec![],
-                labels: vec![],
-                line: None,
-                trust: None,
-                enabled: true,
-            }],
-            ..SourcesFile::default()
-        }),
+        Ok(text) => Ok(text),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(DEFAULT_SOURCES.into()),
         Err(e) => Err(format!("Could not read {}: {e}", sources_path().display())),
     }
+}
+
+/// The user's `sources.toml`.
+pub fn sources() -> Result<SourcesFile, String> {
+    SourcesFile::parse(&sources_text()?)
+}
+
+/// Whether some source reads `project`'s issues. One he has switched off
+/// counts: he has already decided about that project.
+fn reads_issues(file: &SourcesFile, project: &str) -> bool {
+    file.sources
+        .iter()
+        .any(|s| s.kind == SourceKind::GithubIssues && s.covers(project))
+}
+
+/// The projects on GitHub whose issues no source reads, so nothing filed there
+/// arrives. Empty when `sources.toml` cannot be read; [`overview`] says why.
+pub async fn uncovered() -> Vec<UncoveredProject> {
+    let Ok(file) = sources() else {
+        return Vec::new();
+    };
+    let projects: Vec<(CityId, String, PathBuf)> = {
+        let Ok(k) = lock() else {
+            return Vec::new();
+        };
+        k.cities
+            .iter()
+            .filter(|c| !reads_issues(&file, &c.name))
+            .map(|c| (c.id.clone(), c.name.clone(), c.checkout(&k.root)))
+            .filter(|(_, _, path)| path.join(".git").exists())
+            .collect()
+    };
+    let mut found = Vec::new();
+    for (id, name, path) in projects {
+        // Asked first: `gh` fails on a project that is not on GitHub, and that
+        // is not news.
+        if github::names_github(&path).await {
+            found.push(UncoveredProject {
+                id,
+                name,
+                repository: github::repository(&path).await,
+            });
+        }
+    }
+    found
+}
+
+/// Adds a source for `project`'s issues to `sources.toml`, and polls soon. The
+/// rest of the file, comments included, stays as the user wrote it.
+pub async fn take_in_issues(project: &CityId) -> Result<(), String> {
+    let (name, path) = {
+        let k = lock().map_err(|e| e.to_string())?;
+        let city = k.city(project).ok_or("No such project in this factory.")?;
+        (city.name.clone(), city.checkout(&k.root))
+    };
+    let repository = github::repository(&path).await?;
+    {
+        // Held across the read and the write, so two presses cannot lose one.
+        let mut d = desk();
+        let text = sources_text()?;
+        let file = sources_path();
+        let refused = |e: String| format!("{} was not changed: {e}", file.display());
+        if reads_issues(&SourcesFile::parse(&text).map_err(refused)?, &name) {
+            return Ok(());
+        }
+        let quoted = |s: &str| toml_edit::value(s).to_string();
+        let text = format!(
+            "{}\n\n# ---- {name} ({repository})\n[[source]]\nname = {}\nkind = \
+             \"github-issues\"\nprojects = [{}]\nenabled = true\n",
+            text.trim_end(),
+            quoted(&format!("{name} issues")),
+            quoted(&name),
+        );
+        SourcesFile::parse(&text).map_err(refused)?;
+        let write = || {
+            let tmp = file.with_file_name(".sources.toml.tmp");
+            std::fs::create_dir_all(crate::profile::home())?;
+            std::fs::write(&tmp, text.trim_start())?;
+            std::fs::rename(&tmp, &file)
+        };
+        write().map_err(|e: std::io::Error| refused(e.to_string()))?;
+        d.last_poll = None;
+    }
+    engine::nudge();
+    Ok(())
 }
 
 pub fn is_on() -> bool {
@@ -304,7 +380,7 @@ pub struct Arrival {
     pub fixes: Option<External>,
     /// The head a pull request was last reviewed at, for a re-review.
     pub since: Option<String>,
-    /// The work order whose agent filed it, for a request about the factory.
+    /// The work order whose agent filed it, if one did.
     pub filed_by: Option<WorkItemId>,
 }
 
@@ -378,6 +454,10 @@ fn receive_locked(
 /// How many requests about the factory one work order may file.
 const MOST_FILED: usize = 3;
 
+/// How many requests about its own project one work order may file. More than
+/// about the factory, because here the user asked for them.
+const MOST_FILED_HERE: usize = 10;
+
 /// The project a run may file requests about the factory on: the first one on
 /// the floor that is a checkout of the factory. `None` when there is none, when
 /// the run is not a work order's own, or when it already works on the factory --
@@ -405,13 +485,46 @@ pub fn factory_project_for(run: &PlanId) -> Option<CityId> {
         .map(|(id, _)| id)
 }
 
-/// Takes in a request about the factory from the agent on `run`. The same
-/// title filed twice by one work order is the same request.
+/// The project a run may file requests about its own work on: the one it is
+/// working on. `None` when the run is not a work order's own, or when an agent
+/// filed that order -- otherwise filed work could file more without end.
+pub fn own_project_for(run: &PlanId) -> Option<CityId> {
+    let k = lock().ok()?;
+    let item = k.item(k.plan(run)?.managed_by.as_ref()?)?;
+    let filed_by_an_agent = item
+        .from_request
+        .as_ref()
+        .is_some_and(|id| k.request(id).is_none_or(|r| r.filed_by.is_some()));
+    (!filed_by_an_agent).then(|| item.project.clone())
+}
+
+/// Takes in a request about the factory from the agent on `run`.
 pub fn file_from_run(run: &PlanId, title: &str, body: &str) -> Result<RequestId, String> {
     let project = factory_project_for(run).ok_or(
         "Requests about the factory cannot be filed from here. Say what you found in your \
          report instead.",
     )?;
+    file_on(project, MOST_FILED, run, title, body)
+}
+
+/// Takes in a request about the project the agent on `run` is working on.
+pub fn file_on_own_project(run: &PlanId, title: &str, body: &str) -> Result<RequestId, String> {
+    let project = own_project_for(run).ok_or(
+        "Requests cannot be filed from here: only a work order's own run may, and not one an \
+         agent filed. Say what you found in your report instead.",
+    )?;
+    file_on(project, MOST_FILED_HERE, run, title, body)
+}
+
+/// Records a request on `project` from the agent on `run`, which may file `most`
+/// there. The same title filed twice by one work order is the same request.
+fn file_on(
+    project: CityId,
+    most: usize,
+    run: &PlanId,
+    title: &str,
+    body: &str,
+) -> Result<RequestId, String> {
     let (item, name, id) = {
         let mut k = lock().map_err(|e| e.to_string())?;
         let item = k
@@ -423,7 +536,7 @@ pub fn file_from_run(run: &PlanId, title: &str, body: &str) -> Result<RequestId,
         let filed: Vec<&Request> = k
             .requests
             .iter()
-            .filter(|r| r.filed_by.as_ref() == Some(&item.id))
+            .filter(|r| r.filed_by.as_ref() == Some(&item.id) && r.project == project)
             .collect();
         if let Some(same) = filed
             .iter()
@@ -431,10 +544,11 @@ pub fn file_from_run(run: &PlanId, title: &str, body: &str) -> Result<RequestId,
         {
             return Ok(same.id.clone());
         }
-        if filed.len() >= MOST_FILED {
+        let name = k.city(&project).map(|c| c.name.clone()).unwrap_or_default();
+        if filed.len() >= most {
             return Err(format!(
-                "{} has already filed {MOST_FILED} requests about the factory, the most one \
-                 work order may. Put anything else in your report.",
+                "{} has already filed {most} requests on {name}, the most one work order may. \
+                 Put anything else in your report.",
                 item.id
             ));
         }
@@ -443,7 +557,6 @@ pub fn file_from_run(run: &PlanId, title: &str, body: &str) -> Result<RequestId,
         } else {
             Trust::Trusted
         };
-        let name = k.city(&project).map(|c| c.name.clone()).unwrap_or_default();
         let request = receive_locked(
             &mut k,
             Arrival {
@@ -510,10 +623,10 @@ fn running_since() -> Option<Timestamp> {
     *SINCE.get_or_init(Timestamp::now)
 }
 
-/// Whether `item` is work a new request might repeat: open work, or -- for a
-/// request about the factory -- a fix that shipped but is not running yet, or
-/// work the user scrapped. Agents keep hitting a problem he has turned down,
-/// and each would otherwise start it again.
+/// Whether `item` is work a new request might repeat: open work, or -- for one an
+/// agent filed -- a fix that shipped after `since`, or work the user scrapped.
+/// Agents keep hitting a problem he has turned down, and each would otherwise
+/// start it again.
 ///
 /// Never the request's own order: restarting a request scraps that one.
 fn may_be_repeated(item: &WorkItem, request: &Request, since: Option<Timestamp>) -> bool {
@@ -530,8 +643,8 @@ fn may_be_repeated(item: &WorkItem, request: &Request, since: Option<Timestamp>)
             })
 }
 
-/// The same for an `earlier` request: one still open, or -- for a request about
-/// the factory -- one the user declined.
+/// The same for an `earlier` request: one still open, or -- for a request an
+/// agent filed -- one the user declined.
 fn request_may_be_repeated(earlier: &Request, request: &Request) -> bool {
     earlier.state.is_open()
         || (request.kind == SourceKind::AgentReport
@@ -1416,6 +1529,17 @@ async fn assess_request(id: &RequestId) -> Result<(TriageReport, Decision), Stri
         let city = k
             .city(&request.project)
             .ok_or("Its project is no longer in this factory.")?;
+        // Only the factory runs an old build after a fix ships. In any other
+        // project, meeting the problem again means it is not fixed.
+        let about_own_project = k
+            .items
+            .iter()
+            .any(|i| Some(&i.id) == request.filed_by.as_ref() && i.project == request.project);
+        let since = if about_own_project {
+            None
+        } else {
+            running_since()
+        };
         let candidates: Vec<(String, String)> = k
             .requests
             .iter()
@@ -1430,10 +1554,7 @@ async fn assess_request(id: &RequestId) -> Result<(TriageReport, Decision), Stri
             .chain(
                 k.items
                     .iter()
-                    .filter(|i| {
-                        i.project == request.project
-                            && may_be_repeated(i, &request, running_since())
-                    })
+                    .filter(|i| i.project == request.project && may_be_repeated(i, &request, since))
                     .map(|i| (i.id.to_string(), i.title.clone())),
             )
             // The user has said it is not these.

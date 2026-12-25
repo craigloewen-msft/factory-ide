@@ -2935,3 +2935,317 @@ async fn only_an_order_on_another_project_may_file_about_the_factory() {
         );
     }
 }
+
+// ---------------------------------- requests about the agent's own project --
+
+/// An agent asked to file the bugs it finds has a way to put each one straight
+/// into intake, on the project it is working on. No source reads that project,
+/// so a bug it filed on GitHub instead would never arrive.
+#[tokio::test]
+async fn an_agent_files_the_bugs_it_finds_on_its_own_project() {
+    use crate::tools::{invoke, Permissions, Sandbox};
+    let _gate = GLOBAL_KINGDOM.lock().await;
+    let _floor = floor_with_the_factory();
+    let (order, run) = with_a_run("c1", |_| ());
+    let shop = Sandbox::new(factory_core::Workspace::in_place("/tmp"))
+        .for_plan(run)
+        .under(Permissions::Full);
+    let bugs = [
+        "cargo test runs no tests",
+        "Runs with piped stdin can hang",
+        "The copy command installs the wrong library",
+        "--rebuild reuses cached layers",
+    ];
+    for title in bugs {
+        let outcome = invoke(
+            "file_request",
+            serde_json::json!({
+                "title": title, "what_happened": "a", "needed": "b", "evidence": "c",
+            }),
+            &shop,
+        )
+        .await;
+        assert!(
+            matches!(outcome, factory_core::ToolOutcome::Done { .. }),
+            "{title:?} was not filed: {outcome:?}"
+        );
+    }
+
+    let filed = requests();
+    assert_eq!(
+        filed.iter().map(|r| r.title.as_str()).collect::<Vec<_>>(),
+        bugs
+    );
+    for r in &filed {
+        assert_eq!(r.project, CityId::new("c1"), "{r:#?}");
+        assert_eq!(r.filed_by.as_ref(), Some(&order), "{r:#?}");
+    }
+}
+
+/// The whole path: what an agent files is triaged and becomes a work order on
+/// the same project, and that order's agent is not offered the tool.
+#[tokio::test]
+async fn a_bug_an_agent_files_becomes_work_on_the_same_project() {
+    let _gate = GLOBAL_KINGDOM.lock().await;
+    let _floor = floor_with_the_factory();
+    let order = engine::create(
+        &CityId::new("c1"),
+        "Test it and file what you find [[scenario:file-request]]",
+        line(),
+    )
+    .unwrap()
+    .id;
+    let order = until(&order, "QC", |i| matches!(i.state, ItemState::Waiting(_))).await;
+    let all = requests();
+    assert_eq!(all.len(), 1, "{all:#?}");
+    let filed = settled(&all[0].id).await;
+    assert_eq!(filed.project, order.project);
+    assert_eq!(filed.filed_by.as_ref(), Some(&order.id));
+    let RequestState::Dispatched { item } = &filed.state else {
+        panic!("a clear, small request from trusted work starts by itself: {filed:#?}");
+    };
+    assert!(order
+        .trail
+        .iter()
+        .any(|t| t.note.contains(filed.id.as_str())));
+
+    let next = until(item, "QC", |i| matches!(i.state, ItemState::Waiting(_))).await;
+    let told = |run: &Option<factory_core::PlanId>| {
+        let run = run.as_ref().unwrap();
+        lock().unwrap().plan(run).unwrap().turns().any(|t| {
+            matches!(t,
+                factory_core::Turn::Message(m) if m.body.contains("file each with file_request"))
+        })
+    };
+    assert!(told(&order.run), "the stage says the tool is there");
+    assert!(!told(&next.run), "filed work does not file more");
+    assert_eq!(intake::own_project_for(&next.run.clone().unwrap()), None);
+    finish(&order.id).await;
+    finish(item).await;
+}
+
+/// Its own limit, apart from the one on requests about the factory.
+#[tokio::test]
+async fn an_order_files_up_to_ten_requests_on_its_own_project() {
+    let _gate = GLOBAL_KINGDOM.lock().await;
+    let _floor = floor_with_the_factory();
+    let (_, run) = with_a_run("c1", |_| ());
+    let file = |title: &str| intake::file_on_own_project(&run, title, "It fails.");
+    for n in 0..3 {
+        intake::file_from_run(&run, &format!("Tool {n} is broken"), "It fails.").unwrap();
+    }
+    let first = file("Bug 0").unwrap();
+    for n in 1..10 {
+        file(&format!("Bug {n}")).unwrap();
+    }
+    assert!(file("Bug 10").unwrap_err().contains("already filed"));
+    assert_eq!(file("bug 0"), Ok(first), "a repeat is not an eleventh");
+    assert_eq!(requests().len(), 13);
+}
+
+/// Offered to any order's own run, the factory's project included, but not to
+/// a conversation or to an order an agent filed.
+#[tokio::test]
+async fn only_an_order_the_user_or_a_source_opened_files_on_its_own_project() {
+    use crate::tools::{file_request::NAME, invoke, Permissions, Sandbox};
+    let _gate = GLOBAL_KINGDOM.lock().await;
+    let _floor = floor_with_the_factory();
+    let (_, inside) = with_a_run("c2", |_| ());
+    assert_eq!(intake::own_project_for(&inside), Some(CityId::new("c2")));
+
+    let filed = intake::file_on_own_project(&inside, "A bug", "It fails.").unwrap();
+    let typed = intake::order(&CityId::new("c1"), "Fix it").unwrap().id;
+    let (_, chained) = with_a_run("c2", |i| i.from_request = Some(filed));
+    let (_, ordered) = with_a_run("c1", |i| i.from_request = Some(typed));
+    assert_eq!(intake::own_project_for(&ordered), Some(CityId::new("c1")));
+    let conversation = factory_core::PlanId::new("conversation");
+    {
+        let mut k = lock().unwrap();
+        let mut plan = k.plan(&inside).cloned().unwrap();
+        plan.id = conversation.clone();
+        plan.managed_by = None;
+        k.plans.push(plan);
+    }
+    let before = requests().len();
+    for other in [&chained, &conversation] {
+        let outcome = invoke(
+            NAME,
+            serde_json::json!({
+                "title": "t", "what_happened": "a", "needed": "b", "evidence": "c",
+            }),
+            &Sandbox::new(factory_core::Workspace::in_place("/tmp"))
+                .for_plan(other.clone())
+                .under(Permissions::Full),
+        )
+        .await;
+        assert!(
+            matches!(outcome, factory_core::ToolOutcome::Refused { .. }),
+            "{outcome:?}"
+        );
+    }
+    assert_eq!(requests().len(), before);
+}
+
+#[tokio::test]
+async fn a_bug_filed_from_a_strangers_text_waits_for_the_user() {
+    let _gate = GLOBAL_KINGDOM.lock().await;
+    let _floor = floor_with_the_factory();
+    let (_, run) = with_a_run("c1", |i| {
+        i.external = Some(factory_core::External {
+            key: "issue:acme/testburg#7".into(),
+            number: 7,
+            url: "u".into(),
+        })
+    });
+    let id = intake::file_on_own_project(&run, "Search is broken", "It fails.").unwrap();
+    intake::triage(&id).await;
+    let r = intake::request(&id).unwrap();
+    assert!(
+        matches!(&r.state, RequestState::NeedsYou { why } if why.contains("untrusted")),
+        "{r:#?}"
+    );
+}
+
+/// Unlike the factory, a project does not run an old build after a fix ships:
+/// meeting the bug again means it is back. What the user turned down stays so.
+#[tokio::test]
+async fn a_bug_back_after_its_fix_shipped_is_new_but_a_scrapped_one_is_a_repeat() {
+    let _gate = GLOBAL_KINGDOM.lock().await;
+    let _floor = floor_with_the_factory();
+    engine::tick();
+    let settle = |title: &str, state: ItemState| {
+        let id = engine::create(&CityId::new("c1"), title, line())
+            .unwrap()
+            .id;
+        engine::amend(&id, |i| {
+            let mut next = i.clone();
+            next.state = state;
+            next.finished_at = factory_core::Timestamp::now();
+            Some(next)
+        })
+        .unwrap();
+        id
+    };
+    settle(
+        "Ports are broken",
+        ItemState::Shipped {
+            commit: "abc".into(),
+            into: "main".into(),
+        },
+    );
+    let scrapped = settle(
+        "Search is broken",
+        ItemState::Scrapped {
+            reason: "Not a bug.".into(),
+        },
+    );
+    let (_, run) = with_a_run("c1", |_| ());
+    for (title, want) in [
+        ("Ports are broken", RequestState::Ready),
+        (
+            "Search is broken",
+            RequestState::Duplicate {
+                of: scrapped.to_string(),
+            },
+        ),
+    ] {
+        let id = intake::file_on_own_project(&run, title, "It fails.").unwrap();
+        intake::triage(&id).await;
+        assert_eq!(intake::request(&id).unwrap().state, want, "{title}");
+    }
+}
+
+// ------------------------------------------- projects no source reads --
+
+/// A project whose issues no source reads is named, and one press takes them
+/// in without disturbing the rest of the file.
+#[tokio::test]
+async fn a_project_no_source_reads_is_listed_until_its_issues_are_taken_in() {
+    let _gate = GLOBAL_KINGDOM.lock().await;
+    let floor = floor();
+    let _gh = FakeGh::install(floor._dir.path());
+    std::fs::write(
+        floor._dir.path().join("issues.json"),
+        serde_json::json!([issue(4, "No tests run", "It passes anyway.")]).to_string(),
+    )
+    .unwrap();
+    git(
+        &floor.project,
+        &[
+            "remote",
+            "add",
+            "origin",
+            "git@github.com:acme/testburg.git",
+        ],
+    );
+    let c1 = CityId::new("c1");
+    sources(&floor, "# mine, keep it\nmost_open = 7\n");
+    intake::poll().await.unwrap();
+    assert!(requests().is_empty(), "nothing reads the project");
+    let listed = intake::uncovered().await;
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].id, c1);
+    assert_eq!(listed[0].repository, Ok("acme/testburg".into()));
+
+    intake::take_in_issues(&c1).await.unwrap();
+    intake::take_in_issues(&c1).await.unwrap();
+    let text = std::fs::read_to_string(intake::sources_path()).unwrap();
+    assert!(text.contains("# mine, keep it\nmost_open = 7\n"), "{text}");
+    assert_eq!(text.matches("[[source]]").count(), 1, "{text}");
+    assert!(intake::uncovered().await.is_empty());
+    intake::poll().await.unwrap();
+    assert_eq!(requests().len(), 1);
+    assert_eq!(requests()[0].title, "No tests run");
+    assert_eq!(requests()[0].trust, factory_core::Trust::Untrusted);
+
+    // Switched off is the user's decision, not an oversight.
+    sources(
+        &floor,
+        "[[source]]\nname = \"i\"\nkind = \"github-issues\"\nprojects = [\"testburg\"]\n\
+         enabled = false\n",
+    );
+    assert!(intake::uncovered().await.is_empty());
+}
+
+#[tokio::test]
+async fn taking_in_issues_keeps_the_default_and_never_overwrites_a_broken_file() {
+    let _gate = GLOBAL_KINGDOM.lock().await;
+    let floor = floor();
+    let _gh = FakeGh::install(floor._dir.path());
+    let c1 = CityId::new("c1");
+    // A name TOML must quote.
+    lock().unwrap().cities[0].name = "test \"burg\"".into();
+    let file = intake::sources_path();
+    let _ = std::fs::remove_file(&file);
+    let before = intake::sources().unwrap().sources;
+    intake::take_in_issues(&c1).await.unwrap();
+    let after = intake::sources().unwrap().sources;
+    assert_eq!(after[..1], before[..], "pull requests still arrive");
+    assert_eq!(after.len(), 2);
+    assert_eq!(after[1].projects, ["test \"burg\""]);
+
+    std::fs::write(&file, "[[source\n").unwrap();
+    assert!(intake::take_in_issues(&c1)
+        .await
+        .unwrap_err()
+        .contains("not changed"));
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "[[source\n");
+}
+
+/// `gh` failing is only worth telling the user about on a GitHub project.
+#[tokio::test]
+async fn a_project_that_is_not_on_github_is_not_listed() {
+    let _gate = GLOBAL_KINGDOM.lock().await;
+    let floor = floor();
+    let _gh = FakeGh::install(floor._dir.path());
+    sources(&floor, "");
+    std::fs::write(floor._dir.path().join("gh"), "#!/bin/sh\nexit 1\n").unwrap();
+    assert!(intake::uncovered().await.is_empty());
+    git(
+        &floor.project,
+        &["remote", "add", "origin", "https://github.com/acme/t.git"],
+    );
+    let listed = intake::uncovered().await;
+    assert_eq!(listed.len(), 1);
+    assert!(listed[0].repository.is_err());
+}

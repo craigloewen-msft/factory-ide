@@ -1244,6 +1244,11 @@ async fn git_remotes(cwd: &Path) -> String {
         .unwrap_or_default()
 }
 
+/// Whether any of a project's remotes is on GitHub.
+pub(crate) async fn names_github(cwd: &Path) -> bool {
+    git_remotes(cwd).await.contains("github.")
+}
+
 /// Which git remote points at `repository` (`owner/name`), read from
 /// `git remote -v`.
 ///

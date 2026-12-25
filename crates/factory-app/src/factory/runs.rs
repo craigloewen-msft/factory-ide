@@ -397,6 +397,7 @@ pub async fn run_stage(id: &WorkItemId, stage: usize, attempt: u32) -> Result<()
         std::fs::read_to_string(root.join(factory_core::charter::CHARTER_FILE)).ok()
     });
     let may_file = super::intake::factory_project_for(&run).is_some();
+    let may_file_here = super::intake::own_project_for(&run).is_some();
     let (brief, workspace, city_name, choice) = {
         let mut kingdom = lock().map_err(|e| e.to_string())?;
         let plan = kingdom
@@ -413,6 +414,13 @@ pub async fn run_stage(id: &WorkItemId, stage: usize, attempt: u32) -> Result<()
             .iter()
             .any(|e| matches!(e, Entry::Message(m) if m.speaker == Speaker::User));
         let mut prompt = stage_prompt(&item, stage, attempt, charter.as_deref(), request_told);
+        if may_file_here {
+            prompt.push_str(
+                "\n\nIf the request asks for bugs or follow-up work in this project to be filed, \
+                 file each with file_request, not as a GitHub issue, unless it asks for GitHub. \
+                 Do not file what it did not ask for.",
+            );
+        }
         if may_file {
             prompt.push_str(
                 "\n\nIf the factory itself gets in your way -- a fault or a missing feature in \

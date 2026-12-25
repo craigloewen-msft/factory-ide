@@ -88,6 +88,8 @@ the factory adds):
 | the charter | `.factory/charter.md`, `charter.rs` |
 | a proving ground (fixture) | `FixtureSpec`, `fixtures.rs` |
 | a request filed by a project, about the factory | `SourceKind::AgentReport`, `file_factory_request`, `intake::file_from_run` |
+| a request an agent filed on its own project | `SourceKind::AgentReport`, `file_request`, `intake::file_on_own_project` |
+| a project not taken in | `UncoveredProject`, `intake::uncovered` |
 | a language | `Language` |
 
 The crates are `factory-*` as of 1.0 (DEV-PLAN M0.7). `Kingdom` and `City` are

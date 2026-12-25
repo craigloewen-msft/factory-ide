@@ -4,7 +4,7 @@
 //! server gets the body. The bodies are thin -- each hands one request to the
 //! engine (`factory::engine`), which owns every change to an item.
 
-use factory_core::{IntakeOverview, Pipeline, Request, Verdict, WorkItem};
+use factory_core::{IntakeOverview, Pipeline, Request, UncoveredProject, Verdict, WorkItem};
 use leptos::prelude::*;
 
 #[cfg(feature = "ssr")]
@@ -552,6 +552,20 @@ pub async fn set_intake_on(on: bool) -> Result<(), ServerFnError> {
 #[server(PollSources, "/api")]
 pub async fn poll_sources() -> Result<usize, ServerFnError> {
     crate::factory::intake::poll().await.map_err(fail)
+}
+
+/// The projects on GitHub whose issues no source reads.
+#[server(UncoveredProjects, "/api")]
+pub async fn uncovered_projects() -> Result<Vec<UncoveredProject>, ServerFnError> {
+    Ok(crate::factory::intake::uncovered().await)
+}
+
+/// Adds a source for a project's GitHub issues to `sources.toml`.
+#[server(TakeInIssues, "/api")]
+pub async fn take_in_issues(project: String) -> Result<(), ServerFnError> {
+    crate::factory::intake::take_in_issues(&factory_core::CityId::new(project))
+        .await
+        .map_err(fail)
 }
 
 /// An order for triage to route: the user's words, no line chosen.

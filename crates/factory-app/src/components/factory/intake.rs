@@ -10,6 +10,7 @@ use crate::app::KingdomState;
 use factory_core::intake::Estimate;
 use factory_core::{
     IntakeOverview, Request, RequestId, RequestState, Risk, Size, SourceKind, Trust,
+    UncoveredProject,
 };
 use leptos::prelude::*;
 use leptos_router::hooks::{use_navigate, use_query_map};
@@ -538,7 +539,7 @@ fn SourcesLink(overview: IntakeOverview) -> impl IntoView {
 pub fn IntakeSourcesPage() -> impl IntoView {
     let overview = LocalResource::new(|| async { crate::factory_api::intake_status().await });
     view! {
-        <div class="page">
+        <div class="factory-page intake">
             <div class="page-head">
                 <div>
                     <h1>"Intake sources"</h1>
@@ -551,7 +552,69 @@ pub fn IntakeSourcesPage() -> impl IntoView {
                     Err(e) => view! { <div class="callout red small">{e.to_string()}</div> }.into_any(),
                 })}
             </Suspense>
+            <NotTakenIn added=Callback::new(move |()| overview.refetch())/>
         </div>
+    }
+}
+
+/// Projects on GitHub whose issues no source reads, each with a button that adds
+/// one. Nothing while there are none. `added` runs after each.
+#[component]
+fn NotTakenIn(added: Callback<()>) -> impl IntoView {
+    let projects = LocalResource::new(|| async { crate::factory_api::uncovered_projects().await });
+    let refused = RwSignal::new(None::<String>);
+    let take = Action::new(move |id: &String| {
+        let id = id.clone();
+        async move {
+            let done = crate::factory_api::take_in_issues(id).await;
+            refused.set(done.as_ref().err().map(ToString::to_string));
+            if done.is_ok() {
+                projects.refetch();
+                added.run(());
+            }
+        }
+    });
+    let row = move |p: UncoveredProject| {
+        let id = p.id.to_string();
+        let action = match p.repository {
+            Ok(repository) => view! {
+                <td class="mono">{repository}</td>
+                <td>
+                    <button
+                        class="btn"
+                        disabled=move || take.pending().get()
+                        on:click=move |_| { take.dispatch(id.clone()); }
+                    >
+                        "Take in issues"
+                    </button>
+                </td>
+            }
+            .into_any(),
+            Err(why) => view! { <td class="no" colspan="2">{why}</td> }.into_any(),
+        };
+        view! { <tr><td><b>{p.name}</b></td>{action}</tr> }
+    };
+    view! {
+        <Suspense>
+            {move || projects.get().map(|found| match found {
+                Ok(found) if found.is_empty() => ().into_any(),
+                Ok(found) => view! {
+                    <section class="not-taken-in">
+                        <h2>"Not taken in"</h2>
+                        <p class="muted small">
+                            "Issues filed on these projects never reach intake, because no source \
+                             reads them."
+                        </p>
+                        <table class="t">
+                            <tbody>{found.into_iter().map(row).collect_view()}</tbody>
+                        </table>
+                    </section>
+                }
+                .into_any(),
+                Err(e) => view! { <div class="callout red small">{e.to_string()}</div> }.into_any(),
+            })}
+        </Suspense>
+        {move || refused.get().map(|e| view! { <div class="callout red small">{e}</div> })}
     }
 }
 

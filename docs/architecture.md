@@ -123,8 +123,10 @@ crates/
       intake.rs     Requests: sources from ~/.factory/sources.toml polled
                     through gh, a one-shot triage call per request, and
                     dispatch onto a line (or "needs you"). Also what an
-                    agent on another project files about the factory
-                    (file_from_run), on the floor's factory checkout
+                    agent files: about its own project
+                    (file_on_own_project), or from another project about the
+                    factory (file_from_run), on the floor's factory checkout.
+                    And the GitHub projects no source reads (uncovered)
     factory_api.rs  The work-item, intake, remedy and plant server fns the
                     factory screens use                  (both targets)
     events.rs       Publishing a plan's changes to its watchers, and a digest
@@ -175,6 +177,8 @@ crates/
                     bash, tmux, patch, browser, profile, propose_plan,
                     submit_review (a review's findings, ending the turn as
                     propose_plan does), spawn_agents, ask_user_question,
+                    file_request (a bug in the project being worked on, into
+                    intake; not for an order an agent filed),
                     file_factory_request (a problem with the factory itself;
                     only for a work order's run on another project, when the
                     factory's source is on the floor)

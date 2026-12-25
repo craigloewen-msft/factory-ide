@@ -51,3 +51,5 @@
 .intake table.t tr.request-detail-row { cursor: default; }
 .intake table.t tr.request-detail-row > td { background: var(--panel-2); padding: 0 12px 12px; }
 .intake tr.request-detail-row .card { margin: 0; }
+.not-taken-in { margin-top: 20px; }
+.not-taken-in table.t { max-width: 720px; }

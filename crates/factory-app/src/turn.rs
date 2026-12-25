@@ -253,7 +253,12 @@ pub(crate) async fn converse(
         // it hands them back with `submit_review` and then reports.
         let may_file =
             managed.is_some() && crate::factory::intake::factory_project_for(&plan_id).is_some();
+        let may_file_here =
+            managed.is_some() && crate::factory::intake::own_project_for(&plan_id).is_some();
         tools.retain(|t| {
+            if t.name == crate::tools::file_request::NAME {
+                return may_file_here;
+            }
             if t.name == crate::tools::file_factory_request::NAME {
                 return may_file;
             }

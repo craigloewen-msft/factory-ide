@@ -63,8 +63,9 @@ pub enum SourceKind {
     ReviewRequests,
     /// Every open pull request, whoever's review it asks for, through `gh`.
     PullRequests,
-    /// Filed by an agent working on another project, about the factory
-    /// itself, with the `file_factory_request` tool.
+    /// Filed by an agent during a work order: about the project it is working
+    /// on with the `file_request` tool, or about the factory itself with
+    /// `file_factory_request`.
     AgentReport,
 }
 
@@ -629,8 +630,7 @@ impl Request {
         }
         if let Some(item) = &self.filed_by {
             out.push_str(&format!(
-                "Filed by: the agent on {item}, which ran into it while working on another \
-                 project\n"
+                "Filed by: the agent on {item}, which ran into it during its own work\n"
             ));
         }
         if !self.labels.is_empty() {
@@ -680,6 +680,16 @@ pub struct IntakeOverview {
     /// Why that file could not be read, if it could not.
     pub trouble: Option<String>,
     pub sources: Vec<SourceCard>,
+}
+
+/// A project on GitHub whose issues no source reads.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UncoveredProject {
+    pub id: CityId,
+    pub name: String,
+    /// The repository `gh` would read -- for a fork, often the upstream -- or
+    /// why it could not say.
+    pub repository: Result<String, String>,
 }
 
 /// What intake does with a triaged request.

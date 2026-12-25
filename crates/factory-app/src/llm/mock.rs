@@ -16,7 +16,7 @@
 use super::{
     Act, Acts, Answer, Brief, Draft, Model, ModelError, Provider, ProviderCatalogue, Reply,
 };
-use crate::tools::file_factory_request;
+use crate::tools::{file_factory_request, file_request};
 use factory_core::{CredentialState, ModelChoice, ModelOption, Speaker, Turn};
 
 /// The namespaced id, which for a single-model provider is just its namespace.
@@ -704,6 +704,7 @@ impl MockModel {
 /// - `[[scenario:loop]]` -- makes the same call over and over, never reporting.
 /// - `[[scenario:factory-request]]` -- files a request about the factory first,
 ///   where the run is offered the tool.
+/// - `[[scenario:file-request]]` -- the same, about the project it works on.
 ///
 /// Otherwise Reproduce leaves `.factory-demo/<item>.repro.sh`, which fails
 /// until Build has written `.factory-demo/<item>.md`: red, then green.
@@ -817,6 +818,21 @@ fn managed_reply(brief: &Brief, prompt: &str) -> Reply {
                     "what_happened": "I waited on a background command and its handle was gone.",
                     "needed": "The handle should survive a restart, or the call should say why not.",
                     "evidence": "bash op=wait: no such handle",
+                }),
+            }]));
+        }
+        "file-request"
+            if brief.tools.iter().any(|t| t.name == file_request::NAME)
+                && !since.iter().any(|d| d.tool == file_request::NAME) =>
+        {
+            return Reply::Acts(Acts::plain(vec![Act {
+                id: "mock-file-request".to_string(),
+                tool: file_request::NAME.to_string(),
+                input: serde_json::json!({
+                    "title": "The test command runs no tests",
+                    "what_happened": "I ran the tests and none were found, yet it passed.",
+                    "needed": "It should run the tests, or fail when there are none.",
+                    "evidence": "test result: ok. 0 passed; 0 failed",
                 }),
             }]));
         }

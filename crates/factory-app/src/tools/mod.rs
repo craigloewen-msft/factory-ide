@@ -32,6 +32,7 @@ pub mod browser;
 pub mod browser_test;
 // A request about the factory itself. Offered only to a work order's run.
 pub mod file_factory_request;
+pub mod file_request;
 // Running a path-taking tool inside a sealed plan's own filesystem, so the
 // kernel confines it rather than a string comparison. See the module docs.
 pub mod inside;
@@ -237,13 +238,14 @@ pub fn all(permissions: Permissions) -> Vec<Box<dyn Tool>> {
         tools.push(Box::new(report_stage::ReportStage));
     }
 
-    // Filing a problem with the factory. It records a request and touches
-    // nothing in the project, so a review may too. Narrowed by `turn::converse`
+    // Filing a problem with the project, or with the factory. It records a
+    // request and touches no file, so a review may too. Narrowed by `turn::converse`
     // and refused by the call, both as above.
     if matches!(
         permissions,
         Permissions::Propose | Permissions::Review | Permissions::Full
     ) {
+        tools.push(Box::new(file_request::FileRequest));
         tools.push(Box::new(file_factory_request::FileFactoryRequest));
     }
 
