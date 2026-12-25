@@ -188,8 +188,9 @@ pub enum ItemState {
     /// At a gate, waiting for the user.
     Waiting(Gate),
     /// Stopped: something went wrong that needs a decision or a fix. Resumed
-    /// by the user, through one of [`crate::stop::remedies`], or once by the
-    /// factory when an investigation has shipped a fix.
+    /// by the user, through one of [`crate::stop::remedies`], or by the
+    /// factory: once when an investigation has shipped a fix, and a few times
+    /// when auto run finds the stage stuck.
     Stopped {
         why: String,
         #[serde(default)]
@@ -640,6 +641,8 @@ pub enum TrailKind {
     Guarded,
     /// The user applied a remedy to a stop.
     Remedied,
+    /// Auto run started a stuck stage again.
+    Restarted,
     /// It started waiting for other work to finish.
     Blocked,
     /// Nothing it waited for is outstanding any more.
@@ -680,6 +683,10 @@ pub struct WorkItem {
     /// Attempts made at the current stage.
     #[serde(default)]
     pub attempts: u32,
+    /// Times in a row auto run has started this stage again after it got stuck.
+    /// Nought again once the stage reports or the user acts on a stop.
+    #[serde(default)]
+    pub restarts: u32,
     /// Times review or a merge conflict at Ship has sent the item back to Build.
     #[serde(default)]
     pub repairs: u32,
@@ -889,6 +896,7 @@ impl WorkItem {
             stage: 0,
             state: ItemState::Queued,
             attempts: 0,
+            restarts: 0,
             repairs: 0,
             run: None,
             pending_effect: None,
@@ -936,6 +944,12 @@ impl WorkItem {
         let note = format!("Opened on the {} line.", item.line.name);
         item.log(at, TrailKind::Created, note);
         item
+    }
+
+    /// Whether it is running `attempt` at the agent stage `stage` now.
+    pub fn is_on_attempt(&self, stage: usize, attempt: u32) -> bool {
+        self.state == ItemState::Running
+            && self.pending_effect == Some(Effect::StartRun { stage, attempt })
     }
 
     /// Starts recording `run` as the command running now. One that was

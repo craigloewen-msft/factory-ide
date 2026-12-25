@@ -1,6 +1,7 @@
 //! The andon: every stopped item, why it stopped, and the ways out of it.
 //!
-//! A stop never retries on its own. The page shows what pulled the cord and
+//! A stop waits for the user, unless auto run is due to start its stage again
+//! (`stop::restart_due`). The page shows what pulled the cord and
 //! offers the remedies the stop allows (`stop::remedies`) as buttons; the ones
 //! that need words -- an answer, a note, a reason -- take them from the box
 //! above the buttons. The same bar is on an item's own page.
@@ -51,7 +52,12 @@ pub(crate) fn resolved_since(items: &[WorkItem], now: Timestamp) -> Vec<(WorkIte
     let mut out: Vec<(WorkItemId, TrailEntry)> = items
         .iter()
         .flat_map(|i| i.trail.iter().map(move |t| (i.id.clone(), t)))
-        .filter(|(_, t)| matches!(t.kind, TrailKind::Remedied | TrailKind::Resumed))
+        .filter(|(_, t)| {
+            matches!(
+                t.kind,
+                TrailKind::Remedied | TrailKind::Resumed | TrailKind::Restarted
+            )
+        })
         .filter(|(_, t)| t.at.is_some_and(|at| at.0 >= now.0 - DAY_MS))
         .map(|(id, t)| (id, t.clone()))
         .collect();
@@ -160,7 +166,7 @@ pub fn AndonPage() -> impl IntoView {
                     <p>
                         "Everything that stopped -- pulled by an agent, a check, a guard, the \
                          plant or a budget. Each says what happened and offers the ways out. \
-                         A stop never retries on its own."
+                         A stop waits for you, except that auto run starts a stuck stage again."
                     </p>
                 </div>
                 <Show when=move || stopped.with(|s| !s.is_empty())>
@@ -261,6 +267,7 @@ fn StopCard(item: WorkItem, now: Memo<Option<Timestamp>>) -> impl IntoView {
             </div>
             <ul class="trail-tail tiny">{tail}</ul>
             <Investigation item=live/>
+            <Restarts item=live/>
             <RemedyBar item=live/>
         </div>
     }
@@ -310,7 +317,7 @@ fn investigation_of(
     // One investigation per kind of stop, so this may be a later stop. The
     // same words mean the same stop only if they name a cause; failing that,
     // it is the one the request was filed after.
-    let stopped = stopped_at(item);
+    let stopped = factory_core::stop::stuck_since(item);
     let before_this = |at: Option<Timestamp>| at.zip(stopped).is_some_and(|(at, s)| at < s);
     let filed_before = before_this(request.received_at);
     let same_cause = stop.why == *why && kind.names_a_cause(why);
@@ -419,6 +426,45 @@ pub(crate) fn Investigation(item: Memo<Option<WorkItem>>) -> impl IntoView {
                 </p>
             }
         })
+    }
+}
+
+/// What auto run will do about `item`'s stop, or has done, if it is one auto
+/// run restarts. `now` is unknown until the browser's clock is read.
+fn restarts_say(item: &WorkItem, now: Option<Timestamp>) -> Option<String> {
+    let most = factory_core::stop::RESTART_AFTER_MINUTES.len();
+    if let Some(due) = factory_core::stop::restart_due(item) {
+        let minutes = (due.0 - now?.0 + 59_999).div_euclid(60_000);
+        let when = match minutes {
+            ..=0 => "now".to_string(),
+            1 => "within a minute".to_string(),
+            n => format!("in {n} minutes"),
+        };
+        return Some(format!(
+            "Auto run starts this stage again {when} (restart {} of {most}). You can act sooner.",
+            item.restarts + 1
+        ));
+    }
+    let spent = item.auto_run
+        && item.restarts as usize >= most
+        && item.stop_kind()?.is_restarted_by_auto_run();
+    spent.then(|| format!("Auto run started this stage again {most} times. It waits for you now."))
+}
+
+/// Says when auto run starts a stuck stage again, while its project is on it.
+#[component]
+pub(crate) fn Restarts(item: Memo<Option<WorkItem>>) -> impl IntoView {
+    let now = rail_clock();
+    let projects = LocalResource::new(crate::factory_api::auto_run_projects);
+    move || {
+        let on = projects.get()?.ok()?.projects;
+        item.with(|i| {
+            let i = i.as_ref()?;
+            on.iter()
+                .any(|p| p.on && p.id == i.project)
+                .then(|| restarts_say(i, now.get()))?
+        })
+        .map(|says| view! { <p class="investigation small">{says}</p> })
     }
 }
 
@@ -634,6 +680,10 @@ mod tests {
         assert!(earlier(&again, &own));
         again.trail = vec![stop(4, looped)];
         assert!(!earlier(&again, &own), "filed for this very stop");
+        again.trail.push(stop(9, looped));
+        assert!(earlier(&again, &own));
+        again.restarts = 1;
+        assert!(!earlier(&again, &own), "auto run only tried it again");
 
         // A fix shipped, and the same thing stopped the order after it.
         let mut fixed = make(
@@ -669,6 +719,35 @@ mod tests {
         let mut round = joined;
         round[0].state = RequestState::Duplicate { of: "RQ-2".into() };
         assert_eq!(of(&round, &[], true), None, "a loop in the record ends");
+    }
+
+    #[test]
+    fn a_stuck_stage_says_when_auto_run_starts_it_again() {
+        let looped = StopKind::LoopDetected;
+        let mut item = WorkItem::new(
+            WorkItemId::new("WO-1"),
+            CityId::new("c"),
+            "x",
+            Pipeline::bug_fix(),
+            None,
+        );
+        item.state = ItemState::Stopped {
+            why: "bang".into(),
+            kind: looped,
+        };
+        item.stage = 1;
+        item.auto_run = true;
+        item.trail = vec![stop(0, looped)];
+        let says = |i: &WorkItem, now| restarts_say(i, Some(Timestamp(now))).unwrap_or_default();
+        assert_eq!(restarts_say(&item, None), None);
+        assert!(says(&item, 1_000).contains("within a minute (restart 1 of 3)"));
+        assert!(says(&item, 60_000).contains("again now"));
+        item.restarts = 1;
+        assert!(says(&item, 1_000).contains("in 5 minutes (restart 2 of 3)"));
+        item.restarts = 3;
+        assert!(says(&item, 0).contains("It waits for you now."));
+        item.auto_run = false;
+        assert_eq!(says(&item, 0), "");
     }
 
     #[test]

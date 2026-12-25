@@ -22,7 +22,7 @@ use factory_core::flow::{self, Event};
 use factory_core::work::SlotKind;
 use factory_core::{
     stop, CityId, Effect, Entry, ItemState, PlanId, PlanStatus, Speaker, StageKind, StageReport,
-    StopKind, Timestamp, WorkItem, WorkItemId,
+    StopKind, Timestamp, TrailKind, WorkItem, WorkItemId,
 };
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -260,6 +260,7 @@ pub fn tick() {
     if held {
         return;
     }
+    restart_stuck();
     super::watch::tick();
     let (root, mut items): (String, Vec<WorkItem>) = match lock() {
         Ok(k) => (k.root.clone(), k.items.clone()),
@@ -345,7 +346,14 @@ fn watchdog() {
         let Some(plan) = item.run.as_ref().and_then(|r| k.plan(r)) else {
             continue;
         };
-        // This stage's calls only: everything since the factory last spoke.
+        // This attempt's calls only: everything since the factory last spoke,
+        // and since the attempt was dispatched. One just dispatched has not
+        // been told its stage yet, so the last calls are another attempt's.
+        let dispatched = item
+            .trail
+            .iter()
+            .rfind(|t| t.kind == TrailKind::Dispatched)
+            .and_then(|t| t.at);
         let start = plan
             .transcript
             .iter()
@@ -354,7 +362,7 @@ fn watchdog() {
         let calls: Vec<(&str, &serde_json::Value)> = plan.transcript[start..]
             .iter()
             .filter_map(|e| match e {
-                Entry::Tool(c) => Some((c.tool.as_str(), &c.input)),
+                Entry::Tool(c) if c.at >= dispatched => Some((c.tool.as_str(), &c.input)),
                 _ => None,
             })
             .collect();
@@ -374,6 +382,27 @@ fn watchdog() {
     drop(k);
     for (id, why, kind) in stops {
         let _ = apply(&id, Event::Stop { why, kind });
+    }
+}
+
+/// Starts again each stuck stage that auto run is due to.
+fn restart_stuck() {
+    let (root, due) = {
+        let Ok(k) = lock() else { return };
+        let Some(now) = Timestamp::now() else { return };
+        let due: Vec<(WorkItemId, CityId)> = k
+            .items
+            .iter()
+            .filter(|i| stop::restart_due(i).is_some_and(|at| at <= now))
+            .map(|i| (i.id.clone(), i.project.clone()))
+            .collect();
+        (std::path::PathBuf::from(&k.root), due)
+    };
+    for (id, project) in due {
+        if on_auto_run(&root, &project) {
+            // Refused is ordinary: the user got to it first.
+            let _ = apply(&id, Event::AutoRestarted);
+        }
     }
 }
 

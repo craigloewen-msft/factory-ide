@@ -21,7 +21,7 @@
 > run as the reason. Work tied to a pull request still stops. Since WO-383 it
 > approves the fix an investigation of a stop proposes (§7) too, but never the
 > design of a report filed by work that read a stranger's text: he approves that
-> himself.
+> himself. Since WO-396 it also starts a stuck stage again (§7).
 
 ## 1. The pivot in one paragraph
 
@@ -321,10 +321,18 @@ diagnosis, and **one-click remedies** specific to its kind:
 | `Conflict` | Let the integrator retry · take over |
 | `MainRed` | Holds every Ship on the project until green; the integrator bisects |
 
+**Auto run restarts a stuck stage.** A `LoopDetected` or `NoReport` stop of an
+order on auto run is started again 1, 5 and then 15 minutes after each stop in a
+row. After the third restart it waits for the user. A report from the stage, or
+the user acting on the stop, starts the count again. So does a fix for what
+stopped it, which it is still tried again for. Every other kind of stop waits at
+once.
+
 **A stop is investigated.** When an item stops on a problem, the factory files a
-request to find out what is behind it, and the stopped item goes on waiting.
-The request takes the `investigate` line: the bug-fix stages, with a Design that
-first decides whether there is a problem at all. It files a `Finding`:
+request to find out what is behind it, whether or not auto run restarts the
+item. The request takes the `investigate` line: the bug-fix stages, with a
+Design that first decides whether there is a problem at all. It files a
+`Finding`:
 
 - `fix`: a real problem this project can fix. The proposal waits for the user
   or auto run, then runs like any bug fix. Once it has shipped, the stopped item

@@ -234,6 +234,9 @@ pub fn stage_prompt(
     if let Some(note) = &item.rework {
         out.push_str(&format!("\n\nThis was sent back to you:\n{note}"));
     }
+    if let Some(note) = factory_core::stop::restart_brief(item) {
+        out.push_str(&format!("\n\n{note}"));
+    }
     out.push_str(&super::dependencies::brief(item));
     if s.kind == factory_core::StageKind::Reproduce && !item.waives(factory_core::stop::WAIVE_REPRO)
     {
@@ -412,8 +415,17 @@ pub async fn run_stage(id: &WorkItemId, stage: usize, attempt: u32) -> Result<()
     let own_project = super::intake::own_project_for(&run);
     let may_file_here = own_project.is_some();
     let on_the_factory = own_project.is_some_and(|p| super::intake::is_the_factory(&p));
-    let (brief, workspace, city_name, choice) = {
+    let (halt, brief, workspace, city_name, choice) = {
         let mut kingdom = lock().map_err(|e| e.to_string())?;
+        // Stopped or scrapped while the stage was starting. The turn is
+        // registered under this same lock, so a stop either shows here or
+        // finds a turn to halt.
+        if !kingdom
+            .item(id)
+            .is_some_and(|i| i.is_on_attempt(stage, attempt))
+        {
+            return Ok(());
+        }
         let plan = kingdom
             .plan(&run)
             .cloned()
@@ -465,6 +477,7 @@ pub async fn run_stage(id: &WorkItemId, stage: usize, attempt: u32) -> Result<()
             p.say(Speaker::User, prompt);
         });
         (
+            crate::turns::begin(&run),
             brief,
             plan.workspace.clone(),
             city.name,
@@ -481,6 +494,7 @@ pub async fn run_stage(id: &WorkItemId, stage: usize, attempt: u32) -> Result<()
         async move {
             crate::turn::converse(
                 run,
+                halt,
                 brief,
                 workspace,
                 city_name,

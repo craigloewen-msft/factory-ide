@@ -166,6 +166,13 @@ impl StopKind {
         }
     }
 
+    /// Whether auto run starts the stage again after a stop of this kind: the
+    /// agent got stuck, and a fresh attempt may not. Every other kind says
+    /// something the same attempt would only run into again.
+    pub fn is_restarted_by_auto_run(&self) -> bool {
+        matches!(self, StopKind::NoReport | StopKind::LoopDetected)
+    }
+
     /// Whether the cause is likelier in the factory than in the project the
     /// item works on, so its investigation belongs on the factory's own.
     pub fn is_about_the_factory(&self) -> bool {
@@ -421,6 +428,60 @@ pub fn remedies(item: &WorkItem) -> Vec<RemedyOption> {
     out
 }
 
+/// How long after each stop in a row auto run starts the stage again, in
+/// minutes. The waits grow to give an outage time to pass; once they are
+/// spent, the item waits for the user.
+pub const RESTART_AFTER_MINUTES: [i64; 3] = [1, 5, 15];
+
+/// When auto run starts `item`'s stage again, if it does. Whether the project
+/// is still on auto run is for the caller to ask.
+pub fn restart_due(item: &WorkItem) -> Option<Timestamp> {
+    let stuck = item.auto_run
+        && item
+            .stop_kind()
+            .is_some_and(|k| k.is_restarted_by_auto_run())
+        && item.stage_kind().map(|k| k.executor()) == Some(Executor::Agent);
+    let wait = RESTART_AFTER_MINUTES.get(item.restarts as usize)?;
+    let stopped = item
+        .trail
+        .iter()
+        .rfind(|t| t.kind == TrailKind::Stopped)?
+        .at?;
+    stuck.then_some(Timestamp(stopped.0 + wait * 60_000))
+}
+
+/// When the trouble `item` is stopped by began: its last stop, or, when auto run
+/// has started the stage again since, the first of that row. Those tries are the
+/// same trouble still, so what looks into the first stop answers the last.
+pub fn stuck_since(item: &WorkItem) -> Option<Timestamp> {
+    item.trail
+        .iter()
+        .rev()
+        .filter(|t| t.kind == TrailKind::Stopped)
+        .nth(item.restarts as usize)?
+        .at
+}
+
+/// What an agent is told when auto run starts its stage again after a loop.
+pub const WENT_IN_CIRCLES: &str = "The last attempt at this stage was going in circles.";
+
+/// What to tell the agent about the attempt auto run is starting again.
+pub fn restart_brief(item: &WorkItem) -> Option<String> {
+    if item.restarts == 0 {
+        return None;
+    }
+    let last = item
+        .trail
+        .iter()
+        .rfind(|t| t.kind == TrailKind::Stopped)
+        .filter(|t| t.stop == Some(StopKind::LoopDetected))?;
+    Some(format!(
+        "{WENT_IN_CIRCLES} {} Look at what that call returned, and try another way \
+         instead of making it again.",
+        last.note
+    ))
+}
+
 /// Whether an agent's recent calls are going in circles: the same call, with
 /// the same arguments, [`SAME_CALLS`] times in a row at the end.
 pub fn going_in_circles<'a>(
@@ -452,14 +513,15 @@ pub fn busy_since(item: &WorkItem) -> Option<Timestamp> {
         .or(item.created_at)
 }
 
-/// How long `item` was held behind other work between `since` and `now`.
+/// How long `item` was held behind other work, or stopped until auto run
+/// started it again, between `since` and `now`.
 fn blocked_ms(item: &WorkItem, since: Timestamp, now: Timestamp) -> i64 {
     let mut total = 0;
     let mut from: Option<i64> = None;
     for entry in &item.trail {
         let Some(at) = entry.at else { continue };
         match entry.kind {
-            TrailKind::Blocked => from = from.or(Some(at.0)),
+            TrailKind::Blocked | TrailKind::Stopped => from = from.or(Some(at.0)),
             TrailKind::Note => {}
             _ => {
                 if let Some(start) = from.take() {
@@ -596,6 +658,36 @@ mod tests {
     }
 
     #[test]
+    fn auto_run_restarts_only_a_stuck_agent_and_waits_longer_each_time() {
+        let stuck = |kind| {
+            let mut item = stopped(kind, StageKind::Build);
+            item.auto_run = true;
+            item.log(Some(Timestamp(0)), TrailKind::Stopped, "because");
+            item
+        };
+        let restarted: Vec<_> = StopKind::ALL
+            .into_iter()
+            .filter(|k| restart_due(&stuck(*k)).is_some())
+            .collect();
+        assert_eq!(restarted, [StopKind::LoopDetected, StopKind::NoReport]);
+
+        let mut item = stuck(StopKind::NoReport);
+        let mut waits = Vec::new();
+        while let Some(due) = restart_due(&item) {
+            waits.push(due.0 / 60_000);
+            item.restarts += 1;
+        }
+        assert_eq!(waits, [1, 5, 15], "then it waits for the user");
+
+        item.restarts = 0;
+        item.auto_run = false;
+        assert_eq!(restart_due(&item), None, "made before auto run");
+        item.auto_run = true;
+        item.stage = item.line.stages.len() - 1;
+        assert_eq!(restart_due(&item), None, "no agent works there");
+    }
+
+    #[test]
     fn five_identical_calls_in_a_row_are_a_loop() {
         let a = serde_json::json!({"cmd": "ls"});
         let b = serde_json::json!({"cmd": "pwd"});
@@ -635,6 +727,14 @@ mod tests {
             "Accepted.",
         );
         assert!(over_budget(&item, Timestamp(40 * minute)).is_none());
+
+        // Nor is a stop auto run waited out, though it is not the user acting.
+        let mut waited = item.clone();
+        for (at, kind) in [(25, TrailKind::Stopped), (40, TrailKind::Restarted)] {
+            waited.log(Some(Timestamp(at * minute)), kind, "");
+        }
+        assert!(over_budget(&waited, Timestamp(64 * minute)).is_none());
+        assert!(over_budget(&waited, Timestamp(65 * minute)).is_some());
 
         // Waiting on a person is not the factory's time.
         item.state = ItemState::Waiting(crate::work::Gate::new("QC"));

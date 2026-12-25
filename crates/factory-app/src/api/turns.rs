@@ -311,8 +311,10 @@ pub async fn draft_plan(plan: String) -> Result<Plan, ServerFnError> {
     let handle = tokio::spawn({
         let plan_id = plan_id.clone();
         async move {
+            let halt = crate::turns::begin(&plan_id);
             crate::turn::converse(
                 plan_id,
+                halt,
                 city_brief,
                 workspace,
                 city_name,

@@ -1893,6 +1893,229 @@ async fn a_run_going_in_circles_is_stopped() {
     remedy(&item.id, factory_core::RemedyKind::Scrap, "test over");
 }
 
+/// WO-396: a stage that got stuck gets going again, and a stop holds.
+mod stuck_stage {
+    use super::*;
+    use factory_core::{Entry, RemedyKind, Timestamp, TrailKind};
+
+    fn is_stopped(item: &WorkItem) -> bool {
+        stopped_as(item).is_some()
+    }
+
+    /// Turns the crank until `id` is dispatched, and returns before its stage
+    /// has done anything: nothing the engine spawned runs until the test's own
+    /// task next waits.
+    async fn just_dispatched(id: &WorkItemId) {
+        until(id, "running", |i| i.state == ItemState::Running).await;
+    }
+
+    /// Makes the last stop look `minutes` older than it is.
+    fn backdate_the_stop(id: &WorkItemId, minutes: i64) {
+        let mut k = lock().unwrap();
+        let item = k.items.iter_mut().find(|i| &i.id == id).unwrap();
+        let stop = item
+            .trail
+            .iter_mut()
+            .rfind(|t| t.kind == TrailKind::Stopped)
+            .unwrap();
+        stop.at = stop.at.map(|at| Timestamp(at.0 - minutes * 60_000));
+    }
+
+    /// The restarted stage has not written its prompt yet, so the last calls
+    /// in the transcript are the ones the stopped attempt made.
+    #[tokio::test]
+    async fn a_restart_is_not_stopped_by_the_last_attempts_calls() {
+        let _gate = GLOBAL_KINGDOM.lock().await;
+        let _floor = floor();
+        let id = engine::create(
+            &CityId::new("c1"),
+            "Add a greeting [[scenario:loop]]",
+            line(),
+        )
+        .unwrap()
+        .id;
+        let stopped = until(&id, "a stop", is_stopped).await;
+        assert_eq!(stopped_as(&stopped), Some(StopKind::LoopDetected));
+
+        remedy(&id, RemedyKind::Retry, "");
+        just_dispatched(&id).await;
+        engine::tick();
+        let restarted = engine::item(&id).unwrap();
+        scrap(&id);
+        assert_eq!(
+            stopped_as(&restarted),
+            None,
+            "stopped before the new attempt made a call: {:#?}",
+            restarted.trail
+        );
+    }
+
+    /// The stop lands after the item is dispatched and before its agent's turn
+    /// has begun, when there is no turn to halt yet.
+    #[tokio::test]
+    async fn a_stop_while_a_stage_is_starting_reaches_its_agent() {
+        let _gate = GLOBAL_KINGDOM.lock().await;
+        let _floor = floor();
+        let id = engine::create(&CityId::new("c1"), "Add a greeting", line())
+            .unwrap()
+            .id;
+        just_dispatched(&id).await;
+        stop(&id, StopKind::Pulled, "The user stopped it.");
+
+        let root = lock().unwrap().root.clone();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while engine::busy(&root, factory_core::work::SlotKind::Agent) > 0 {
+            assert!(Instant::now() < deadline, "the stage never ended");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let run = engine::item(&id).unwrap().run;
+        let calls: Vec<String> = run
+            .and_then(|r| crate::api::snapshot(&r))
+            .map(|p| p.transcript)
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|e| match e {
+                Entry::Tool(c) => Some(c.tool),
+                _ => None,
+            })
+            .collect();
+        scrap(&id);
+        assert!(calls.is_empty(), "it worked on after the stop: {calls:?}");
+    }
+
+    async fn auto_run_restarts(scenario: &str, kind: StopKind) {
+        let _gate = GLOBAL_KINGDOM.lock().await;
+        let _floor = floor();
+        auto_run(true).await;
+        let id = engine::create(
+            &CityId::new("c1"),
+            &format!("Add a greeting [[scenario:{scenario}]]"),
+            line(),
+        )
+        .unwrap()
+        .id;
+        let stopped = until(&id, "a stop", is_stopped).await;
+        assert!(stopped.auto_run);
+        assert_eq!(stopped_as(&stopped), Some(kind));
+
+        // The first restart is due a minute after the stop.
+        backdate_the_stop(&id, 2);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut restarted = false;
+        while !restarted && Instant::now() < deadline {
+            engine::tick();
+            restarted = !is_stopped(&engine::item(&id).unwrap());
+            if !restarted {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+        let trail = engine::item(&id).unwrap().trail;
+        scrap(&id);
+        assert!(restarted, "left for the user: {trail:#?}");
+    }
+
+    #[tokio::test]
+    async fn auto_run_restarts_a_stage_that_went_in_circles() {
+        auto_run_restarts("loop", StopKind::LoopDetected).await;
+    }
+
+    #[tokio::test]
+    async fn auto_run_restarts_a_stage_that_never_reported() {
+        auto_run_restarts("no-report", StopKind::NoReport).await;
+    }
+
+    /// Stuck once, an order gets to Ship with no input, and what stuck it is
+    /// still looked into.
+    #[tokio::test]
+    async fn an_order_on_auto_run_that_loops_once_ships_with_no_input() {
+        let _gate = GLOBAL_KINGDOM.lock().await;
+        let _floor = floor_that_investigates();
+        auto_run(true).await;
+        let id = engine::create(
+            &CityId::new("c1"),
+            "Add a greeting [[scenario:loop-once]]",
+            line(),
+        )
+        .unwrap()
+        .id;
+        until(&id, "a stop", is_stopped).await;
+        assert!(lock()
+            .unwrap()
+            .requests
+            .iter()
+            .any(|r| r.investigates.as_ref().is_some_and(|s| s.item == id)));
+        backdate_the_stop(&id, 2);
+        let shipped = until(&id, "shipped", |i| {
+            assert!(!is_stopped(i) || i.restarts == 0, "{:#?}", i.trail);
+            matches!(i.state, ItemState::Shipped { .. })
+        })
+        .await;
+        assert!(shipped
+            .trail
+            .iter()
+            .any(|t| t.note == "Auto run started the stage again (1 of 3)."));
+        assert!(!shipped.trail.iter().any(|t| t.kind == TrailKind::Remedied));
+    }
+
+    #[tokio::test]
+    async fn auto_run_gives_up_on_a_stage_that_always_loops() {
+        let _gate = GLOBAL_KINGDOM.lock().await;
+        let _floor = floor();
+        auto_run(true).await;
+        let id = engine::create(
+            &CityId::new("c1"),
+            "Add a greeting [[scenario:loop]]",
+            line(),
+        )
+        .unwrap()
+        .id;
+        for restarts in 0..=3 {
+            until(&id, "the next stop", |i| {
+                is_stopped(i) && i.restarts == restarts
+            })
+            .await;
+            backdate_the_stop(&id, 20);
+        }
+        for _ in 0..5 {
+            engine::tick();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(is_stopped(&engine::item(&id).unwrap()));
+        scrap(&id);
+    }
+
+    #[tokio::test]
+    async fn turning_auto_run_off_leaves_a_stuck_stage_stopped() {
+        let _gate = GLOBAL_KINGDOM.lock().await;
+        let _floor = floor();
+        auto_run(true).await;
+        let id = engine::create(
+            &CityId::new("c1"),
+            "Add a greeting [[scenario:loop]]",
+            line(),
+        )
+        .unwrap()
+        .id;
+        until(&id, "a stop", is_stopped).await;
+        auto_run(false).await;
+        backdate_the_stop(&id, 2);
+        for _ in 0..5 {
+            engine::tick();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(is_stopped(&engine::item(&id).unwrap()));
+        scrap(&id);
+    }
+
+    /// Ends the order, whether or not it is stopped.
+    fn scrap(id: &WorkItemId) {
+        if !is_stopped(&engine::item(id).unwrap()) {
+            stop(id, StopKind::Pulled, "test over");
+        }
+        remedy(id, RemedyKind::Scrap, "test over");
+    }
+}
+
 // ------------------------------------------------------------------- M4 --
 
 /// WO-269: an item fixing a GitHub issue that ships must reach GitHub. The

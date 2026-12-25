@@ -6,7 +6,8 @@
 //! written to the user's own `~/.factory/lines/<id>.toml`, copied from the
 //! built-in line first if need be. The exception is auto run, chosen per
 //! project: new requests there pass triage's doubts, and their orders the QC
-//! gates a line would stop them at and the guard against weakened tests.
+//! gates a line would stop them at and the guard against weakened tests. A
+//! stage that gets stuck is started again.
 
 use crate::app::KingdomState;
 use crate::factory_api::LineCard;
@@ -161,7 +162,8 @@ fn AutoRun(on: RwSignal<BTreeSet<CityId>>) -> impl IntoView {
             <p class="sub">
                 "New requests in these projects start even when triage has doubts, pass Design QC \
                  and Ship QC without you, and ship on their own, even when they weaken tests. That \
-                 includes problems agents report and fixes for orders that stopped."
+                 includes problems agents report and fixes for orders that stopped. A stage whose \
+                 agent goes in circles or never reports is started again, up to three times."
             </p>
             {move || match choices.get() {
                 None => view! { <p class="sub">"Reading the projects\u{2026}"</p> }.into_any(),
@@ -176,10 +178,11 @@ fn AutoRun(on: RwSignal<BTreeSet<CityId>>) -> impl IntoView {
                     </div>
                     <p class="auto-run-waits">
                         <b>"Still waits for you:"</b>
-                        " requests already waiting, existing orders, anything tied to a pull request, \
-                         a request from an untrusted source that would change code, one triage would \
-                         decline, an issue Design would answer rather than fix, and the design of \
-                         anything reported by work that read a stranger's text."
+                        " any other stop, requests already waiting, existing orders, approving \
+                         anything tied to a pull request, a request from an untrusted source that \
+                         would change code, one triage would decline, an issue Design would answer \
+                         rather than fix, and the design of anything reported by work that read a \
+                         stranger's text."
                     </p>
                 }
                 .into_any(),

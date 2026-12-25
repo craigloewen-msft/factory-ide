@@ -93,6 +93,7 @@ the factory adds):
 | a request an agent filed on its own project | `SourceKind::AgentReport`, `file_request`, `intake::file_on_own_project` |
 | an investigation of a stopped work order | `Pipeline::investigate`, `InvestigatedStop`, `intake::investigate`, `Finding` |
 | a stopped order starting again once its cause is fixed | `dependencies::retry_fixed`, `Event::Fixed`, `Dependency::after_stop` |
+| auto run starting a stuck stage again | `stop::restart_due`, `Event::AutoRestarted`, `WorkItem::restarts` |
 | a project not taken in | `UncoveredProject`, `intake::uncovered` |
 | a language | `Language` |
 

@@ -137,8 +137,12 @@ fn follows_silence(plan: &Plan) -> bool {
 /// the loop is the point: a subagent that drafted through a second, simpler
 /// path would be a second place for the busy mark, the tool call recording and
 /// the push to drift.
+///
+/// `halt` is the turn's registration, taken by the caller because only it knows
+/// when a Stop must start to reach this turn.
 pub(crate) async fn converse(
     plan_id: PlanId,
+    mut halt: crate::turns::TurnGuard,
     city: crate::llm::CityBrief,
     workspace: factory_core::Workspace,
     city_name: String,
@@ -149,13 +153,6 @@ pub(crate) async fn converse(
     use crate::tools::Sandbox;
     use factory_core::work::SlotKind;
     use factory_core::{NoteKind, ToolCall, ToolOutcome};
-
-    // Registers this turn as genuinely running, and yields the signal a Stop
-    // travels down. Taken before the first model call and held to the last
-    // line, because both of its readers depend on the bracket being exact:
-    // `say` queues only while this exists, and `stop_plan` reads its absence as
-    // a stale busy mark to repair.
-    let mut halt = crate::turns::begin(&plan_id);
 
     let Prepared {
         kingdom_root,
@@ -978,7 +975,8 @@ pub(crate) async fn spawn_subagents(
                         "That helper agent disappeared before it began.",
                     ));
                 };
-                converse(id, city_brief, workspace, city_name, choice, cap).await
+                let halt = crate::turns::begin(&id);
+                converse(id, halt, city_brief, workspace, city_name, choice, cap).await
             })
         })
         .collect();

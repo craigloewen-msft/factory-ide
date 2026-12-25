@@ -293,17 +293,13 @@ pub fn settle(
 
 /// The request that looks into the stop `item` is at now. `None` when it was
 /// filed for an earlier one: then the item has been tried again since, by the
-/// user or by the factory, and another try is his to order.
+/// user or with a fix, and another try is his to order. Auto run starting the
+/// stage again does not count: see [`crate::stop::stuck_since`].
 pub fn investigation<'a>(item: &WorkItem, requests: &'a [Request]) -> Option<&'a Request> {
     let ItemState::Stopped { kind, why } = &item.state else {
         return None;
     };
-    let stopped = item
-        .trail
-        .iter()
-        .rev()
-        .find(|t| t.kind == TrailKind::Stopped)
-        .and_then(|t| t.at);
+    let stopped = crate::stop::stuck_since(item);
     requests.iter().find(|r| {
         r.investigates
             .as_ref()
@@ -663,6 +659,9 @@ mod tests {
         // Tried again, and stopped by the very same thing.
         stuck.log(Some(Timestamp(40)), TrailKind::Stopped, "boom");
         assert_eq!(fixed(&stuck, &fix, true, 50), None);
+        // Unless it was auto run that tried it, without the fix.
+        stuck.restarts = 1;
+        assert!(fixed(&stuck, &fix, true, 50).is_some());
     }
 
     #[test]

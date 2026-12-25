@@ -41,6 +41,9 @@ pub enum Event {
     /// Its project is on auto run, so its QC gate is passed without the user.
     /// Taken only where [`auto_approvable`] says so.
     AutoApproved,
+    /// Its project is on auto run, so its stuck stage is started again without
+    /// the user. Taken only once [`stop::restart_due`] says it is due.
+    AutoRestarted,
     Shipped {
         commit: String,
         into: String,
@@ -105,6 +108,7 @@ impl Event {
             Event::AwaitFix => "hold it for a fix",
             Event::Verdict(_) => "take a verdict",
             Event::AutoApproved => "approve it by auto run",
+            Event::AutoRestarted => "start it again by auto run",
             Event::Shipped { .. } | Event::ShipNeedsRework { .. } | Event::ShipRefused { .. } => {
                 "take a shipping result"
             }
@@ -170,17 +174,20 @@ pub fn advance(item: &WorkItem, event: Event, at: Option<Timestamp>) -> Result<W
         }
 
         (ItemState::Stopped { .. }, Event::Remedy(remedy)) => {
+            next.restarts = 0;
             apply_remedy(&mut next, item, remedy, at)?;
         }
 
         (ItemState::Stopped { .. }, Event::Resume) => {
             next.pending_effect = None;
+            next.restarts = 0;
             next.log(at, TrailKind::Resumed, "Resumed.");
             enter(&mut next, item.stage, at);
         }
 
         (ItemState::Stopped { .. }, Event::Fixed { fix }) => {
             next.pending_effect = None;
+            next.restarts = 0;
             next.log(
                 at,
                 TrailKind::Resumed,
@@ -191,6 +198,22 @@ pub fn advance(item: &WorkItem, event: Event, at: Option<Timestamp>) -> Result<W
                 ),
             );
             next.depends_on.push(fix.clone());
+            enter(&mut next, item.stage, at);
+        }
+
+        (ItemState::Stopped { .. }, Event::AutoRestarted)
+            if stop::restart_due(item).is_some_and(|due| at.is_some_and(|at| at >= due)) =>
+        {
+            next.restarts += 1;
+            next.log(
+                at,
+                TrailKind::Restarted,
+                format!(
+                    "Auto run started the stage again ({} of {}).",
+                    next.restarts,
+                    stop::RESTART_AFTER_MINUTES.len()
+                ),
+            );
             enter(&mut next, item.stage, at);
         }
 
@@ -283,6 +306,7 @@ pub fn advance(item: &WorkItem, event: Event, at: Option<Timestamp>) -> Result<W
                 )));
             }
             next.pending_effect = None;
+            next.restarts = 0;
             next.report = Some(report.clone());
             match report.status {
                 ReportStatus::Done => {
@@ -2378,6 +2402,56 @@ mod tests {
         let before = pr.line.stages.len();
         upgrade_line(&mut pr);
         assert_eq!(pr.line.stages.len(), before);
+    }
+
+    #[test]
+    fn auto_run_starts_a_stuck_stage_again_three_times_in_a_row() {
+        const MINUTE: i64 = 60_000;
+        let from = AT.unwrap().0;
+        let at = |minutes: i64| Some(Timestamp(from + minutes * MINUTE));
+        let stuck = |i: &WorkItem, minutes| {
+            let i = advance(i, Event::Dispatched, at(minutes)).unwrap();
+            let looped = Event::Stop {
+                why: "The agent made the same `bash` call 5 times in a row.".into(),
+                kind: StopKind::LoopDetected,
+            };
+            advance(&i, looped, at(minutes)).unwrap()
+        };
+        let mut i = reproduced(&item(Pipeline::bug_fix(), 1));
+        i.auto_run = true;
+        i.rework = Some("Mind the leap year.".into());
+        let mut i = stuck(&i, 0);
+        assert!(stop::restart_brief(&i).is_none());
+
+        let mut now = 0;
+        for (n, wait) in stop::RESTART_AFTER_MINUTES.into_iter().enumerate() {
+            assert!(advance(&i, Event::AutoRestarted, at(now + wait - 1)).is_err());
+            now += wait;
+            i = advance(&i, Event::AutoRestarted, at(now)).unwrap();
+            assert_eq!(i.state, ItemState::Queued);
+            assert_eq!(i.stage_kind(), Some(StageKind::Build));
+            assert_eq!(i.restarts as usize, n + 1);
+            assert_eq!(i.rework.as_deref(), Some("Mind the leap year."));
+            assert!(stop::restart_brief(&i)
+                .unwrap()
+                .contains("same `bash` call"));
+            i = stuck(&i, now);
+        }
+        let later = at(now + 600);
+        assert!(advance(&i, Event::AutoRestarted, later).is_err());
+
+        // The user starting it again, and a report, each start the count again.
+        assert_eq!(remedy(&i, RemedyKind::Retry, "").restarts, 0);
+        assert_eq!(go(&i, Event::Resume).restarts, 0);
+        i.restarts = 2;
+        let i = advance(&i, Event::AutoRestarted, later).unwrap();
+        let i = go(&i, Event::Dispatched);
+        let i = go(&i, report(&i, ReportStatus::Done));
+        assert_eq!(i.restarts, 0);
+        assert!(
+            stop::restart_brief(&i).is_none(),
+            "the next stage is not told"
+        );
     }
 
     /// Build's agent is at work; the guards read its change when it reports.

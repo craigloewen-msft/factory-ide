@@ -702,6 +702,7 @@ impl MockModel {
 /// - `[[scenario:repro-green]]` -- Reproduce's repro passes before the fix.
 /// - `[[scenario:weaken-tests]]` -- Build also adds a test that keeps the others from running.
 /// - `[[scenario:loop]]` -- makes the same call over and over, never reporting.
+/// - `[[scenario:loop-once]]` -- the same, until it is told it went in circles.
 /// - `[[scenario:factory-request]]` -- files a request about the factory first,
 ///   where the run is offered the tool.
 /// - `[[scenario:file-request]]` -- the same, about the project it works on.
@@ -806,7 +807,9 @@ fn managed_reply(brief: &Brief, prompt: &str) -> Reply {
                     .into(),
             })
         }
-        "loop" => {
+        "loop" | "loop-once"
+            if marker == "loop" || !prompt.contains(factory_core::stop::WENT_IN_CIRCLES) =>
+        {
             // The pause makes a rehearsal look like work; a test only needs the repeats.
             let cmd = if cfg!(test) {
                 "echo still looking"

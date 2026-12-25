@@ -336,6 +336,7 @@ fn ItemActions(item: Memo<Option<WorkItem>>) -> impl IntoView {
             view! {
                 {o.remedies.then(|| view! {
                     <super::andon::Investigation item=item/>
+                    <super::andon::Restarts item=item/>
                     <RemedyBar item=item/>
                 })}
                 {o.seeable.then(|| view! { <SetAside id=Signal::derive(id)/> })}
