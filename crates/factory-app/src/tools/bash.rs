@@ -344,10 +344,11 @@ fn working_dir(input: &Value, root: &std::path::Path) -> Result<PathBuf, Refusal
         ));
     }
     let path = root.join(dir);
-    if !path.is_dir() {
-        return Err(bad("is not a directory"));
+    match crate::disk::stat(&path) {
+        Ok(Some(m)) if m.is_dir => Ok(path),
+        Ok(_) => Err(bad("is not a directory")),
+        Err(e) => Err(bad(&format!("could not be looked at: {e}"))),
     }
-    Ok(path)
 }
 
 async fn start(input: &Value, shop: &Sandbox) -> ToolOutcome {
@@ -507,6 +508,26 @@ struct Job {
     /// The plan and tool call that started this command, so the work order's
     /// activity can show its output while it runs. `None` outside a turn.
     owner: Option<(factory_core::PlanId, String)>,
+    /// The job object's name, when the command runs on Windows.
+    windows_job: Option<String>,
+}
+
+/// Stops what a plan still has running on Windows. A Linux command is left
+/// to its namespace, or to the user, as ever.
+pub fn stop_on_windows(plan: &factory_core::PlanId) {
+    let running: Vec<Arc<Job>> = {
+        let jobs = jobs().lock().unwrap_or_else(|e| e.into_inner());
+        jobs.values()
+            .filter(|j| j.owner.as_ref().is_some_and(|(p, _)| p == plan))
+            .filter(|j| j.windows_job.is_some() && j.finished().is_none())
+            .cloned()
+            .collect()
+    };
+    let names = running.iter().filter_map(|j| j.windows_job.clone());
+    crate::windows::end(names.collect());
+    for job in &running {
+        job.signal(libc::SIGKILL);
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -537,19 +558,12 @@ impl Job {
     ) -> std::io::Result<Arc<Self>> {
         // `bash -c <cmd>` either way; the namespace prefix simply wraps it, so
         // the command the model wrote is unchanged and needs no requoting.
-        let mut command = match enter.split_first() {
-            Some((program, rest)) => {
-                let mut command = std::process::Command::new(program);
-                command.args(rest).arg("bash").arg("-c").arg(cmd);
-                command
-            }
-            None => {
-                let mut command = std::process::Command::new("bash");
-                command.arg("-c").arg(cmd);
-                command
-            }
-        };
+        let job_name = format!("factory-{}", uuid::Uuid::new_v4());
+        let (argv, environment) =
+            crate::windows::shell(&job_name, &cwd, enter, &["-c", cmd], environment)?;
+        let mut command = std::process::Command::new(&argv[0]);
         command
+            .args(&argv[1..])
             .current_dir(&cwd)
             .envs(environment)
             .stdin(std::process::Stdio::null())
@@ -584,6 +598,7 @@ impl Job {
             end,
             signalled: Mutex::new(None),
             owner,
+            windows_job: crate::windows::project(&cwd).map(|_| job_name),
         });
 
         // Two blocking readers interleave stdout and stderr into one ring.

@@ -217,7 +217,7 @@ async fn plant_isolation_is_per_project_and_applies_only_to_new_work() {
         assert_eq!(project_default("c1".into()).await.unwrap(), mode);
         assert_eq!(
             project_default(".win-testburg".into()).await.unwrap(),
-            Isolated
+            Shared
         );
         assert_eq!(create(custom.clone()).effective_isolation(), mode);
     }
@@ -245,6 +245,33 @@ async fn plant_isolation_is_per_project_and_applies_only_to_new_work() {
     assert_eq!(windows.projects[0].name, "testburg · Windows");
     assert_eq!(windows.projects[0].choice, None);
     assert!(windows.runs.is_empty());
+    // Windows has no namespaces: a network of its own is given up, but work
+    // that must be sealed is refused rather than run unsealed.
+    let on_windows = |line| engine::create(&CityId::new(".win-testburg"), "New", line).unwrap();
+    assert_eq!(on_windows(line()).effective_isolation(), Shared);
+    let mut sealed_line = line();
+    sealed_line.isolation = Sealed;
+    let sealed = on_windows(sealed_line);
+    let why = super::runs::ensure(&sealed).await.unwrap_err();
+    assert!(why.contains("Linux features"), "{why}");
+    // Work opened while Windows projects still ran in WSL is moved, and told.
+    let choice = factory_core::ModelChoice::new("mock", None);
+    let mut old = factory_core::Plan::opened(
+        factory_core::PlanId::new("old"),
+        CityId::new(".win-testburg"),
+        "x",
+        &choice,
+        factory_core::Workspace::in_place("/mnt/c/dev/testburg"),
+        Isolated,
+    );
+    let said = old.transcript.len();
+    assert!(crate::api::on_windows_now(&mut old));
+    assert_eq!((old.isolation, old.transcript.len()), (Shared, said + 1));
+    assert!(!crate::api::on_windows_now(&mut old), "said once");
+    old.isolation = Sealed;
+    assert!(!crate::api::on_windows_now(&mut old), "kept, then refused");
+    let refused = set_project_isolation(root.clone(), ".win-testburg".into(), Some(Isolated)).await;
+    assert!(refused.is_err());
     choose(None).await.unwrap();
     assert_eq!(project_default("c1".into()).await.unwrap(), Isolated);
     assert_eq!(

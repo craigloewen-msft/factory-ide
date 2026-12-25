@@ -9,9 +9,11 @@ publish = false
 workspace = true
 
 [dependencies]
+base64.workspace = true
 globset = "0.4"
 ignore = "0.4"
 regex.workspace = true
+serde.workspace = true
 
 [dev-dependencies]
 serde_json.workspace = true

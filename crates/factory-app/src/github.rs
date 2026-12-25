@@ -811,7 +811,7 @@ pub(crate) fn review_request(
 
 /// `owner/name` of the repository `gh` resolves this project to.
 pub(crate) async fn repository(city_root: &Path) -> Result<String, String> {
-    if !city_root.join(".git").exists() {
+    if !crate::disk::found(city_root.join(".git")).map_err(|e| e.to_string())? {
         return Err("This project is not a git repository, so it has no pull requests.".into());
     }
     let json = gh(city_root, &["repo", "view", "--json", "nameWithOwner"]).await?;
@@ -1233,14 +1233,11 @@ pub(crate) fn fork_url(remote_url: &str, repository: &str) -> Option<String> {
 
 /// `git remote -v`, or nothing.
 async fn git_remotes(cwd: &Path) -> String {
-    tokio::process::Command::new("git")
-        .args(["remote", "-v"])
-        .current_dir(cwd)
-        .output()
+    crate::disk::git(cwd, &["remote", "-v"])
         .await
         .ok()
-        .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+        .filter(|o| o.success)
+        .map(|o| o.text())
         .unwrap_or_default()
 }
 

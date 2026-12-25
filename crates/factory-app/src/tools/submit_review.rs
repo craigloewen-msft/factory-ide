@@ -210,7 +210,7 @@ fn read(input: &Value, shop: &Sandbox) -> Result<Submitted, Refusal> {
 
     let comments = comments(input)?;
     let resolved = shop.resolve(&path)?;
-    let body = match std::fs::read_to_string(&resolved) {
+    let body = match crate::disk::read_to_string(&resolved) {
         Ok(body) => body,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             return Err(Refusal::Refused(format!(

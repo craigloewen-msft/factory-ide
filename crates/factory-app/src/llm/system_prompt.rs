@@ -453,6 +453,19 @@ fn workspace_block(
         );
     }
 
+    if let Some(project) = crate::windows::project(Path::new(&workspace.path)) {
+        out.push_str(&format!(
+            "\n\nThis is a Windows project. Your commands run on Windows in Git Bash, with \
+             the user's Windows programs: `cargo`, `git` and `node` are the Windows ones, and \
+             Linux programs are not there. File tools take the path above; commands know this \
+             folder as {}. Give `tmux_run` the `port` a dev server listens on, so it is \
+             reserved. Reach that server with `curl` from a command.",
+            project
+                .to_windows(Path::new(&workspace.path))
+                .unwrap_or(project.windows.clone())
+        ));
+    }
+
     // Said only where it is true, and it is worth saying: a sealed plan's
     // commands run against a filesystem that is *not* the user's, and a model
     // that does not know this reads an absent `~/.ssh` or an unfamiliar `ps`
@@ -938,7 +951,7 @@ fn discover_guidance(from: &Path, stop: &Path) -> Vec<Guidance> {
 fn read_guidance(dir: &Path) -> Option<Guidance> {
     GUIDANCE_NAMES.iter().find_map(|name| {
         let path: PathBuf = dir.join(name);
-        let body = std::fs::read_to_string(&path).ok()?;
+        let body = crate::disk::read_to_string(&path).ok()?;
         Some(Guidance {
             path: path.display().to_string(),
             body,

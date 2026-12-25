@@ -21,8 +21,8 @@ use crate::api::lock;
 use factory_core::flow::{self, Event};
 use factory_core::work::SlotKind;
 use factory_core::{
-    stop, CheckResult, CityId, Effect, Entry, ItemState, PlanId, PlanStatus, Speaker, StageKind,
-    StageReport, StopKind, Timestamp, WorkItem, WorkItemId,
+    stop, CityId, Effect, Entry, ItemState, PlanId, PlanStatus, Speaker, StageKind, StageReport,
+    StopKind, Timestamp, WorkItem, WorkItemId,
 };
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -212,6 +212,7 @@ pub fn start() {
         nudge();
         return;
     }
+    runtime.spawn(super::leases::watch_windows_servers());
     runtime.spawn(async {
         loop {
             tick();
@@ -537,8 +538,14 @@ async fn perform(id: &WorkItemId, effect: Effect, resumed: bool) -> Option<Event
                     Ok(b) => b,
                     Err(why) => return Some(fault(why)),
                 };
-                if !guard(&after, &bench).await {
-                    return None;
+                match guard(&after, &bench).await {
+                    Ok(true) => {}
+                    Ok(false) => return None,
+                    Err(why) => {
+                        return Some(fault(format!(
+                            "The change could not be read, so its guards did not run: {why}"
+                        )))
+                    }
                 }
             }
             Some(event)
@@ -565,9 +572,14 @@ async fn perform(id: &WorkItemId, effect: Effect, resumed: bool) -> Option<Event
             if let Err(why) = super::leases::hold_ports(&item).await {
                 return Some(collision(why));
             }
-            let result: CheckResult =
-                super::executors::confirm_red(&bench, &cmd, &format!("reproduce-{attempt}")).await;
-            Some(Event::ReproChecked { result })
+            let label = format!("reproduce-{attempt}");
+            Some(
+                match super::executors::confirm_red(&bench, &cmd, &label).await {
+                    Ok(result) => Event::ReproChecked { result },
+                    // Not a red repro: nothing ran that could have failed.
+                    Err(why) => fault(format!("The repro was not run, so it shows nothing: {why}")),
+                },
+            )
         }
     }
 }
@@ -591,18 +603,21 @@ fn collision(why: String) -> Event {
 
 /// Runs the guards over the item's change and tells the machine what they
 /// found. `false` when that stopped the item, so its report should not be taken.
-async fn guard(item: &WorkItem, bench: &super::executors::Bench) -> bool {
+/// `Err` when they could not look, which must not pass for finding nothing.
+async fn guard(item: &WorkItem, bench: &super::executors::Bench) -> Result<bool, String> {
     let Some(workspace) = &bench.workspace else {
-        return true;
+        return Ok(true);
     };
-    let Some(diff) = crate::review::unified(workspace).await else {
-        return true;
+    let Some(diff) = crate::review::unified(workspace).await? else {
+        return Ok(true);
     };
     let findings = factory_core::guards::inspect(&diff);
     // The project's charter can name more sensitive paths than the defaults.
-    let charter = project_root(&item.project).and_then(|root| {
-        std::fs::read_to_string(root.join(factory_core::charter::CHARTER_FILE)).ok()
-    });
+    let charter = match project_root(&item.project) {
+        Some(root) => crate::disk::read_optional(root.join(factory_core::charter::CHARTER_FILE))
+            .map_err(|e| format!("the project's charter: {e}"))?,
+        None => None,
+    };
     let assessed = factory_core::risk::assess(&findings.signals(factory_core::risk::RiskSignals {
         size: item.size,
         sensitive: factory_core::charter::sensitive(charter.as_deref()),
@@ -614,11 +629,11 @@ async fn guard(item: &WorkItem, bench: &super::executors::Bench) -> bool {
         risk: assessed.risk,
         reasons: assessed.reasons,
     };
-    match apply(&item.id, event) {
+    Ok(match apply(&item.id, event) {
         Ok(next) => !matches!(next.state, ItemState::Stopped { .. }),
         // Stopped or scrapped meanwhile: no checks either way.
         Err(_) => false,
-    }
+    })
 }
 
 /// The report the run filed for this attempt, as an event.
@@ -751,8 +766,11 @@ pub fn apply(id: &WorkItemId, mut event: Event) -> Result<WorkItem, String> {
         let held_ports = super::leases::rows().iter().any(|r| {
             r.resource.starts_with("tcp:") && r.holders.iter().any(|h| h.holder == holder)
         });
-        if held_ports {
-            if let Some(run) = &next.run {
+        if let Some(run) = &next.run {
+            if next.project.is_windows() {
+                // Not his own terminal: only what the run started.
+                crate::tools::stop_on_windows(run);
+            } else if held_ports {
                 crate::terminal::shutdown(run);
             }
         }
@@ -924,6 +942,9 @@ pub fn accept_report(
     run: &PlanId,
     report: crate::tools::report_stage::Report,
 ) -> Result<(), String> {
+    // Read before the lock is taken: on Windows this may wait for the helper.
+    let draft = crate::api::workspace_dir(run)
+        .map(|dir| crate::disk::read_optional(dir.join(crate::tools::propose_plan::DRAFT)));
     let mut k = lock().map_err(|e| e.to_string())?;
     let root = std::path::PathBuf::from(&k.root);
     let Some(id) = k.plan(run).and_then(|p| p.managed_by.clone()) else {
@@ -933,15 +954,6 @@ pub fn accept_report(
                 .into(),
         );
     };
-    let draft = k.plan(run).map(|p| {
-        let path = std::path::Path::new(&p.workspace.path);
-        let path = if path.is_absolute() {
-            path.to_path_buf()
-        } else {
-            root.join(path)
-        };
-        path.join(crate::tools::propose_plan::DRAFT)
-    });
     let findings_missing = k
         .plan(run)
         .is_some_and(|p| p.is_review() && p.pr_review.is_none());
@@ -1021,7 +1033,9 @@ pub fn accept_report(
     }
     if item.line.stages.get(stage).map(|s| s.kind) == Some(StageKind::Spec) {
         let written = draft
-            .and_then(|d| std::fs::read_to_string(d).ok())
+            .transpose()
+            .map_err(|e| format!("Your draft could not be read, so report again: {e}"))?
+            .flatten()
             .filter(|t| !t.trim().is_empty());
         item.spec = written.or_else(|| Some(report.summary.clone()));
     }
@@ -1209,6 +1223,67 @@ pub(crate) fn close_discussion(k: &mut factory_core::Kingdom, plan: &PlanId) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A change nobody could read has not been found harmless.
+    #[tokio::test]
+    async fn guards_do_not_pass_a_change_they_could_not_read() {
+        const NAME: &str =
+            "factory::engine::tests::guards_do_not_pass_a_change_they_could_not_read";
+        if !crate::windows::tests::without_helper(NAME) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        crate::windows::register(dir.path(), r"C:\\test-guards");
+        let id = WorkItemId::new("WO-guards");
+        let line = factory_core::Pipeline::bug_fix();
+        let item = WorkItem::new(id.clone(), CityId::new("c1"), "x", line, None);
+        let bench = super::super::executors::Bench {
+            item: id,
+            dir: dir.path().into(),
+            workspace: Some(factory_core::Workspace::in_place(
+                dir.path().to_str().unwrap(),
+            )),
+            evidence: dir.path().into(),
+            run: None,
+            isolation: factory_core::Isolation::Shared,
+            city_root: dir.path().into(),
+        };
+        let why = guard(&item, &bench).await.unwrap_err();
+        assert!(why.contains("could not start a Windows program"), "{why}");
+    }
+
+    /// A repro that was never started has not shown the bug.
+    #[tokio::test]
+    async fn a_repro_that_could_not_start_stops_the_item_and_is_not_red() {
+        const NAME: &str =
+            "factory::engine::tests::a_repro_that_could_not_start_stops_the_item_and_is_not_red";
+        if !crate::windows::tests::without_helper(NAME) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        crate::windows::register(dir.path(), r"C:\test-repro");
+        let id = WorkItemId::new("WO-repro");
+        let mut city = crate::scan::inspect(dir.path(), "x");
+        city.id = CityId::new("c1");
+        let line = factory_core::Pipeline::bug_fix();
+        let mut item = WorkItem::new(id.clone(), city.id.clone(), "x", line, None);
+        item.repro = Some("cargo test".into());
+        {
+            let mut k = lock().unwrap();
+            k.root = dir.path().to_string_lossy().into_owned();
+            k.cities.push(city);
+            k.items.push(item);
+        }
+        let effect = Effect::ConfirmRed {
+            stage: 3,
+            attempt: 1,
+        };
+        let Some(Event::Stop { why, kind }) = perform(&id, effect, false).await else {
+            panic!("it must stop");
+        };
+        assert_eq!(kind, StopKind::Fault);
+        assert!(why.contains("could not start a Windows program"), "{why}");
+    }
 
     /// A browser test or helper agent is a subagent of the item's run; what it
     /// spends is the item's cost, and its model must show up in the item's spend.

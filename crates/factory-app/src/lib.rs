@@ -86,7 +86,13 @@ pub mod terminal;
 // Both targets: the browser builds the socket's address from `watch::ROUTE`,
 // the server answers it. See the module's own note on why the constants cross
 // and the handlers do not.
+#[cfg(feature = "ssr")]
+pub(crate) mod disk;
 pub mod watch;
+#[cfg(feature = "ssr")]
+pub(crate) mod windows;
+#[cfg(all(test, feature = "ssr"))]
+mod windows_tests;
 #[cfg(feature = "ssr")]
 pub(crate) mod worktree;
 

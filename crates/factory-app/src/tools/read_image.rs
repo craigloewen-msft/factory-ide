@@ -118,27 +118,28 @@ impl Tool for ReadImage {
             .into();
         };
 
-        let metadata = match tokio::fs::metadata(&path).await {
+        let metadata = match crate::disk::metadata(&path) {
             Ok(metadata) => metadata,
             Err(error) => {
                 return Refusal::Refused(format!("Could not read {}: {error}", input.path)).into()
             }
         };
 
-        if !metadata.is_file() {
+        if !metadata.is_file {
             return Refusal::Refused(format!("{} is not a file.", input.path)).into();
         }
 
-        if metadata.len() > LARGEST {
+        if metadata.len > LARGEST {
             return Refusal::Refused(format!(
                 "{} is {} bytes, larger than the {LARGEST}-byte limit on an image.",
-                input.path,
-                metadata.len()
+                input.path, metadata.len
             ))
             .into();
         }
 
-        let bytes = match tokio::fs::read(&path).await {
+        let file = path.clone();
+        let read = tokio::task::spawn_blocking(move || crate::disk::read(file)).await;
+        let bytes = match read.map_err(std::io::Error::other).and_then(|r| r) {
             Ok(bytes) => bytes,
             Err(error) => {
                 return Refusal::Refused(format!("Could not read {}: {error}", input.path)).into()

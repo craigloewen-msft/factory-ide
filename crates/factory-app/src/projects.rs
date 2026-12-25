@@ -105,7 +105,18 @@ pub(crate) fn load(root: &Path, cities: &mut Vec<City>) -> Option<Vec<WindowsPro
         vec![]
     });
     restore(root, cities, &mut projects, translate);
+    connect(cities, &projects);
     Some(projects)
+}
+
+/// Sends the work of every project that is there to Windows. After they are
+/// inspected, not before: opening the folder must not wait for the helper.
+fn connect(cities: &[City], projects: &[WindowsProject]) {
+    for p in projects.iter().filter(|p| p.error.is_none()) {
+        if let Some(city) = cities.iter().find(|c| c.id == p.id) {
+            crate::windows::register(Path::new(&city.path), &p.path);
+        }
+    }
 }
 
 fn restore(
@@ -116,7 +127,7 @@ fn restore(
 ) {
     for p in projects {
         p.error = None;
-        if !p.id.as_str().starts_with(".win-") || cities.iter().any(|c| c.id == p.id) {
+        if !p.id.is_windows() || cities.iter().any(|c| c.id == p.id) {
             p.error = Some("Invalid or duplicate registration ID.".into());
             continue;
         }
@@ -146,7 +157,11 @@ fn prepare(
         })
         .cloned()
         .unwrap_or_else(|| WindowsProject {
-            id: CityId::new(format!(".win-{}", uuid::Uuid::new_v4())),
+            id: CityId::new(format!(
+                "{}{}",
+                CityId::WINDOWS_PREFIX,
+                uuid::Uuid::new_v4()
+            )),
             path: path.into(),
             error: None,
         });
@@ -249,6 +264,8 @@ pub(crate) fn change(
         return Err("Projects changed. Reopen this folder and try again.".into());
     }
     apply(&mut k, &file, add, remove)?;
+    connect(&k.cities, k.windows_projects.as_deref().unwrap_or_default());
+    crate::windows::warm();
     Ok((
         k.cities.clone(),
         k.windows_projects.clone().unwrap_or_default(),

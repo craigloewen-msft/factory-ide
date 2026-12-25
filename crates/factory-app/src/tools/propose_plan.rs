@@ -108,10 +108,11 @@ pub fn draft_path(workspace: &factory_core::Workspace) -> std::path::PathBuf {
 /// `None` for a plan that never drafted, and for an empty or whitespace-only
 /// file. Both are ordinary rather than exceptional -- a plan can be archived
 /// having never proposed at all -- so this reports absence rather than an error,
-/// and the caller files nothing.
-pub fn draft_body(workspace: &factory_core::Workspace) -> Option<String> {
-    let body = std::fs::read_to_string(draft_path(workspace)).ok()?;
-    (!body.trim().is_empty()).then_some(body)
+/// and the caller files nothing. One that could not be read is an error, since
+/// a caller may be about to delete it.
+pub fn draft_body(workspace: &factory_core::Workspace) -> std::io::Result<Option<String>> {
+    let body = crate::disk::read_optional(draft_path(workspace))?;
+    Ok(body.filter(|b| !b.trim().is_empty()))
 }
 
 /// Clears away the draft of a plan that has ended, where nothing else will.
@@ -134,7 +135,7 @@ pub fn discard_draft(workspace: &factory_core::Workspace) {
     }
 
     let path = draft_path(workspace);
-    match std::fs::remove_file(&path) {
+    match crate::disk::remove_file(&path) {
         Ok(()) => {}
         // Never written, or already gone. Nothing to report.
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -248,7 +249,7 @@ impl Tool for ProposePlan {
 
         // A missing draft is the likely mistake -- proposing before writing --
         // so the refusal names the fix rather than reporting an io error.
-        let body = match std::fs::read_to_string(&resolved) {
+        let body = match crate::disk::read_to_string(&resolved) {
             Ok(text) => text,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 return Refusal::Refused(format!(
@@ -324,7 +325,7 @@ pub fn proposed(input: &Value, shop: &Sandbox) -> Option<(String, String)> {
     }
 
     let resolved = shop.resolve(&path).ok()?;
-    let body = std::fs::read_to_string(resolved).ok()?;
+    let body = crate::disk::read_to_string(resolved).ok()?;
     let title = headline(&body)?;
 
     Some((title, body))

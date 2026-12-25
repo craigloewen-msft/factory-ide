@@ -4,6 +4,7 @@ members = [
     "crates/factory-core",
     "crates/factory-app",
     "crates/native-ops",
+    "crates/windows-helper",
     "crates/factory-browser",
 ]
 

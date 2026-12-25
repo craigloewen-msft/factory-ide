@@ -91,7 +91,7 @@ impl Tool for ReadFile {
         // `std::fs` on the blocking pool rather than `tokio::fs`, because the
         // server's tokio is built without the `fs` feature; adding it would buy
         // nothing here, as a whole-file read is one blocking call either way.
-        let read = tokio::task::spawn_blocking(move || std::fs::read(&resolved)).await;
+        let read = tokio::task::spawn_blocking(move || crate::disk::read(&resolved)).await;
 
         let bytes = match read {
             Ok(Ok(bytes)) => bytes,

@@ -194,12 +194,15 @@ struct Session {
     child: Mutex<Box<dyn portable_pty::Child + Send + Sync>>,
     live: broadcast::Sender<Frame>,
     scrollback: Mutex<Scrollback>,
+    /// The job object's name, when the shell runs on Windows.
+    windows_job: Option<String>,
 }
 
 impl Session {
     /// Ends the shell. Idempotent: killing one that has already exited is a
     /// no-op, which is what [`shutdown`] wants.
     fn kill(&self) {
+        crate::windows::end(self.windows_job.clone().into_iter().collect());
         if let Ok(mut child) = self.child.lock() {
             let _ = child.kill();
             let _ = child.wait();
@@ -222,7 +225,10 @@ fn sessions() -> &'static Mutex<HashMap<Key, Arc<Session>>> {
 /// merged or archived -- there beside [`crate::namespaces::shutdown`] and *before*
 /// it, because the shell holds the worktree as its working directory and `git
 /// worktree remove` must not be fighting it.
+///
+/// What the plan still runs on Windows goes with it, for the same reason.
 pub fn shutdown(plan: &PlanId) {
+    crate::tools::stop_on_windows(plan);
     end(plan, false);
     end(plan, true);
 }
@@ -284,6 +290,9 @@ async fn start(plan_id: &PlanId, copilot: bool) -> Result<Arc<Session>, String> 
     // says "in this plan's network". Measured rather than imagined: that shell
     // tried to bind :3000 and took `Address already in use` from the user's own
     // server. A refusal he can read beats a lie he cannot see.
+    if plan.isolation.is_isolated() && crate::windows::project(&cwd).is_some() {
+        return Err(format!("{}\r\n", factory_core::Isolation::WINDOWS_WHY));
+    }
     if plan.isolation.is_isolated() {
         let city_root = crate::api::city_root_of(plan_id);
         let request = crate::namespaces::Request {
@@ -351,28 +360,22 @@ async fn start(plan_id: &PlanId, copilot: bool) -> Result<Arc<Session>, String> 
     // `bash -l`, so the user's own toolchain managers are on PATH -- the same
     // reasoning `tmux.rs` gives for its panes. A shell that cannot find the
     // `cargo` he uses every day is a shell he will not use twice.
-    let mut command = match enter.split_first() {
-        Some((program, rest)) => {
-            let mut command = portable_pty::CommandBuilder::new(program);
-            command.args(rest);
-            command.arg("bash");
-            command.args(shell_args(copilot, &cwd));
-            command
-        }
-        None => {
-            let mut command = portable_pty::CommandBuilder::new("bash");
-            command.args(shell_args(copilot, &cwd));
-            command
-        }
-    };
-    command.cwd(&cwd);
-    // What a terminal emulator this shell can expect. xterm.js is faithful
-    // enough for the colour and cursor handling `xterm-256color` implies.
-    command.env("TERM", "xterm-256color");
-    for (key, value) in crate::tools::child_environment(
+    let mut environment = crate::tools::child_environment(
         &crate::tools::Sandbox::new(plan.workspace.clone())
             .under(shell_permissions(copilot, plan.permissions)),
-    ) {
+    );
+    // What a terminal emulator this shell can expect. xterm.js is faithful
+    // enough for the colour and cursor handling `xterm-256color` implies.
+    environment.push(("TERM".into(), "xterm-256color".into()));
+    let args = shell_args(copilot, &cwd);
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let job = format!("factory-terminal-{}", uuid::Uuid::new_v4());
+    let (argv, environment) = crate::windows::shell(&job, &cwd, enter, &args, environment)
+        .map_err(|e| format!("No shell could be started: {e}"))?;
+    let mut command = portable_pty::CommandBuilder::new(&argv[0]);
+    command.args(&argv[1..]);
+    command.cwd(&cwd);
+    for (key, value) in environment {
         command.env(key, value);
     }
 
@@ -408,6 +411,7 @@ async fn start(plan_id: &PlanId, copilot: bool) -> Result<Arc<Session>, String> 
         child: Mutex::new(child),
         live,
         scrollback: Mutex::new(Scrollback::default()),
+        windows_job: crate::windows::project(&cwd).map(|_| job),
     });
 
     // A pty read blocks, and this crate's tokio has no async file I/O for one,

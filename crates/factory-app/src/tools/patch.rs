@@ -450,8 +450,18 @@ Usage notes:
             return Refusal::Refused(reason).into();
         }
 
-        let original = match std::fs::read_to_string(&resolved) {
-            Ok(text) => Some(text),
+        let mut crlf = false;
+        let original = match crate::disk::read_to_string(&resolved) {
+            // The model writes `\n`, so a CRLF file is edited as `\n` and put
+            // back. A file that mixes the two is left exactly as it is.
+            Ok(text) => {
+                crlf = text.contains("\r\n") && !text.replace("\r\n", "").contains('\n');
+                Some(if crlf {
+                    text.replace("\r\n", "\n")
+                } else {
+                    text
+                })
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(e) => {
                 return Refusal::Refused(format!(
@@ -479,6 +489,11 @@ Usage notes:
             Err(reason) => return Refusal::Refused(reason).into(),
         };
 
+        let updated = if crlf {
+            updated.replace("\r\n", "\n").replace('\n', "\r\n")
+        } else {
+            updated
+        };
         if let Err(e) = write_atomically(&resolved, &updated) {
             return Refusal::Refused(format!(
                 "{} could not be written: {e}. The file is unchanged.",
@@ -896,7 +911,7 @@ fn bounded(diff: &str) -> String {
 /// one or the new one.
 pub(crate) fn write_atomically(path: &Path, content: &str) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
+        crate::disk::create_dir_all(parent)?;
     }
 
     let name = path
@@ -905,8 +920,8 @@ pub(crate) fn write_atomically(path: &Path, content: &str) -> std::io::Result<()
         .unwrap_or_else(|| "patch".to_string());
     let temp = path.with_file_name(format!(".{name}.kingdom-tmp"));
 
-    std::fs::write(&temp, content)?;
-    std::fs::rename(&temp, path)
+    crate::disk::write(&temp, content)?;
+    crate::disk::rename(&temp, path)
 }
 
 /// This plan's clipboards.
@@ -938,6 +953,25 @@ mod tests {
 
     fn requests(value: Value) -> Vec<Request> {
         serde_json::from_value(value).expect("test patch requests must parse")
+    }
+
+    /// The model writes `\n`. A CRLF file stays CRLF, and one that already
+    /// mixes the two has only the edited text changed.
+    #[tokio::test]
+    async fn an_edit_keeps_a_files_line_endings() {
+        let dir = tempfile::tempdir().unwrap();
+        let shop = Sandbox::new(Workspace::in_place(dir.path().to_str().unwrap()));
+        let edit = serde_json::json!({"path": "a", "patches": [
+            {"operation": "replace", "oldText": "one\ntwo", "newText": "1\n2"}]});
+        for (before, after) in [
+            ("one\r\ntwo\r\n", "1\r\n2\r\n"),
+            ("one\ntwo\nx\r\n", "1\n2\nx\r\n"),
+        ] {
+            std::fs::write(dir.path().join("a"), before).unwrap();
+            Patch::unrestricted().run(edit.clone(), &shop).await;
+            let now = std::fs::read_to_string(dir.path().join("a")).unwrap();
+            assert_eq!(now, after);
+        }
     }
 
     fn planned(original: &str, patches: Value) -> Result<String, String> {

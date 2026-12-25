@@ -1,0 +1,305 @@
+//! What the server asks the Windows helper to do, and the doing of it.
+//!
+//! One JSON object per line each way, matched by `id`. The handler is portable
+//! so the ordinary suite can test it without Windows.
+use crate::{GlobFilter, Hunt};
+use base64::{engine::general_purpose::STANDARD, Engine as _};
+use serde::{Deserialize, Serialize};
+use std::io;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, UNIX_EPOCH};
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Request {
+    pub id: u64,
+    pub op: Op,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Response {
+    pub id: u64,
+    pub result: Result<Reply, Failure>,
+}
+
+/// Paths are the helper's own (`C:\...`); the server translates.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum Op {
+    Read(PathBuf),
+    Write {
+        path: PathBuf,
+        body: String,
+    },
+    Stat(PathBuf),
+    List(PathBuf),
+    CreateDirs(PathBuf),
+    RemoveFile(PathBuf),
+    Rename {
+        from: PathBuf,
+        to: PathBuf,
+    },
+    RemoveTree(PathBuf),
+    Canonical(PathBuf),
+    Search(Search),
+    Git(Git),
+    /// Whether anything listens on a port: it comes back if so. Windows only.
+    PortTaken(u16),
+    /// Ends these jobs, and waits for their processes to exit. Windows only.
+    End(Vec<String>),
+    /// The ports each named job listens on. Windows only.
+    Listening(Vec<String>),
+}
+
+/// How `run` begins its message when the command was never started, and the
+/// code it exits with. A command can exit with that code itself.
+pub const NOT_RUN: &str = "The Windows helper could not run this: ";
+pub const NOT_RUN_CODE: i32 = 126;
+
+/// One command for `run`, which reads it from a file: WSL drops empty
+/// environment variables, and a review's GitHub lock-out is made of them.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Run {
+    pub job: String,
+    pub cwd: PathBuf,
+    /// Bash's own arguments, such as `-c` and the command.
+    pub args: Vec<String>,
+    pub env: Vec<(String, String)>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Search {
+    pub pattern: String,
+    pub root: PathBuf,
+    pub path: PathBuf,
+    pub include: Option<String>,
+    pub exclude: Option<String>,
+    pub max_results: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Git {
+    pub cwd: PathBuf,
+    pub args: Vec<String>,
+    pub env: Vec<(String, String)>,
+    pub timeout_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum Reply {
+    Done,
+    Bytes(String),
+    Text(String),
+    Path(PathBuf),
+    Stat(Stat),
+    Entries(Vec<(String, Stat)>),
+    Ports(Vec<Vec<u16>>),
+    Exit {
+        code: Option<i32>,
+        stdout: String,
+        stderr: String,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Stat {
+    pub is_dir: bool,
+    pub is_file: bool,
+    pub is_symlink: bool,
+    pub len: u64,
+    pub modified_ms: u64,
+}
+
+/// Why an operation failed. `missing` survives the trip because callers treat
+/// an absent file differently from an unreadable one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Failure {
+    pub missing: bool,
+    pub detail: String,
+}
+
+impl From<io::Error> for Failure {
+    fn from(e: io::Error) -> Self {
+        Self {
+            missing: matches!(
+                e.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            ),
+            detail: e.to_string(),
+        }
+    }
+}
+
+impl From<Failure> for io::Error {
+    fn from(f: Failure) -> Self {
+        let kind = if f.missing {
+            io::ErrorKind::NotFound
+        } else {
+            io::ErrorKind::Other
+        };
+        Self::new(kind, f.detail)
+    }
+}
+
+pub fn encode(bytes: &[u8]) -> String {
+    STANDARD.encode(bytes)
+}
+
+pub fn decode(text: &str) -> io::Result<Vec<u8>> {
+    STANDARD.decode(text).map_err(io::Error::other)
+}
+
+fn stat(meta: &std::fs::Metadata) -> Stat {
+    Stat {
+        is_dir: meta.is_dir(),
+        is_file: meta.is_file(),
+        is_symlink: meta.is_symlink(),
+        len: meta.len(),
+        modified_ms: meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_millis() as u64),
+    }
+}
+
+pub fn handle(op: Op) -> Result<Reply, Failure> {
+    Ok(match op {
+        Op::Read(path) => Reply::Bytes(encode(&std::fs::read(path)?)),
+        Op::Write { path, body } => {
+            std::fs::write(path, decode(&body)?)?;
+            Reply::Done
+        }
+        Op::Stat(path) => Reply::Stat(stat(&std::fs::metadata(path)?)),
+        Op::List(path) => Reply::Entries(readable(std::fs::read_dir(path)?)),
+        Op::CreateDirs(path) => {
+            std::fs::create_dir_all(path)?;
+            Reply::Done
+        }
+        Op::RemoveFile(path) => {
+            std::fs::remove_file(path)?;
+            Reply::Done
+        }
+        Op::Rename { from, to } => {
+            std::fs::rename(from, to)?;
+            Reply::Done
+        }
+        Op::RemoveTree(path) => {
+            std::fs::remove_dir_all(path)?;
+            Reply::Done
+        }
+        Op::Canonical(path) => Reply::Path(std::fs::canonicalize(path)?),
+        Op::Search(search) => Reply::Text(find(search)?),
+        Op::Git(git) => run_git(git)?,
+        Op::PortTaken(_) | Op::End(_) | Op::Listening(_) => {
+            return Err(io::Error::other("only the Windows helper can say").into());
+        }
+    })
+}
+
+/// The entries that can be looked at. One that cannot, such as a mount that
+/// has gone away, is left out rather than hiding everything beside it.
+fn readable(dir: std::fs::ReadDir) -> Vec<(String, Stat)> {
+    let look = |entry: std::fs::DirEntry| -> io::Result<(String, Stat)> {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        // Followed, as `Path::is_dir` is; a dangling link is itself.
+        let meta = std::fs::metadata(entry.path()).or_else(|_| entry.metadata())?;
+        let is_symlink = entry.file_type()?.is_symlink();
+        let stat = Stat {
+            is_symlink,
+            ..stat(&meta)
+        };
+        Ok((name, stat))
+    };
+    dir.flatten().filter_map(|entry| look(entry).ok()).collect()
+}
+
+fn find(search: Search) -> Result<String, Failure> {
+    let glob = |g: Option<String>| g.as_deref().map(GlobFilter::new).transpose();
+    let bad = |detail: String| Failure {
+        missing: false,
+        detail,
+    };
+    Ok(Hunt {
+        re: regex::Regex::new(&search.pattern).map_err(|e| bad(e.to_string()))?,
+        root: search.root,
+        search_path: search.path,
+        include: glob(search.include).map_err(bad)?,
+        exclude: glob(search.exclude).map_err(bad)?,
+        max_results: search.max_results,
+    }
+    .run())
+}
+
+fn run_git(git: Git) -> Result<Reply, Failure> {
+    if !Path::new(&git.cwd).is_dir() {
+        return Err(Failure {
+            missing: true,
+            detail: format!("{} is not a folder", git.cwd.display()),
+        });
+    }
+    let child = Command::new("git")
+        // Worktree paths under `.kingdom/<uuid>` pass Windows' 260 characters.
+        .args(["-c", "core.longpaths=true"])
+        .args(&git.args)
+        .envs(git.env)
+        .current_dir(&git.cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let (done, late) = std::sync::mpsc::channel::<()>();
+    let id = child.id();
+    if let Some(ms) = git.timeout_ms {
+        std::thread::spawn(move || {
+            use std::sync::mpsc::RecvTimeoutError::Timeout;
+            if late.recv_timeout(Duration::from_millis(ms)) == Err(Timeout) {
+                kill_tree(id);
+            }
+        });
+    }
+    let out = child.wait_with_output();
+    drop(done);
+    let out = out?;
+    Ok(Reply::Exit {
+        code: out.status.code(),
+        stdout: encode(&out.stdout),
+        stderr: encode(&out.stderr),
+    })
+}
+
+/// Git starts credential and transport helpers, so its children go too.
+fn kill_tree(id: u32) {
+    let id = id.to_string();
+    let _ = if cfg!(windows) {
+        Command::new("taskkill")
+            .args(["/T", "/F", "/PID", &id])
+            .stdout(Stdio::null())
+            .status()
+    } else {
+        Command::new("kill").arg(&id).status()
+    };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_entry_that_cannot_be_read_does_not_hide_the_others() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["a", "b", "c"] {
+            std::fs::create_dir(dir.path().join(name)).unwrap();
+        }
+        // The first read fetches every name, so the one deleted next is still
+        // listed, and cannot be looked at.
+        let mut listing = std::fs::read_dir(dir.path()).unwrap();
+        let first = listing.next().unwrap().unwrap().file_name();
+        let mut rest = ["a", "b", "c"].to_vec();
+        rest.retain(|name| first != *name);
+        std::fs::remove_dir(dir.path().join(rest[0])).unwrap();
+        let found = readable(listing);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].0, rest[1]);
+        assert!(found[0].1.is_dir);
+    }
+}

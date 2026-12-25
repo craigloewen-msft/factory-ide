@@ -809,6 +809,16 @@ async fn prepare(
     // filesystem, after he asked for isolation -- the one outcome this feature
     // must never produce silently: he would find out when it took the port he
     // was using, or deleted something he needed.
+    if isolation.is_isolated()
+        && crate::windows::project(std::path::Path::new(&workspace.path)).is_some()
+    {
+        return Err(settle(
+            plan_id.clone(),
+            Err(crate::llm::ModelError::Refused(
+                factory_core::Isolation::WINDOWS_WHY.into(),
+            )),
+        ));
+    }
     let is_subagent = snapshot(plan_id).map(|p| p.is_subagent()).unwrap_or(false);
     if isolation.is_isolated() && !is_subagent {
         let request = crate::namespaces::Request {

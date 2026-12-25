@@ -86,11 +86,20 @@ const MOST_UNTRACKED: usize = 500;
 pub async fn changes(workspace: &Workspace) -> ChangeSummary {
     let root = Path::new(&workspace.path);
 
-    if !root.is_dir() {
-        return ChangeSummary::nothing(
-            "—",
-            "This plan's workspace is no longer on disk, so there is nothing to compare.",
-        );
+    match crate::disk::stat(root) {
+        Ok(Some(m)) if m.is_dir => {}
+        Ok(_) => {
+            return ChangeSummary::nothing(
+                "—",
+                "This plan's workspace is no longer on disk, so there is nothing to compare.",
+            )
+        }
+        Err(e) => {
+            return ChangeSummary::nothing(
+                "—",
+                format!("This plan's workspace could not be read: {e}"),
+            )
+        }
     }
     if git(root, &["rev-parse", "--is-inside-work-tree"])
         .await
@@ -136,21 +145,37 @@ pub async fn changes(workspace: &Workspace) -> ChangeSummary {
 /// The whole change as one unified diff against the base, for the factory's
 /// guards (`factory_core::guards`). Untracked files are included as new
 /// files, every line added. `None` when there is nothing to compare: no
-/// workspace, no repository, no commits.
-pub async fn unified(workspace: &Workspace) -> Option<String> {
+/// workspace, no repository, no commits. `Err` when that could not be told,
+/// or the change could not be read whole: a guard must not pass on it.
+pub async fn unified(workspace: &Workspace) -> Result<Option<String>, String> {
     let root = Path::new(&workspace.path);
-    if !root.is_dir() {
-        return None;
+    let there = crate::disk::stat(root).map_err(|e| e.to_string())?;
+    if !there.is_some_and(|m| m.is_dir) {
+        return Ok(None);
     }
-    let against = default_branch(root, workspace).await?;
-    let mut out = git(root, &["diff", "--no-color", "-M", &against.commit])
-        .await
-        .ok()?;
-    let raw = git(root, &["ls-files", "--others", "--exclude-standard", "-z"])
-        .await
-        .unwrap_or_default();
+    // Asked first, and outright: `default_branch` reads a ref that will not
+    // resolve as one that is not there, which is right only if Git answers.
+    let asked = crate::disk::git(root, &["rev-parse", "--is-inside-work-tree"]).await;
+    if !asked.map_err(|e| e.to_string())?.success {
+        return Ok(None);
+    }
+    let Some(against) = default_branch(root, workspace).await else {
+        // No commits yet, or Git stopped answering part way.
+        let head = ["rev-parse", "--verify", "--quiet", "HEAD"];
+        let head = crate::disk::git(root, &head).await;
+        return match head.map_err(|e| e.to_string())?.success {
+            true => Err("the commit to compare against could not be read".into()),
+            false => Ok(None),
+        };
+    };
+    let mut out = git(root, &["diff", "--no-color", "-M", &against.commit]).await?;
+    let raw = git(root, &["ls-files", "--others", "--exclude-standard", "-z"]).await?;
     for path in untracked_paths(root, &raw).into_iter().take(MOST_UNTRACKED) {
-        let bytes = std::fs::read(root.join(path)).unwrap_or_default();
+        // One unreadable file (a dangling link, say) is still listed as new.
+        let bytes = match crate::disk::read(root.join(path)) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotConnected => return Err(e.to_string()),
+            read => read.unwrap_or_default(),
+        };
         out.push_str(&format!(
             "diff --git a/{path} b/{path}\nnew file mode 100644\n--- /dev/null\n+++ b/{path}\n"
         ));
@@ -165,7 +190,7 @@ pub async fn unified(workspace: &Workspace) -> Option<String> {
             out.push('\n');
         }
     }
-    Some(out)
+    Ok(Some(out))
 }
 
 /// One file's difference from the base, paired into side-by-side rows.
@@ -338,7 +363,7 @@ async fn versions(workspace: &Workspace, path: &str) -> Versions {
     let full = root.join(path);
     // A file deleted by the plan is empty on the new side rather than
     // unreadable -- the deletion is the thing being reviewed.
-    let after = match std::fs::read(&full) {
+    let after = match crate::disk::read(&full) {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
         Err(e) => return refused(DiffVerdict::Unreadable(e.to_string())),
@@ -684,7 +709,7 @@ async fn untracked(root: &Path) -> (Vec<ChangedFile>, bool) {
         .take(MOST_UNTRACKED)
         .map(|path| {
             let full = root.join(path);
-            let bytes = std::fs::read(&full).unwrap_or_default();
+            let bytes = crate::disk::read(&full).unwrap_or_default();
             let oversized = bytes.len() as u64 > MOST_BYTES;
             let binary = oversized || looks_binary(&bytes);
 
@@ -737,8 +762,9 @@ fn untracked_paths<'a>(root: &Path, raw: &'a str) -> Vec<&'a str> {
                 RECORDS.contains(&first)
                     && *profiles.entry(dir.to_path_buf()).or_insert_with(|| {
                         let d = root.join(dir);
-                        d.join("settings.json").is_file()
-                            && (d.join("kingdoms").is_dir() || d.join("realms").is_dir())
+                        crate::disk::is_file(d.join("settings.json"))
+                            && (crate::disk::is_dir(d.join("kingdoms"))
+                                || crate::disk::is_dir(d.join("realms")))
                     })
             })
         })
@@ -938,14 +964,11 @@ async fn blob(root: &Path, commit: &str, path: &str) -> Result<Option<Vec<u8>>, 
         return Ok(None);
     }
 
-    let output = tokio::process::Command::new("git")
-        .args(["cat-file", "blob", object])
-        .current_dir(root)
-        .output()
+    let output = crate::disk::git(root, &["cat-file", "blob", object])
         .await
         .map_err(|e| e.to_string())?;
 
-    if !output.status.success() {
+    if !output.success {
         return Err(String::from_utf8_lossy(&output.stderr).trim().to_string());
     }
 
@@ -958,14 +981,11 @@ async fn blob(root: &Path, commit: &str, path: &str) -> Result<Option<Vec<u8>>, 
 /// returns its own error type, which carries refusals this module has no use
 /// for, and this one is only ever asked whether the command worked.
 async fn git(cwd: &Path, args: &[&str]) -> Result<String, String> {
-    let output = tokio::process::Command::new("git")
-        .args(args)
-        .current_dir(cwd)
-        .output()
+    let output = crate::disk::git(cwd, args)
         .await
         .map_err(|e| e.to_string())?;
 
-    if !output.status.success() {
+    if !output.success {
         let message = String::from_utf8_lossy(&output.stderr).trim().to_string();
         return Err(if message.is_empty() {
             format!("`git {}` failed", args.join(" "))
@@ -1043,7 +1063,7 @@ mod tests {
             .collect();
         assert!(stray.is_empty(), "profile counted as work: {stray:?}");
 
-        let patch = unified(&workspace(root)).await.unwrap_or_default();
+        let patch = unified(&workspace(root)).await.unwrap().unwrap_or_default();
         assert!(
             !patch.contains("kingdoms/k") && !patch.contains(".factory/settings.json"),
             "profile in the patch:\n{patch}"

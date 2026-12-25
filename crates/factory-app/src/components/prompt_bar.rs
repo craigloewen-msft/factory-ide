@@ -887,6 +887,7 @@ pub(super) fn IsolationPicker(
 
     // `None` -> still asking; `Some(None)` -> available; `Some(Some(why))` -> not.
     let refusal = Signal::derive(move || match available.get() {
+        _ if city.get().is_some_and(|c| c.is_windows()) => Some(Isolation::WINDOWS_WHY.into()),
         Some(Ok(reason)) => reason,
         // A server that could not answer is treated as "cannot", with its own
         // words: the alternative is offering an option that then fails.

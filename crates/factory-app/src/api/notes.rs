@@ -60,11 +60,13 @@ pub async fn approve_plan(plan: String) -> Result<Plan, ServerFnError> {
         // disk before that becomes possible -- and `file_plan` is write-once,
         // so the copy made now is the copy that survives.
         match crate::tools::propose_plan::draft_body(&p.workspace)
-            .ok_or_else(|| {
-                std::io::Error::new(
-                    std::io::ErrorKind::NotFound,
-                    "this plan's draft is missing or empty",
-                )
+            .and_then(|body| {
+                body.ok_or_else(|| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::NotFound,
+                        "this plan's draft is missing or empty",
+                    )
+                })
             })
             .and_then(|body| crate::store::file_plan(&root, p, &body))
         {

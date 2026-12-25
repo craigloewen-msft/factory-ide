@@ -27,12 +27,25 @@ pub enum WorktreeError {
     NotARepo(String),
     #[error("could not run git: {0}")]
     Spawn(String),
+    #[error("could not look at {0}: {1}")]
+    Disk(PathBuf, std::io::Error),
     #[error("could not reclaim Rust build artifacts at {0}: {1}")]
     BuildArtifacts(PathBuf, std::io::Error),
     /// git's own refusal, passed through untouched -- it is nearly always more
     /// specific than anything this layer could say about it.
     #[error("git refused: {0}")]
     Git(String),
+}
+
+async fn remove_worktree(city_root: &Path, path: &str) -> Result<(), WorktreeError> {
+    crate::disk::remove_worktree(city_root, Path::new(path))
+        .await
+        .map_err(|e| WorktreeError::Git(e.to_string()))
+}
+
+/// What is at `path`, if anything. Not knowing is an error, never "gone".
+fn look(path: &Path) -> Result<Option<native_ops::helper::Stat>, WorktreeError> {
+    crate::disk::stat(path).map_err(|e| WorktreeError::Disk(path.to_path_buf(), e))
 }
 
 /// Prepares the workspace a prompt asked for.
@@ -58,7 +71,7 @@ pub async fn prepare(
         return Ok(Workspace::in_place(city_root.to_string_lossy()));
     }
 
-    if !city_root.join(".git").exists() {
+    if look(&city_root.join(".git"))?.is_none() {
         return Err(WorktreeError::NotARepo(
             city_root
                 .file_name()
@@ -164,7 +177,7 @@ fn plan_target(city_root: &Path, workspace: &Workspace) -> Option<PathBuf> {
 
 async fn remove_plan_target(path: PathBuf) -> Result<(), WorktreeError> {
     let shown = path.clone();
-    tokio::task::spawn_blocking(move || match std::fs::remove_dir_all(&path) {
+    tokio::task::spawn_blocking(move || match crate::disk::remove_dir_all(&path) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error),
@@ -190,22 +203,21 @@ async fn prune_orphaned_plan_targets(city_root: &Path) -> Result<usize, Worktree
     let targets = root.join("target/plans");
     let shown = targets.clone();
     tokio::task::spawn_blocking(move || -> std::io::Result<usize> {
-        let entries = match std::fs::read_dir(&targets) {
+        let entries = match crate::disk::read_dir(&targets) {
             Ok(entries) => entries,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
             Err(error) => return Err(error),
         };
 
         let mut removed = 0;
-        for entry in entries {
-            let entry = entry?;
-            if !entry.file_type()?.is_dir() {
+        for (name, entry) in entries {
+            if !entry.is_dir || entry.is_symlink {
                 continue;
             }
-            if root.join(WORKTREE_DIR).join(entry.file_name()).exists() {
+            if crate::disk::found(root.join(WORKTREE_DIR).join(&name))? {
                 continue;
             }
-            remove_plan_target_sync(entry.path())?;
+            remove_plan_target_sync(targets.join(&name))?;
             removed += 1;
         }
         Ok(removed)
@@ -218,7 +230,7 @@ async fn prune_orphaned_plan_targets(city_root: &Path) -> Result<usize, Worktree
 }
 
 fn remove_plan_target_sync(path: PathBuf) -> std::io::Result<()> {
-    match std::fs::remove_dir_all(path) {
+    match crate::disk::remove_dir_all(path) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error),
@@ -462,7 +474,7 @@ pub enum Ready {
 /// `git add -A` against the user's own staged changes.
 async fn checked_worktree(workspace: &Workspace) -> Result<&Path, WorktreeError> {
     let tree = Path::new(&workspace.path);
-    if !tree.join(".git").is_file()
+    if !look(&tree.join(".git"))?.is_some_and(|m| m.is_file)
         || git(tree, &["symbolic-ref", "--quiet", "HEAD"])
             .await?
             .trim()
@@ -597,11 +609,7 @@ pub async fn land(
         into: base.to_string(),
     };
     let cleanup = async {
-        git(
-            city_root,
-            &["worktree", "remove", "--force", &workspace.path],
-        )
-        .await?;
+        remove_worktree(city_root, &workspace.path).await?;
         git(city_root, &["branch", "-d", branch]).await
     }
     .await;
@@ -783,7 +791,7 @@ pub async fn push_fix(
         return Ok(Finish::Refused(why));
     }
     let worktree = PathBuf::from(&workspace.path);
-    if !worktree.is_dir() {
+    if !look(&worktree)?.is_some_and(|m| m.is_dir) {
         return Ok(Finish::Refused(format!(
             "This plan's checkout at {} is gone, so there is nothing to push.",
             workspace.path
@@ -847,11 +855,7 @@ pub async fn push_fix(
 
     // Pushed, so the checkout is done with. `-D`: the scratch branch was never
     // merged anywhere local, and its commit is safely on GitHub.
-    git(
-        city_root,
-        &["worktree", "remove", "--force", &workspace.path],
-    )
-    .await?;
+    remove_worktree(city_root, &workspace.path).await?;
     if let Some(branch) = workspace
         .branch
         .as_deref()
@@ -944,7 +948,7 @@ pub async fn catch_up_pull_request(
         .join(WORKTREE_DIR)
         .join(format!("catch-up-{scratch_name}"));
     let path = checkout.to_string_lossy().to_string();
-    let _ = git(city_root, &["worktree", "remove", "--force", &path]).await;
+    let _ = remove_worktree(city_root, &path).await;
     let result = async {
         git(
             city_root,
@@ -985,7 +989,7 @@ pub async fn catch_up_pull_request(
         })
     }
     .await;
-    let _ = git(city_root, &["worktree", "remove", "--force", &path]).await;
+    let _ = remove_worktree(city_root, &path).await;
     let _ = git(city_root, &["update-ref", "-d", &head_ref]).await;
     let _ = git(city_root, &["update-ref", "-d", &base_ref]).await;
     result
@@ -1065,8 +1069,9 @@ async fn rebase_one(city_root: &Path, commit: &str, onto: &str) -> Result<String
     let git_dir = git(city_root, &["rev-parse", "--absolute-git-dir"])
         .await
         .map_err(|e| e.to_string())?;
-    let tree = Path::new(git_dir.trim()).join(format!("factory-publish-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&tree);
+    let tree = crate::disk::printed(city_root, &git_dir)
+        .join(format!("factory-publish-{}", std::process::id()));
+    let _ = crate::disk::remove_dir_all(&tree);
     let tree_s = tree.display().to_string();
     git(
         city_root,
@@ -1081,34 +1086,28 @@ async fn rebase_one(city_root: &Path, commit: &str, onto: &str) -> Result<String
             .map_err(|e| e.to_string()),
         Err(e) => Err(format!("the fix does not apply to origin's latest: {e}")),
     };
-    let _ = git(city_root, &["worktree", "remove", "--force", &tree_s]).await;
+    let _ = remove_worktree(city_root, &tree_s).await;
     head.map(|h| h.trim().to_string())
 }
 
 /// Runs `git push`, never prompting, within [`PUSH_PATIENCE`]. `Err` carries
 /// what git said.
 async fn push(worktree: &Path, target: &str, refspec: &str) -> Result<(), String> {
-    let mut command = tokio::process::Command::new("git");
-    command
-        .args(["push", "--porcelain", target, refspec])
-        .current_dir(worktree)
-        // There is no terminal to type a password into. Without this a
-        // missing credential hangs until the timeout instead of saying so.
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env("GCM_INTERACTIVE", "never")
-        .stdin(std::process::Stdio::null())
-        .kill_on_drop(true);
-    let output = match tokio::time::timeout(PUSH_PATIENCE, command.output()).await {
-        Err(_) => {
+    let args = ["push", "--porcelain", target, refspec];
+    // There is no terminal to type a password into. Without this a missing
+    // credential hangs until the timeout instead of saying so.
+    let quiet = [("GIT_TERMINAL_PROMPT", "0"), ("GCM_INTERACTIVE", "never")];
+    let output = match crate::disk::git_with(worktree, &args, &quiet, Some(PUSH_PATIENCE)).await {
+        Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
             return Err(format!(
                 "GitHub did not answer within {} seconds.",
                 PUSH_PATIENCE.as_secs()
             ))
         }
-        Ok(Err(e)) => return Err(format!("git could not be run: {e}")),
-        Ok(Ok(output)) => output,
+        Err(e) => return Err(format!("git could not be run: {e}")),
+        Ok(output) => output,
     };
-    if output.status.success() {
+    if output.success {
         return Ok(());
     }
     let said = format!(
@@ -1217,8 +1216,8 @@ pub async fn archive(
         Ok(body) if !body.trim().is_empty() => {
             let written = patch_path
                 .parent()
-                .is_none_or(|d| std::fs::create_dir_all(d).is_ok())
-                && std::fs::write(patch_path, &body).is_ok();
+                .is_none_or(|d| crate::disk::create_dir_all(d).is_ok())
+                && crate::disk::write(patch_path, &body).is_ok();
             written.then(|| patch_path.to_string_lossy().to_string())
         }
         // A plan that changed nothing has no patch, and that is not a failure.
@@ -1229,11 +1228,7 @@ pub async fn archive(
 
     reclaim_plan_target(city_root, workspace).await?;
 
-    let removal = git(
-        city_root,
-        &["worktree", "remove", "--force", &workspace.path],
-    )
-    .await;
+    let removal = remove_worktree(city_root, &workspace.path).await;
     // Windows can remove the .git link and unregister the worktree before
     // failing to delete an open file. A retry in that directory would now
     // operate on the parent checkout. Settle only with a verified branch.
@@ -1303,34 +1298,31 @@ pub async fn close_review(
     let worktree = PathBuf::from(&workspace.path);
 
     let mut patch = None;
-    if worktree.is_dir() {
+    if look(&worktree)?.is_some() {
         // Tracked changes only: untracked files in a review checkout are build
         // output, `node_modules` and the like, and none of it is the agent's
         // work worth keeping.
-        if let Ok(diff) = git(&worktree, &["diff", "--binary", "HEAD"]).await {
-            if !diff.trim().is_empty() {
-                let written = patch_path
-                    .parent()
-                    .is_none_or(|d| std::fs::create_dir_all(d).is_ok())
-                    && std::fs::write(patch_path, &diff).is_ok();
-                if !written {
-                    return Ok(Finish::Refused(format!(
-                        "The agent left changes in this review's checkout and they could \
-                         not be saved to {}, so the checkout was left where it is. Look at \
-                         {} before closing it.",
-                        patch_path.display(),
-                        workspace.path
-                    )));
-                }
-                patch = Some(patch_path.to_string_lossy().to_string());
+        // Asked before the checkout goes: a diff that could not be read is not
+        // an empty one.
+        let diff = git(&worktree, &["diff", "--binary", "HEAD"]).await?;
+        if !diff.trim().is_empty() {
+            let written = patch_path
+                .parent()
+                .is_none_or(|d| crate::disk::create_dir_all(d).is_ok())
+                && crate::disk::write(patch_path, &diff).is_ok();
+            if !written {
+                return Ok(Finish::Refused(format!(
+                    "The agent left changes in this review's checkout and they could \
+                     not be saved to {}, so the checkout was left where it is. Look at \
+                     {} before closing it.",
+                    patch_path.display(),
+                    workspace.path
+                )));
             }
+            patch = Some(patch_path.to_string_lossy().to_string());
         }
 
-        git(
-            city_root,
-            &["worktree", "remove", "--force", &workspace.path],
-        )
-        .await?;
+        remove_worktree(city_root, &workspace.path).await?;
     } else {
         // Already gone -- removed by hand, perhaps. Tidy git's record of it so
         // the branch below can be deleted.
@@ -1383,7 +1375,7 @@ async fn head_of(repo: &Path) -> Result<String, WorktreeError> {
 /// typing one that does not. A non-git or unreadable folder yields an empty list
 /// rather than an error: the picker simply has nothing to offer, which is true.
 pub async fn branches(city_root: &Path) -> Vec<String> {
-    if !city_root.join(".git").exists() {
+    if !crate::disk::exists(city_root.join(".git")) {
         return Vec::new();
     }
 
@@ -1443,7 +1435,7 @@ fn exclude_worktree_dir(city_root: &Path) {
     // place, that folder is the user's own, and it may well not be a repo --
     // the isolated path refuses such a city before reaching here, the in-place
     // path does not.
-    if !city_root.join(".git").exists() {
+    if !crate::disk::exists(city_root.join(".git")) {
         return;
     }
 
@@ -1451,7 +1443,11 @@ fn exclude_worktree_dir(city_root: &Path) {
     let keep = format!("!{}", factory_core::services::MANIFEST_PATH);
     let exclude = city_root.join(".git").join("info").join("exclude");
 
-    let previous = std::fs::read_to_string(&exclude).unwrap_or_default();
+    // Rewritten whole below, so one that could not be read is left alone.
+    let Ok(previous) = crate::disk::read_optional(&exclude) else {
+        return;
+    };
+    let previous = previous.unwrap_or_default();
     if previous.lines().any(|l| l.trim() == contents) {
         return;
     }
@@ -1466,13 +1462,13 @@ fn exclude_worktree_dir(city_root: &Path) {
         .collect::<Vec<_>>()
         .join("\n");
 
-    let _ = std::fs::create_dir_all(exclude.parent().unwrap_or(city_root));
+    let _ = crate::disk::create_dir_all(exclude.parent().unwrap_or(city_root));
     let separator = if carried.is_empty() || carried.ends_with('\n') {
         ""
     } else {
         "\n"
     };
-    let _ = std::fs::write(
+    let _ = crate::disk::write(
         &exclude,
         format!(
             "{carried}{separator}# Kingdom IDE worktrees, but not the project's \
@@ -1522,14 +1518,11 @@ pub async fn catch_up_after_merge(city_root: &Path, remote: &str, base: &str) ->
 }
 
 async fn git(cwd: &Path, args: &[&str]) -> Result<String, WorktreeError> {
-    let output = tokio::process::Command::new("git")
-        .args(args)
-        .current_dir(cwd)
-        .output()
+    let output = crate::disk::git(cwd, args)
         .await
         .map_err(|e| WorktreeError::Spawn(e.to_string()))?;
 
-    if !output.status.success() {
+    if !output.success {
         let message = String::from_utf8_lossy(&output.stderr).trim().to_string();
         return Err(WorktreeError::Git(if message.is_empty() {
             format!("`git {}` failed", args.join(" "))
@@ -2371,6 +2364,7 @@ mod tests {
 
         // What `finish_plan` does, in the order it does it.
         let kept = crate::tools::propose_plan::draft_body(&workspace)
+            .unwrap()
             .expect("the draft is readable while the worktree stands");
 
         let patch_path = dir.path().join("archive").join("plan-1.patch");
@@ -2383,7 +2377,9 @@ mod tests {
             "the draft goes with the checkout -- this is what filing exists to survive"
         );
         assert!(
-            crate::tools::propose_plan::draft_body(&workspace).is_none(),
+            crate::tools::propose_plan::draft_body(&workspace)
+                .unwrap()
+                .is_none(),
             "and there is nothing left to read afterwards"
         );
         assert!(

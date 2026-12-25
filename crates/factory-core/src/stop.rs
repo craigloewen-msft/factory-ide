@@ -342,7 +342,7 @@ pub fn remedies(item: &WorkItem) -> Vec<RemedyOption> {
         ],
         StopKind::ResourceCollision => {
             let mut v = Vec::new();
-            if item.effective_isolation() == Isolation::Shared {
+            if item.effective_isolation() == Isolation::Shared && !item.project.is_windows() {
                 v.push(option(
                     RemedyKind::OwnNetwork,
                     "Give it a network of its own",

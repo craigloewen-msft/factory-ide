@@ -102,6 +102,7 @@ impl Tool for Search {
             None => root.clone(),
         };
 
+        let text = |name: &str| input.get(name).and_then(Value::as_str).map(str::to_string);
         let glob = |pattern: Option<&str>| {
             pattern
                 .map(GlobFilter::new)
@@ -124,6 +125,22 @@ impl Tool for Search {
             .get("max_results")
             .and_then(Value::as_u64)
             .map_or(DEFAULT_MAX_RESULTS, |n| (n as usize).max(1));
+
+        // A Windows project is walked by its helper: the same walk, natively.
+        let asked = crate::disk::search(native_ops::helper::Search {
+            pattern: pattern.to_string(),
+            root: root.clone(),
+            path: search_path.clone(),
+            include: text("include"),
+            exclude: text("exclude"),
+            max_results,
+        });
+        if let Some(found) = asked.await {
+            return match found {
+                Ok(output) => ToolOutcome::done(output),
+                Err(e) => Refusal::Refused(format!("the search did not finish: {e}")).into(),
+            };
+        }
 
         let hunt = Hunt {
             re,

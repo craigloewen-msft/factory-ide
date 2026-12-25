@@ -232,9 +232,19 @@ async fn publish_issue_fix(item: &WorkItem, city_root: &Path, number: u64, commi
 
 /// Compiles a Rust project rebased onto a moved base. `Some` is why it must go
 /// back to Build; a project that is not Rust is not checked.
-async fn check_after_rebase(id: &factory_core::WorkItemId, tree: &Path) -> Option<String> {
-    if !tree.join("Cargo.toml").is_file() {
-        return None;
+pub(crate) async fn check_after_rebase(
+    id: &factory_core::WorkItemId,
+    tree: &Path,
+) -> Option<String> {
+    match crate::disk::stat(tree.join("Cargo.toml")) {
+        Ok(Some(m)) if m.is_file => {}
+        Ok(_) => return None,
+        Err(e) => {
+            return Some(format!(
+                "The work could not be checked after the rebase, because its files could not \
+                 be read: {e}"
+            ))
+        }
     }
     super::engine::note_doing(id, Some("compiling the work on the latest base".into()));
     let started = super::engine::note_command_started(
@@ -243,15 +253,24 @@ async fn check_after_rebase(id: &factory_core::WorkItemId, tree: &Path) -> Optio
         "cargo check --workspace --all-targets",
     );
     // Use the same target as Build, not one inherited from an outer build.
-    let mut cargo = tokio::process::Command::new("cargo");
-    if let Some(target) = crate::tools::plan_cargo_target(tree) {
-        cargo.env("CARGO_TARGET_DIR", target);
-    }
-    cargo
-        .args(["check", "--workspace", "--all-targets", "--quiet"])
-        .current_dir(tree)
-        .stdin(std::process::Stdio::null());
-    let out = super::console::capture(id, started, &mut cargo).await;
+    let env = crate::tools::plan_cargo_target(tree)
+        .map(|target| ("CARGO_TARGET_DIR".into(), target.display().to_string()))
+        .into_iter()
+        .collect();
+    let check = "exec cargo check --workspace --all-targets --quiet";
+    let job = format!("factory-check-{}", uuid::Uuid::new_v4());
+    let out = match crate::windows::shell(&job, tree, vec![], &["-c", check], env) {
+        Ok((argv, env)) => {
+            let mut cargo = tokio::process::Command::new(&argv[0]);
+            cargo
+                .args(&argv[1..])
+                .envs(env)
+                .current_dir(tree)
+                .stdin(std::process::Stdio::null());
+            super::console::capture(id, started, &mut cargo).await
+        }
+        Err(e) => Err(e),
+    };
     let (code, why) = match out {
         Ok(o) if o.status.success() => (0, None),
         Ok(o) => {

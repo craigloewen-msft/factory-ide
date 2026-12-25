@@ -274,6 +274,38 @@ impl Kingdom {
         self.plans.iter().find(|p| &p.id == id)
     }
 
+    /// The plan `id` works for: itself, or for a subagent the one at the top of
+    /// the chain that sent it. Bounded like [`Self::managing_item`].
+    pub fn root_of<'a>(&'a self, id: &'a PlanId) -> &'a PlanId {
+        let mut root = id;
+        for _ in 0..16 {
+            match self.plan(root).and_then(|p| p.spawned_by.as_ref()) {
+                Some(sent) => root = &sent.parent,
+                None => break,
+            }
+        }
+        root
+    }
+
+    /// Every plan at work in `id`'s checkout: itself, the subagents under it,
+    /// and discussions of the item it runs.
+    pub fn sharing_checkout(&self, id: &PlanId) -> Vec<PlanId> {
+        let item = self.plan(id).and_then(|p| p.managed_by.as_ref());
+        let mut all = vec![id.clone()];
+        all.extend(
+            self.plans
+                .iter()
+                .filter(|p| &p.id != id)
+                .filter(|p| {
+                    let root = self.root_of(&p.id);
+                    let discusses = self.plan(root).and_then(|r| r.discusses.as_ref());
+                    root == id || (item.is_some() && discusses == item)
+                })
+                .map(|p| p.id.clone()),
+        );
+        all
+    }
+
     /// The work item `id` is spending for: its own, or -- for a subagent such
     /// as a browser test -- the nearest parent's. Bounded so a bad chain of
     /// parents cannot loop.

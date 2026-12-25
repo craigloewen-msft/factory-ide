@@ -278,6 +278,20 @@ fn ProjectRow(
     project: ProjectIsolation,
     refresh: impl Fn() + Copy + Send + Sync + 'static,
 ) -> impl IntoView {
+    if project.id.is_windows() {
+        return view! {
+            <tbody>
+                <tr>
+                    <td><b>{project.name}</b></td>
+                    <td>{label(false)}</td>
+                    <td>{label(false)}</td>
+                    <td><span class="pill">"Fixed"</span></td>
+                    <td class="sub">{Isolation::WINDOWS_WHY}</td>
+                </tr>
+            </tbody>
+        }
+        .into_any();
+    }
     let initial = project.choice.unwrap_or(Isolation::PROJECT_DEFAULT);
     let custom = project.choice.is_some();
     let editing = RwSignal::new(false);
@@ -346,4 +360,5 @@ fn ProjectRow(
             {move || error.get().map(|why| view! { <tr><td colspan="5" class="red" role="alert">{why}</td></tr> })}
         </tbody>
     }
+    .into_any()
 }

@@ -126,6 +126,21 @@ impl Isolation {
         }
     }
 
+    /// Why a Windows project's work cannot be walled off.
+    pub const WINDOWS_WHY: &str = "Windows projects run directly on this machine: private \
+         networks and isolated files are Linux features.";
+
+    /// What a Windows project gets when this was asked for. Namespaces are
+    /// Linux's, so a network of its own is given up; a filesystem of its own is
+    /// a safeguard, so that is kept, and the work refused where it would start.
+    pub fn on_windows(self) -> Self {
+        if self.is_sealed() {
+            self
+        } else {
+            Self::Shared
+        }
+    }
+
     /// The stronger of the two: a rung up the ladder never comes back down.
     pub fn at_least(self, other: Isolation) -> Isolation {
         let rank = |i: Isolation| match i {

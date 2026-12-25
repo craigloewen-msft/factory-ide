@@ -115,7 +115,8 @@ async fn from_workspace(workspace: &factory_core::Workspace, path: &str) -> Resp
     // Missing is ordinary, not exceptional: a merged or archived plan has had
     // its worktree cleared away, and the conversation renders that as words rather
     // than as a broken image.
-    let Ok(bytes) = tokio::fs::read(&resolved).await else {
+    let read = tokio::task::spawn_blocking(move || crate::disk::read(resolved)).await;
+    let Ok(Ok(bytes)) = read else {
         return (StatusCode::NOT_FOUND, "That file is no longer there.").into_response();
     };
 

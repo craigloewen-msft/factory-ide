@@ -90,7 +90,8 @@ pub async fn finish_plan(plan: String, how: Disposition) -> Result<Plan, ServerF
     // kilobytes that turn out not to be needed costs nothing; discovering after
     // a successful teardown that the file should have been read costs the
     // document.
-    let draft = crate::tools::propose_plan::draft_body(&workspace);
+    let draft = crate::tools::propose_plan::draft_body(&workspace)
+        .map_err(|e| ServerFnError::new(format!("This plan's draft could not be read: {e}")))?;
 
     // The user's own shell in this plan goes first of all. It has the worktree
     // as its working directory, so `git worktree remove` below would be
@@ -169,6 +170,7 @@ pub(crate) async fn conclude(
     // settled plan's Chrome is holding nine processes and most of a gigabyte on
     // behalf of work that is over.
     if settled {
+        crate::factory::leases::release_all(plan_id.as_str());
         crate::tools::tmux::dismiss(plan_id).await;
         crate::tools::browser::dismiss(plan_id).await;
     }

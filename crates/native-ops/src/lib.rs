@@ -6,6 +6,8 @@ use std::fmt::Write as _;
 use std::io::{BufRead, Read};
 use std::path::{Path, PathBuf};
 
+pub mod helper;
+
 /// Folder inside a city where isolated worktrees are cut.
 pub const WORKTREE_DIR: &str = ".kingdom";
 
@@ -273,5 +275,28 @@ mod tests {
         .run();
         assert_eq!(output, "space é/one.rs:2: needle");
         assert!(GlobFilter::new("[").is_err());
+    }
+
+    #[test]
+    fn the_helper_round_trips_a_file_and_says_when_one_is_missing() {
+        use helper::{decode, encode, handle, Op, Reply};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.txt");
+        let write = Op::Write {
+            path: path.clone(),
+            body: encode(b"one\r\ntwo\xff"),
+        };
+        // Across the wire and back, as the server sends it.
+        let write = serde_json::from_str(&serde_json::to_string(&write).unwrap()).unwrap();
+        assert_eq!(handle(write).unwrap(), Reply::Done);
+        let Reply::Bytes(body) = handle(Op::Read(path)).unwrap() else {
+            panic!("a read answers with bytes")
+        };
+        assert_eq!(decode(&body).unwrap(), b"one\r\ntwo\xff");
+        assert!(
+            handle(Op::Read(dir.path().join("none")))
+                .unwrap_err()
+                .missing
+        );
     }
 }

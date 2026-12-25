@@ -553,7 +553,7 @@ fn WindowsProjects(
                     <button class="btn primary" disabled=move || pending.get() || path.get().trim().is_empty()>"Add"</button>
                 </div>
             </form>
-            <div class="muted small">"Uses the original checkout. Work orders run in WSL."</div>
+            <div class="muted small">"Uses the original checkout. Work orders run on Windows."</div>
             <Show when=move || pending.get()><div role="status">"Updating projects…"</div></Show>
             {move || error.get().map(|message| view! { <div role="alert">{message}</div> })}
             <div aria-live="polite">

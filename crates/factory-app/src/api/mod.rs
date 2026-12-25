@@ -112,7 +112,7 @@ pub(crate) mod tests {
 
         let found = |k: &Kingdom| {
             draft_workspace(k, &PlanId::new("p1"))
-                .and_then(|w| crate::tools::propose_plan::draft_body(&w))
+                .and_then(|w| crate::tools::propose_plan::draft_body(&w).unwrap())
         };
         assert_eq!(found(&kingdom), None, "no draft yet");
 
@@ -1195,7 +1195,10 @@ pub(crate) mod tests {
 #[server(PlanDraft, "/api")]
 pub async fn plan_draft(plan: String) -> Result<Option<String>, ServerFnError> {
     let workspace = draft_workspace(&*lock()?, &PlanId::new(plan));
-    Ok(workspace.and_then(|w| crate::tools::propose_plan::draft_body(&w)))
+    match workspace {
+        Some(w) => crate::tools::propose_plan::draft_body(&w).map_err(ServerFnError::new),
+        None => Ok(None),
+    }
 }
 
 /// Where [`plan_draft`] looks: the plan's workspace, grounded at the root.

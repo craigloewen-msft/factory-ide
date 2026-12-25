@@ -541,11 +541,9 @@ their own to enter, so there is nothing to gain and a subprocess to lose.
 ## Windows projects: one server, not two
 
 A project on a Windows drive can be registered beside the Linux ones
-(`projects.rs`), but its plans still run in WSL against `/mnt/c`, which is slow:
-in WO-305's trial a search took 7.6 s that way and 1.2 s through a native helper.
-The obvious fix is a second copy of the server, compiled for Windows, with the
-browser choosing between them. It was considered in WO-363 and turned down.
-**None of the routing described below is built yet.**
+(`projects.rs`). The server stays in WSL, and that project's work goes through a
+small Windows program, `crates/windows-helper`. A second copy of the server,
+compiled for Windows, was considered in WO-363 and turned down.
 
 **The compiler is not the obstacle.** A type check of the server for
 `x86_64-pc-windows-gnu` finds 23 errors in seven files, in three rounds as each
@@ -577,38 +575,65 @@ a second server would normally notice a port in use. What is left is the gap
 between the grant and the dev server binding, and only for items on the shared
 network whose line declares ports.
 
-**So the choice belongs below the server, once per project.** One server in WSL
-keeps the state. A small Windows executable, built from the same Rust source,
-does the work that touches a Windows project's files and processes.
-`tools::invoke` already makes this kind of choice for a sealed plan, sending a
-`Request` to another process and reading back a `ToolOutcome` (`tools::inside`).
-That covers only `read_file`, `patch`, `search` and `read_image`
-(`inside::runs_inside`); `bash` and long-running processes need new routing.
-`native-ops` holds the portable search, and its `interop` example is the trial
-of such a helper.
+**So the choice is made below the server, once per project.** `windows.rs` keeps
+the registered checkouts and answers one question: is this path in one of them?
+Everything else asks it.
 
-Code outside `tools::invoke` needs the same choice. The places found so far:
+| What | Where it is routed |
+|---|---|
+| File reads, writes and deletes | `disk.rs`, named like `std::fs` |
+| Git | `disk::git`: Git for Windows there, WSL's Git elsewhere |
+| Search | `disk::search`, the same `native-ops` walk on either side |
+| Shell, QC checks, the check before shipping, the user's terminal | `windows::shell` |
+| Dev servers | `Project::launch`, inside the plan's usual `tmux` window |
 
-- **Checks.** `factory/executors.rs` starts `bash -lc` for a line's checks and
-  the repro, and `factory/ship.rs` starts `cargo check` after the rebase. If
-  these stay in WSL, agents build with the Windows toolchain and QC verifies
-  with the Linux one.
-- **Git.** `worktree.rs` and `review.rs` run it directly, nearly always through
-  one private `git` function in each. Both must use the Windows Git for a
-  Windows project, or two installations write one worktree's index.
-  `factory/watch.rs`, `github.rs` and `projects.rs` also start `git` themselves.
-- **Direct file access** in `worktree.rs`, `review.rs`, `scan.rs`, `skills.rs`
-  and `artifact.rs`, and the charter read in `factory/runs.rs`.
+The helper has two modes. `serve` is one warm process that answers JSON lines on
+stdin and stdout (`native_ops::helper`). `run` starts one command in Git Bash
+inside a Windows job object, so killing the WSL side ends everything the command
+started. Its command and environment travel in a file, because WSL drops empty
+variables and a review's GitHub lock-out is made of them.
 
-A Windows project gives up some things, and the screen should say so:
+The server carries the helper's source and builds it with the user's Windows
+Rust (`cargo +stable`), once per version of that source, into
+`%LOCALAPPDATA%\Factory\helper\<hash>`. **There is no fallback.** If the helper
+cannot be built or started, the call fails and says why. A call lost with a
+helper that died is not sent again, since a write may already have happened.
+
+**A worktree in use.** Windows will not delete a folder that is any process's
+working directory, and an open page asks Git what changed there every few
+seconds. `disk::remove_worktree` waits for the Factory's own Git calls to leave,
+holds new ones back, and retries for a few seconds for anything else.
+
+**"Not there" and "could not ask" are different answers.** `disk::exists`,
+`is_dir` and `is_file` say `false` for both, so use them only where a wrong
+`false` does no harm. Code that decides something by a file's absence, such as
+whether to run a check or rewrite a manifest, uses `disk::stat`, `found` or
+`read_optional`, which return the helper's failure as an error. Likewise
+`windows::never_ran` tells a command that failed from one that never started.
+
+**Ports.** A Windows project's dev servers share the machine's ports, so they are
+in the lease book. `tmux_run` takes a `port`, which is claimed before the server
+starts and let go if the server does not start or ends. A subagent's port is
+leased to its parent's work, and what it runs is stopped with its parent.
+`leases::watch_windows_servers` also reads what each server's job is
+listening on, which finds undeclared ports and puts the book right after a
+restart. The job's name is kept on its `tmux` window for that. A port is tested
+on both sides, because one bound in WSL can look free from Windows.
+
+What a Windows project gives up:
 
 - **No network or machine of its own.** Namespaces are a Linux kernel feature.
-- **No browser from an isolated plan, as things stand.** A Windows server on
-  `127.0.0.1` answered `curl` from WSL's own network. From an isolated plan,
-  `127.0.0.1` and `10.0.2.2` both failed; `slirp4netns` runs with
-  `--disable-host-loopback`. The Windows machine's LAN address and a relay on
-  the host are untested, so until one is shown to work, use the shared network.
-- **No `tmux`.** The helper has to supervise long-running processes itself.
+  Its work runs directly on this machine, and work that must be sealed is refused
+  (`runs::refuse_sealed_on_windows`).
+- **Registration still checks the checkout with WSL's Git**, so that opening a
+  folder never waits for the helper to build.
+
+The tests against real Windows are in `windows_tests.rs`. They are ignored by
+default:
+
+```bash
+cargo test -p factory-app --no-default-features --features ssr --lib windows_tests -- --ignored --test-threads=1
+```
 
 ## A database of the city's own
 

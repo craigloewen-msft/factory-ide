@@ -383,6 +383,9 @@ pub(crate) fn direct_isolation(
     if k.city(project).is_none() {
         return Err(fail("No such project in this factory."));
     }
+    if project.is_windows() {
+        return Ok(factory_core::Isolation::Shared);
+    }
     let choices =
         crate::profile::project_isolations(std::path::Path::new(&k.root)).map_err(fail)?;
     Ok(factory_core::Isolation::PROJECT_DEFAULT.for_project(choices.get(project).copied()))
@@ -406,6 +409,9 @@ pub async fn set_project_isolation(
         return Err(fail(
             "This project is no longer open. Refresh Plant and try again.",
         ));
+    }
+    if project.is_windows() {
+        return Err(fail(factory_core::Isolation::WINDOWS_WHY));
     }
     crate::profile::save_project_isolation(std::path::Path::new(&k.root), project, mode)
         .map_err(fail)
@@ -471,6 +477,11 @@ pub async fn plant_status(project: String) -> Result<factory_core::PlantStatus, 
             crate::profile::project_isolations(std::path::Path::new(&k.root)).map_err(fail)?;
         for c in k.cities.iter().filter(|c| project.includes(&c.id)) {
             let choice = choices.get(&c.id).copied();
+            let expected = if c.id.is_windows() {
+                factory_core::Isolation::Shared
+            } else {
+                choice.unwrap_or(factory_core::Isolation::PROJECT_DEFAULT)
+            };
             projects.push(ProjectIsolation {
                 id: c.id.clone(),
                 name: k.project_label(c),
@@ -481,18 +492,17 @@ pub async fn plant_status(project: String) -> Result<factory_core::PlantStatus, 
                 if item.is_some_and(|i| i.state.is_settled() || i.run.as_ref() != Some(&p.id)) {
                     continue;
                 }
-                let reason =
-                    if p.isolation == choice.unwrap_or(factory_core::Isolation::PROJECT_DEFAULT) {
-                        None
-                    } else if let Some(i) = item {
-                        Some(if i.isolation == Some(p.isolation) {
-                            "Order requires stronger isolation".into()
-                        } else {
-                            format!("{} · saved settings", i.line.name)
-                        })
+                let reason = if p.isolation == expected {
+                    None
+                } else if let Some(i) = item {
+                    Some(if i.isolation == Some(p.isolation) {
+                        "Order requires stronger isolation".into()
                     } else {
-                        Some("Launch settings".into())
-                    };
+                        format!("{} · saved settings", i.line.name)
+                    })
+                } else {
+                    Some("Launch settings".into())
+                };
                 runs.push(RunIsolation {
                     project: k.project_label(c),
                     plan: p.id.clone(),

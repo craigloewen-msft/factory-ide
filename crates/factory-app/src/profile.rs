@@ -288,7 +288,10 @@ type Overrides = std::collections::BTreeMap<factory_core::CityId, factory_core::
 /// A missing file means no overrides. A broken one must not silently weaken
 /// isolation or be overwritten on the next edit.
 pub fn project_isolations(root: &Path) -> Result<Overrides, String> {
-    project_choices(root, "isolation.json")
+    let mut choices: Overrides = project_choices(root, "isolation.json")?;
+    // Chosen before Windows projects ran on Windows; not a choice now.
+    choices.retain(|project, _| !project.is_windows());
+    Ok(choices)
 }
 
 type AutoRun = std::collections::BTreeSet<factory_core::CityId>;

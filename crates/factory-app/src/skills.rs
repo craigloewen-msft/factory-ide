@@ -123,27 +123,27 @@ struct Seen {
 /// subdirectory contributes `parent:child`, which is how a bundle of related
 /// skills stays addressable without flattening its names into the global set.
 fn collect(dir: &Path, namespace: &str, found: &mut Vec<Skill>, seen: &mut Seen) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
+    let Ok(entries) = crate::disk::read_dir(dir) else {
         return;
     };
 
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if !path.is_dir() {
+    for (name, entry) in entries {
+        let path = dir.join(name);
+        if !entry.is_dir {
             continue;
         }
 
         let manifest = path.join("SKILL.md");
-        if !manifest.is_file() {
+        if !crate::disk::is_file(&manifest) {
             continue;
         }
 
-        let canonical = std::fs::canonicalize(&manifest).unwrap_or_else(|_| manifest.clone());
+        let canonical = crate::disk::canonicalize(&manifest).unwrap_or_else(|_| manifest.clone());
         if !seen.paths.insert(canonical) {
             continue;
         }
 
-        let Ok(content) = std::fs::read_to_string(&manifest) else {
+        let Ok(content) = crate::disk::read_to_string(&manifest) else {
             continue;
         };
 
@@ -171,7 +171,7 @@ fn collect(dir: &Path, namespace: &str, found: &mut Vec<Skill>, seen: &mut Seen)
         }
 
         let nested = path.join("skills");
-        if nested.is_dir() {
+        if crate::disk::is_dir(&nested) {
             collect(&nested, &name, found, seen);
         }
     }
@@ -181,10 +181,10 @@ fn collect(dir: &Path, namespace: &str, found: &mut Vec<Skill>, seen: &mut Seen)
 fn scan(base: &Path, found: &mut Vec<Skill>, seen: &mut Seen) {
     for subdir in SKILL_DIRS {
         let dir = base.join(subdir);
-        if !dir.is_dir() {
+        if !crate::disk::is_dir(&dir) {
             continue;
         }
-        let canonical = std::fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
+        let canonical = crate::disk::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
         if !seen.dirs.insert(canonical) {
             continue;
         }
@@ -226,10 +226,10 @@ pub fn discover_with_home(from: &Path, home: Option<&Path>) -> Vec<Skill> {
         here = dir.parent().map(Path::to_path_buf);
     }
 
-    if let Ok(children) = std::fs::read_dir(from) {
-        for child in children.flatten() {
-            if child.path().is_dir() {
-                scan(&child.path(), &mut found, &mut seen);
+    if let Ok(children) = crate::disk::read_dir(from) {
+        for (name, child) in children {
+            if child.is_dir {
+                scan(&from.join(name), &mut found, &mut seen);
             }
         }
     }
@@ -268,7 +268,7 @@ pub fn invoke(name: &str, arguments: &str, skills: &[Skill]) -> Result<String, S
         ));
     };
 
-    let raw = std::fs::read_to_string(&skill.path)
+    let raw = crate::disk::read_to_string(&skill.path)
         .map_err(|e| format!("The skill \"{name}\" could not be read: {e}"))?;
 
     let body = strip_frontmatter(&raw);

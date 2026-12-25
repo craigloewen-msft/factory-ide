@@ -142,13 +142,11 @@ fn short(sha: &str) -> &str {
 
 /// The commit after `commit` on `into` that reverts it, if any.
 async fn reverted(root: &Path, commit: &str, into: &str) -> Option<String> {
-    let out = tokio::process::Command::new("git")
-        .args(["log", "--format=%H%x00%B%x1e", &format!("{commit}..{into}")])
-        .current_dir(root)
-        .output()
+    let range = format!("{commit}..{into}");
+    let out = crate::disk::git(root, &["log", "--format=%H%x00%B%x1e", &range])
         .await
         .ok()?;
-    if !out.status.success() {
+    if !out.success {
         return None;
     }
     let needle = format!("This reverts commit {commit}");

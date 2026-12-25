@@ -367,7 +367,9 @@ pub enum ServiceError {
 /// report.
 pub fn manifest_in(scope: &Scope) -> Result<ServiceManifest, ServiceError> {
     let path = scope.manifest_path();
-    let Ok(text) = std::fs::read_to_string(&path) else {
+    let read = crate::disk::read_optional(&path)
+        .map_err(|e| ServiceError::Manifest(format!("{}: {e}", path.display())))?;
+    let Some(text) = read else {
         return Ok(ServiceManifest::default());
     };
     // The path is attached **here** rather than inside `ManifestError`, because
@@ -1151,6 +1153,15 @@ pub enum DeclareError {
     Unwritable { path: String, detail: String },
 }
 
+/// The manifest about to be rewritten whole. One that could not be read is an
+/// error: taking it for empty would replace what it says.
+fn existing_manifest(path: &Path) -> Result<Option<String>, DeclareError> {
+    crate::disk::read_optional(path).map_err(|e| DeclareError::Unwritable {
+        path: path.to_string_lossy().to_string(),
+        detail: e.to_string(),
+    })
+}
+
 /// Declares a new shared resource, by appending it to its scope's manifest.
 ///
 /// # Why this appends text
@@ -1174,7 +1185,7 @@ pub fn declare(scope: &Scope, spec: &ServiceSpec) -> Result<PathBuf, DeclareErro
     let path = scope.manifest_path();
     let shown = path.to_string_lossy().to_string();
 
-    let existing = std::fs::read_to_string(&path).unwrap_or_default();
+    let existing = existing_manifest(&path)?.unwrap_or_default();
 
     // Named first, because "that name is taken" is a better message than
     // whatever the parser says about a duplicate three lines later.
@@ -1200,12 +1211,12 @@ pub fn declare(scope: &Scope, spec: &ServiceSpec) -> Result<PathBuf, DeclareErro
     factory_core::services::parse(&next).map_err(|e| DeclareError::Invalid(e.to_string()))?;
 
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| DeclareError::Unwritable {
+        crate::disk::create_dir_all(parent).map_err(|e| DeclareError::Unwritable {
             path: shown.clone(),
             detail: e.to_string(),
         })?;
     }
-    std::fs::write(&path, next).map_err(|e| DeclareError::Unwritable {
+    crate::disk::write(&path, next).map_err(|e| DeclareError::Unwritable {
         path: shown,
         detail: e.to_string(),
     })?;
@@ -1536,7 +1547,7 @@ pub fn declare_mount(
     let path = scope.manifest_path();
     let shown = path.to_string_lossy().to_string();
 
-    let existing = std::fs::read_to_string(&path).unwrap_or_default();
+    let existing = existing_manifest(&path)?.unwrap_or_default();
 
     if let Ok(current) = factory_core::services::parse(&existing) {
         if let Some(held) = current.mounts.iter().find(|m| m.path == spec.path) {
@@ -1568,12 +1579,12 @@ pub fn declare_mount(
     factory_core::services::parse(&next).map_err(|e| DeclareError::Invalid(e.to_string()))?;
 
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| DeclareError::Unwritable {
+        crate::disk::create_dir_all(parent).map_err(|e| DeclareError::Unwritable {
             path: shown.clone(),
             detail: e.to_string(),
         })?;
     }
-    std::fs::write(&path, next).map_err(|e| DeclareError::Unwritable {
+    crate::disk::write(&path, next).map_err(|e| DeclareError::Unwritable {
         path: shown,
         detail: e.to_string(),
     })?;
@@ -1609,7 +1620,7 @@ pub fn withdraw_mount(
     let path = scope.manifest_path();
     let shown = path.to_string_lossy().to_string();
 
-    let Ok(existing) = std::fs::read_to_string(&path) else {
+    let Some(existing) = existing_manifest(&path)? else {
         // No manifest at all: the folder is already not shared here.
         return Ok(path);
     };
@@ -1623,7 +1634,7 @@ pub fn withdraw_mount(
     // finding out later costs a plan that will not open.
     factory_core::services::parse(&next).map_err(|e| DeclareError::Invalid(e.to_string()))?;
 
-    std::fs::write(&path, next).map_err(|e| DeclareError::Unwritable {
+    crate::disk::write(&path, next).map_err(|e| DeclareError::Unwritable {
         path: shown,
         detail: e.to_string(),
     })?;

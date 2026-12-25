@@ -171,6 +171,26 @@ pub(crate) fn assemble(
     assemble_with_items(root, starter_plans, None)
 }
 
+/// Moves a plan opened when Windows projects still ran in WSL onto the
+/// machine's network, and says so. Nothing it started has outlived the server.
+/// `true` when that changed it; a sealed one is left, and refused when it runs.
+#[cfg(feature = "ssr")]
+pub(crate) fn on_windows_now(plan: &mut Plan) -> bool {
+    let now = plan.isolation.on_windows();
+    if plan.isolation == now {
+        return false;
+    }
+    plan.isolation = now;
+    plan.note(
+        NoteKind::Workspace,
+        format!(
+            "This work no longer has a network of its own. {}",
+            factory_core::Isolation::WINDOWS_WHY
+        ),
+    );
+    true
+}
+
 #[cfg(feature = "ssr")]
 fn assemble_with_items(
     root: &std::path::Path,
@@ -190,6 +210,7 @@ fn assemble_with_items(
     }
 
     let windows_projects = crate::projects::load(root, &mut cities);
+    crate::windows::warm();
     // Cities are rescanned every time -- disk is their source of truth. Plans
     // are not: they are the one thing here that disk cannot tell us again.
     let recorded = crate::store::load(root);
@@ -225,6 +246,18 @@ fn assemble_with_items(
             plans
         }
     };
+
+    let mut plans = plans;
+    for plan in plans
+        .iter_mut()
+        .filter(|p| p.city.is_windows() && p.is_live())
+    {
+        if on_windows_now(plan) {
+            if let Err(e) = crate::store::save(root, plan) {
+                leptos::logging::warn!("could not record {}'s isolation: {e}", plan.id);
+            }
+        }
+    }
 
     // Ids resume above whatever is already recorded, so a restart cannot reissue
     // an id that a plan on disk is already using.

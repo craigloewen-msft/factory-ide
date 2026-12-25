@@ -858,11 +858,23 @@ pub fn child_environment(shop: &Sandbox) -> Vec<(String, String)> {
         // Incremental output is local to this target directory, cannot be
         // shared by sccache, and otherwise accounts for most of each plan.
         out.push(("CARGO_INCREMENTAL".to_string(), "0".to_string()));
-        if which("sccache") {
+        // `which` answers for WSL, and a Windows build cannot run WSL's.
+        if which("sccache") && crate::windows::project(shop.root()).is_none() {
             out.push(("RUSTC_WRAPPER".to_string(), "sccache".to_string()));
         }
     }
     out
+}
+
+/// Stops what a plan has running on Windows, and what its subagents do: they
+/// work in the same checkout, which Windows will not delete under them. Takes
+/// the factory's lock, so never call it holding that.
+pub fn stop_on_windows(plan: &factory_core::PlanId) {
+    let all = crate::api::lock().map(|k| k.sharing_checkout(plan));
+    for plan in all.unwrap_or_else(|_| vec![plan.clone()]) {
+        bash::stop_on_windows(&plan);
+        tmux::stop_on_windows(&plan);
+    }
 }
 
 fn which(program: &str) -> bool {
@@ -871,7 +883,7 @@ fn which(program: &str) -> bool {
 }
 
 pub(crate) fn plan_cargo_target(root: &Path) -> Option<PathBuf> {
-    if !root.join("Cargo.toml").is_file() {
+    if !crate::disk::is_file(root.join("Cargo.toml")) {
         return None;
     }
     let parent = root.parent()?;
@@ -942,18 +954,18 @@ fn review_environment(root: &Path) -> Vec<(String, String)> {
 /// locks, but the user should know one is missing.
 pub fn write_review_hooks(root: &Path) -> std::io::Result<()> {
     let dir = root.join(REVIEW_HOOKS_DIR);
-    std::fs::create_dir_all(&dir)?;
-    std::fs::create_dir_all(root.join(REVIEW_GH_DIR))?;
+    crate::disk::create_dir_all(&dir)?;
+    crate::disk::create_dir_all(root.join(REVIEW_GH_DIR))?;
     let hook = dir.join("pre-push");
-    std::fs::write(
+    crate::disk::write(
         &hook,
         "#!/bin/sh\n\
          echo \"Kingdom: this checkout is a review of a pull request, and a review does not \
          push. Put the change you would make in your report instead.\" >&2\n\
          exit 1\n",
     )?;
-    #[cfg(unix)]
-    {
+    // Git for Windows runs a hook by its first line; NTFS has no such bit.
+    if crate::windows::project(root).is_none() {
         use std::os::unix::fs::PermissionsExt as _;
         std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755))?;
     }
@@ -999,7 +1011,7 @@ fn kingdom_environment(shop: &Sandbox) -> Vec<(String, String)> {
 pub fn runs_the_factory(root: &Path) -> bool {
     ["factory-app", "kingdom-app"]
         .iter()
-        .any(|name| root.join("crates").join(name).join("Cargo.toml").is_file())
+        .any(|name| crate::disk::is_file(root.join("crates").join(name).join("Cargo.toml")))
 }
 
 /// One thing the model can do.

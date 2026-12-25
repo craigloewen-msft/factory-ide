@@ -74,6 +74,9 @@ pub async fn begin_plan(
     // that took the setting and then quietly ran on the shared network would be
     // exactly the invisible isolation this feature exists to end -- and the
     // user would only find out when two agents collided on 3000 anyway.
+    if isolation.is_isolated() && city_id.is_windows() {
+        return Err(ServerFnError::new(factory_core::Isolation::WINDOWS_WHY));
+    }
     if isolation.is_isolated() {
         crate::namespaces::availability().map_err(|e| ServerFnError::new(e.to_string()))?;
     }

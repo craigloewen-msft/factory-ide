@@ -1006,9 +1006,14 @@ impl WorkItem {
 
     /// The isolation its runs and checks get: its line's, or stronger.
     pub fn effective_isolation(&self) -> crate::Isolation {
-        match self.isolation {
+        let wanted = match self.isolation {
             Some(i) => self.line.isolation.at_least(i),
             None => self.line.isolation,
+        };
+        if self.project.is_windows() {
+            wanted.on_windows()
+        } else {
+            wanted
         }
     }
 

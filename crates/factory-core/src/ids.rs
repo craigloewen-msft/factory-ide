@@ -46,6 +46,17 @@ id_type!(
     PlanId
 );
 
+impl CityId {
+    /// What a registered Windows project's id starts with. Folders are scanned
+    /// by name and hidden ones skipped, so no local project can have it.
+    pub const WINDOWS_PREFIX: &str = ".win-";
+
+    /// Whether this project's work runs on Windows rather than in WSL.
+    pub fn is_windows(&self) -> bool {
+        self.0.starts_with(Self::WINDOWS_PREFIX)
+    }
+}
+
 /// Which projects the screens show. Empty means every project.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProjectFilter(pub std::collections::BTreeSet<CityId>);

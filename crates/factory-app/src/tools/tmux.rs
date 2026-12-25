@@ -142,6 +142,10 @@ impl Tool for TmuxRun {
                     "type": "string",
                     "description": "Window name. Defaults to a short name taken from the command. Use it to find the window again."
                 },
+                "port": {
+                    "type": "integer",
+                    "description": "Windows projects only: the port this server will listen on. It is reserved first, so another work order's server is named instead of collided with."
+                },
                 "keep_open_on_exit": {
                     "type": "boolean",
                     "description": "Keep the pane readable after the command exits. Default true; set false only for windows you do not intend to inspect."
@@ -195,11 +199,31 @@ impl Tool for TmuxRun {
             .and_then(Value::as_bool)
             .unwrap_or(true);
 
-        let socket = socket_for(shop);
         let enter = match isolated_enter_prefix(shop) {
             Ok(enter) => enter,
             Err(refusal) => return refusal.into(),
         };
+        let on_windows = crate::windows::project(shop.root());
+        if on_windows.is_some() {
+            if let Err(e) = crate::windows::refuse_namespace(&enter) {
+                return Refusal::Refused(e.to_string()).into();
+            }
+        }
+        // Let go again by every return below until the server is there.
+        let mut claim = None;
+        if let (Some(_), Some(port)) = (&on_windows, input.get("port").and_then(Value::as_u64)) {
+            let plan = shop.plan().clone();
+            let claimed = match u16::try_from(port) {
+                Ok(port) => crate::factory::leases::claim_port(&plan, port).await,
+                Err(_) => Err(format!("{port} is not a port.")),
+            };
+            claim = match claimed {
+                Ok(claimed) => Some(claimed),
+                Err(why) => return Refusal::Refused(why).into(),
+            };
+        }
+
+        let socket = socket_for(shop);
         if let Err(reason) = ensure_server(&socket, shop.root(), shop.plan(), &enter).await {
             return Refusal::Refused(reason).into();
         }
@@ -208,12 +232,23 @@ impl Tool for TmuxRun {
         // pipes and `&&` in them, and a login shell is also what puts the
         // user's toolchain managers on PATH -- a `cargo` that works in his
         // terminal and not in the pane is a bug report nobody can reproduce.
-        let shell_command = format!("bash -lc {}", quote(cmd));
+        let mut shell_command = format!("bash -lc {}", quote(cmd));
         // What this plan's children get beyond the server's own environment --
         // see [`super::child_environment`]. `-e` per variable rather than an
         // `export` prefixed onto the command, so nothing needs quoting twice
         // and the pane's own shell still sees them.
-        let environment: Vec<String> = super::child_environment(shop)
+        let mut environment = super::child_environment(shop);
+        let mut job = None;
+        if let Some(project) = &on_windows {
+            let name = format!("factory-server-{}", uuid::Uuid::new_v4());
+            let env = std::mem::take(&mut environment);
+            shell_command = match project.launch(&name, shop.root(), &["-lc", cmd], env) {
+                Ok(argv) => argv.iter().map(|a| quote(a)).collect::<Vec<_>>().join(" "),
+                Err(e) => return Refusal::Refused(e.to_string()).into(),
+            };
+            job = Some(name);
+        }
+        let environment: Vec<String> = environment
             .into_iter()
             .map(|(key, value)| format!("{key}={value}"))
             .collect();
@@ -250,6 +285,21 @@ impl Tool for TmuxRun {
         }
 
         let window = text(&started.stdout).trim().to_string();
+        if let Some(job) = job {
+            // Kept on the window, so it is known again after a restart. Without
+            // it nothing could stop this server or free its port.
+            let named = cli(&socket, &["set-option", "-w", "-t", &window, JOB, &job]).await;
+            if !named.is_ok_and(|out| out.status.success()) {
+                let _ = cli(&socket, &["kill-window", "-t", &window]).await;
+                return Refusal::Refused(
+                    "tmux could not record this server, so it was stopped.".into(),
+                )
+                .into();
+            }
+            if let Some(claim) = claim {
+                claim.serve(job);
+            }
+        }
 
         if !keep_open {
             // Per-window, after the fact, because `new-window` has no flag for
@@ -495,6 +545,55 @@ pub async fn dismiss(plan: &factory_core::PlanId) {
     let _ = std::fs::remove_file(&socket);
 }
 
+/// The window option naming the Windows job its command runs in.
+const JOB: &str = "@factory_job";
+
+/// The Windows jobs still running in a plan's windows. Empty for a Linux
+/// project's; a window kept open after its command ended is not running.
+pub fn windows_jobs(plan: &factory_core::PlanId) -> Vec<String> {
+    let all = windows_windows(plan).into_iter();
+    all.filter_map(|(job, running)| running.then_some(job))
+        .collect()
+}
+
+/// Each window whose command was started on Windows: its job, and whether it
+/// is still running.
+fn windows_windows(plan: &factory_core::PlanId) -> Vec<(String, bool)> {
+    let socket = socket_of(plan);
+    if !socket.exists() {
+        return vec![];
+    }
+    let format = format!("#{{pane_dead}} #{{{JOB}}}");
+    let listed = std::process::Command::new("tmux")
+        .arg("-S")
+        .arg(&socket)
+        .args(["list-windows", "-a", "-F", &format])
+        .stdin(std::process::Stdio::null())
+        .output();
+    let listed = listed.map(|out| text(&out.stdout)).unwrap_or_default();
+    listed
+        .lines()
+        .filter_map(|line| line.trim().split_once(' '))
+        .map(|(dead, job)| (job.to_string(), dead != "1"))
+        .collect()
+}
+
+/// Closes a plan's windows when any ran on Windows, and with them the servers.
+/// Even one that has ended: tmux itself is standing in the worktree.
+pub fn stop_on_windows(plan: &factory_core::PlanId) {
+    let windows = windows_windows(plan);
+    if windows.is_empty() {
+        return;
+    }
+    crate::windows::end(windows.into_iter().map(|(job, _)| job).collect());
+    let _ = std::process::Command::new("tmux")
+        .arg("-S")
+        .arg(socket_of(plan))
+        .arg("kill-server")
+        .stderr(std::process::Stdio::null())
+        .status();
+}
+
 /// Where this plan's tmux server listens.
 ///
 /// Derived from the plan id rather than handed out and remembered, so the
@@ -507,7 +606,11 @@ pub async fn dismiss(plan: &factory_core::PlanId) {
 /// module is built to prevent, so it is closed by construction rather than by
 /// assuming ids are tame.
 fn socket_for(shop: &Sandbox) -> PathBuf {
-    let plan = shop.plan().as_str();
+    socket_of(shop.plan())
+}
+
+fn socket_of(plan: &factory_core::PlanId) -> PathBuf {
+    let plan = plan.as_str();
     let readable: String = plan
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')

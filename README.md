@@ -80,9 +80,14 @@ edit and re-seed with `--force`.
 Open your usual dev folder. In the **All projects** menu, choose **Add Windows
 project…**, paste the full path of a Git checkout (for example,
 `C:\cDev\glazewm`), and select **Add**. The Factory remembers this path only
-for the open folder. It uses `wslpath` and WSL Git to access the original
-checkout. **Windows** identifies the project location; work orders still run
-in WSL, not a native Windows shell.
+for the open folder. Work orders on it run on Windows, with your Windows Git
+and toolchains, directly on this machine: private networks and isolated files
+are Linux features.
+
+This needs [Git for Windows](https://gitforwindows.org) and
+[Rust on Windows](https://rustup.rs) with its stable toolchain. The Factory
+uses that Rust to build a small helper the first time, which takes about a
+minute.
 
 Use the same menu to retry a disconnected drive or remove a registration.
 Removing it leaves the checkout and work history intact. External projects
@@ -94,6 +99,8 @@ are disabled in proving grounds and sandbox mode.
 crates/factory-core      Domain model. No I/O — compiles to native and wasm32.
 crates/factory-app       Axum server + Leptos UI, split by feature flag.
 crates/factory-browser   Headless Chrome over CDP (native only).
+crates/native-ops        Disk and Git operations shared with the Windows helper.
+crates/windows-helper    The Windows program a Windows project's work goes through.
 style/main.scss          All styling.
 ```
 

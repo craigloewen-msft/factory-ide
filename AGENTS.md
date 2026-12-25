@@ -117,6 +117,8 @@ crates/factory-app      Axum server + Leptos UI in one crate, split by
                         feature flag. Server functions, the agent loop,
                         tools, LLM providers, components.
 crates/factory-browser  Headless Chrome over CDP (native only).
+crates/native-ops       Disk and Git operations shared with the Windows helper.
+crates/windows-helper   The Windows program a Windows project's work goes through.
 style/main.scss         All styling. `style/factory/` holds the shell and
                         the primitives the factory screens share.
 ```
@@ -315,6 +317,11 @@ is invisible until a plan is halfway through a job:
   "File comments" → "Post" files the comments he ticked and edited as one
   review -- a comment, an approval or a request for changes, as he picks --
   through his `gh` (`github::post_review`).
+- **Git for Windows, and Rust on Windows**, but only for a registered Windows
+  project. Its work runs on Windows through `crates/windows-helper`, which the
+  factory builds there. So touch a project's own files with `crate::disk`, not
+  `std::fs`, and start its shells with `windows::shell`
+  ([`architecture.md`](docs/architecture.md#windows-projects-one-server-not-two)).
 - **Whatever the project itself needs to run.** That is the *project's*
   prerequisite, not the factory's, and the factory cannot install it.
 

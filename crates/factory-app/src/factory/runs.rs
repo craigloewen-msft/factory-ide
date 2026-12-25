@@ -53,6 +53,7 @@ async fn open(item: &WorkItem) -> Result<PlanId, String> {
     };
 
     let isolation = item.effective_isolation();
+    refuse_sealed_on_windows(item)?;
     if isolation.is_isolated() {
         crate::namespaces::availability().map_err(|e| e.to_string())?;
     }
@@ -393,9 +394,11 @@ pub async fn run_stage(id: &WorkItemId, stage: usize, attempt: u32) -> Result<()
 
     raise_isolation(&run, &item).await?;
 
-    let charter = super::engine::project_root(&item.project).and_then(|root| {
-        std::fs::read_to_string(root.join(factory_core::charter::CHARTER_FILE)).ok()
-    });
+    let charter = match super::engine::project_root(&item.project) {
+        Some(root) => crate::disk::read_optional(root.join(factory_core::charter::CHARTER_FILE))
+            .map_err(|e| format!("The project's charter could not be read: {e}"))?,
+        None => None,
+    };
     let may_file = super::intake::factory_project_for(&run).is_some();
     let may_file_here = super::intake::own_project_for(&run).is_some();
     let (brief, workspace, city_name, choice) = {
@@ -481,11 +484,26 @@ async fn routine_model(run: &PlanId, stage: &factory_core::Stage) -> Option<Mode
     ))
 }
 
+/// Work that must be sealed cannot run on a Windows project, where nothing can
+/// seal it. Asked before every stage, since a verdict can move an order to a
+/// sealed line after its run was opened.
+fn refuse_sealed_on_windows(item: &WorkItem) -> Result<(), String> {
+    if !item.project.is_windows() || !item.effective_isolation().is_sealed() {
+        return Ok(());
+    }
+    Err(format!(
+        "This work must have its own machine, because its line requires that or it came from \
+         someone you don't trust. {}",
+        factory_core::Isolation::WINDOWS_WHY
+    ))
+}
+
 /// Walls the run off further when the item now needs it -- the user gave it a
 /// network of its own after it collided over a port. Only between turns:
 /// what the run already started is on the old network and is stopped first,
 /// because a process cannot be moved into a namespace.
 async fn raise_isolation(run: &PlanId, item: &WorkItem) -> Result<(), String> {
+    refuse_sealed_on_windows(item)?;
     let wanted = item.effective_isolation();
     let current = crate::api::snapshot(run)
         .map(|p| p.isolation)

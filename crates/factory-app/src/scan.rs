@@ -35,24 +35,19 @@ pub(crate) const SKIP_DIRS: &[&str] = &[
 pub fn scan_kingdom(root: &Path) -> std::io::Result<Vec<City>> {
     let mut cities = Vec::new();
 
-    for entry in std::fs::read_dir(root)? {
-        let Ok(entry) = entry else { continue };
-        let path = entry.path();
+    for (name, entry) in crate::disk::read_dir(root)? {
+        let path = root.join(&name);
 
-        if !path.is_dir() {
+        if !entry.is_dir {
             continue;
         }
-
-        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-            continue;
-        };
 
         // Hidden folders and known build detritus are not projects.
-        if name.starts_with('.') || SKIP_DIRS.contains(&name) {
+        if name.starts_with('.') || SKIP_DIRS.contains(&name.as_str()) {
             continue;
         }
 
-        cities.push(inspect(&path, name));
+        cities.push(inspect(&path, &name));
     }
 
     // Alphabetical, so map positions stay stable across scans.
@@ -70,7 +65,7 @@ pub(crate) fn inspect(path: &Path, name: &str) -> City {
         name: name.to_string(),
         path: name.to_string(),
         kind: detect_kind(path),
-        has_git: path.join(".git").exists(),
+        has_git: crate::disk::exists(path.join(".git")),
         // Real git status needs a git library or subprocess; deferred until
         // the agent layer is real, since that is what will make it matter.
         dirty_files: 0,
@@ -79,7 +74,7 @@ pub(crate) fn inspect(path: &Path, name: &str) -> City {
 
 /// Infers a project's stack from marker files in its root.
 fn detect_kind(path: &Path) -> CityKind {
-    let has = |f: &str| path.join(f).exists();
+    let has = |f: &str| crate::disk::exists(path.join(f));
 
     let mut kinds = Vec::new();
     if has("Cargo.toml") {

@@ -10,12 +10,15 @@
 //!   item works on this machine's own network. Held from the first stage that
 //!   needs it until the item stops or settles, because a server an agent
 //!   started keeps the port between stages.
+//! - `tcp:<port>` for each port a Windows project's dev server listens on or
+//!   was started for. Those have no network of their own to hide in.
 //! - `seat:checks`, a few at a time, so six items' test suites do not all
 //!   compile at once on one machine.
 //! - `merge queue: <project>`, one ship at a time per project, so the tip a
 //!   re-check ran on is still the tip when the base moves.
 
 use factory_core::{Grant, LeaseBook, LeaseMode, Leased, Timestamp, WorkItem, WorkItemId};
+use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
@@ -161,7 +164,7 @@ pub async fn acquire(
         let grant = book().request(resource, mode, holder, Timestamp::now());
         let waiting_on = match grant {
             Grant::Granted => {
-                let busy = !held_already && port_of(resource).is_some_and(port_taken);
+                let busy = !held_already && port_of(resource).is_some_and(|p| taken_for(holder, p));
                 if !busy {
                     say(None, &mut on_wait);
                     return Ok(LeaseGuard {
@@ -225,6 +228,199 @@ fn port_taken(port: u16) -> bool {
     ["127.0.0.1", "0.0.0.0"]
         .iter()
         .any(|host| std::net::TcpListener::bind((*host, port)).is_err())
+}
+
+/// [`port_taken`], and on Windows too for a Windows project's item.
+fn taken_for(holder: &str, port: u16) -> bool {
+    port_taken(port)
+        || (super::engine::item(&WorkItemId::new(holder)).is_some_and(|i| i.project.is_windows())
+            && crate::windows::port_taken(port).unwrap_or(true))
+}
+
+/// Who a Windows project's run leases its servers' ports as: its item, or the
+/// plan the user opened. A subagent's are its parent's, which outlives it.
+fn holder_of(k: &factory_core::Kingdom, plan: &factory_core::PlanId) -> String {
+    k.managing_item(plan)
+        .map_or_else(|| k.root_of(plan).to_string(), |item| holder(&item))
+}
+
+/// A port taken for a server that is being started. Let go when dropped,
+/// unless [`Self::serve`] says the server is there.
+#[must_use = "the port is let go as soon as this is dropped"]
+#[derive(Debug)]
+pub struct PortClaim {
+    port: u16,
+    holder: String,
+    /// Already this holder's, so not this claim's to let go.
+    held: bool,
+}
+
+impl PortClaim {
+    /// Hands the port to the server running in `job`, and to
+    /// [`watch_windows_servers`], which lets it go when that job has ended.
+    pub fn serve(mut self, job: String) {
+        self.held = true;
+        let holder = self.holder.clone();
+        claims().push((job, (holder, self.port)));
+    }
+}
+
+impl Drop for PortClaim {
+    fn drop(&mut self) {
+        if !self.held {
+            release(&port(self.port), &self.holder);
+        }
+    }
+}
+
+type Claims = Vec<(String, (String, u16))>;
+
+/// Ports claimed for servers that may not be listening yet, by job.
+fn claims() -> MutexGuard<'static, Claims> {
+    static CLAIMS: Mutex<Claims> = Mutex::new(vec![]);
+    CLAIMS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Takes `wanted` for a server a Windows project's run is about to start, or
+/// says who has it. It does not wait: the model can pick another port.
+pub async fn claim_port(plan: &factory_core::PlanId, wanted: u16) -> Result<PortClaim, String> {
+    let holder = holder_of(&*crate::api::lock().map_err(|e| e.to_string())?, plan);
+    let taken = tokio::task::spawn_blocking(move || {
+        crate::windows::port_taken(wanted).map(|there| there || port_taken(wanted))
+    });
+    claim(
+        wanted,
+        &holder,
+        taken
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())?,
+    )
+}
+
+fn claim(wanted: u16, holder: &str, taken: bool) -> Result<PortClaim, String> {
+    let resource = port(wanted);
+    let claimed = |held| PortClaim {
+        port: wanted,
+        holder: holder.to_string(),
+        held,
+    };
+    if book().holds(&resource, holder) {
+        return Ok(claimed(true));
+    }
+    let refused = |who: &str| {
+        Err(format!(
+            "Port {wanted} is held by {who}, so the server was not started. Use another port, \
+             or say so if the project needs this one."
+        ))
+    };
+    // Bound first: in the `if let` itself the book would stay locked below.
+    let grant = book().request(&resource, LeaseMode::Exclusive, holder, Timestamp::now());
+    if let Grant::Queued { behind, .. } = grant {
+        book().withdraw(&resource, holder);
+        return refused(&behind);
+    }
+    if taken {
+        release(&resource, holder);
+        return refused(OUTSIDE);
+    }
+    Ok(claimed(false))
+}
+
+/// How often the ports of Windows dev servers are read.
+const SERVER_POLL: Duration = Duration::from_secs(3);
+
+/// Keeps the book true to what Windows dev servers really listen on: a port
+/// nobody declared is added, and one whose server has gone is let go. Reading
+/// them is also how the book is right again after a restart.
+pub async fn watch_windows_servers() {
+    let mut seen = BTreeSet::new();
+    loop {
+        tokio::time::sleep(SERVER_POLL).await;
+        let runs: Vec<(factory_core::PlanId, String)> = {
+            let Ok(k) = crate::api::lock() else { continue };
+            k.plans
+                .iter()
+                .filter(|p| p.city.is_windows() && p.is_live())
+                .map(|p| (p.id.clone(), holder_of(&k, &p.id)))
+                .collect()
+        };
+        // Taken before the windows are listed, so one opened since is not
+        // mistaken for one that has gone.
+        let claimed = claims().clone();
+        if runs.is_empty() && seen.is_empty() && claimed.is_empty() {
+            continue;
+        }
+        let read = tokio::task::spawn_blocking(move || {
+            let (jobs, holders): (Vec<_>, Vec<_>) = runs
+                .into_iter()
+                .flat_map(|(plan, holder)| {
+                    let jobs = crate::tools::tmux::windows_jobs(&plan);
+                    jobs.into_iter().map(move |job| (job, holder.clone()))
+                })
+                .unzip();
+            if jobs.is_empty() {
+                return Ok((jobs, BTreeSet::new()));
+            }
+            let ports = crate::windows::listening(jobs.clone())?;
+            let pairs = holders.into_iter().zip(ports);
+            let open = pairs
+                .flat_map(|(holder, ports)| ports.into_iter().map(move |p| (holder.clone(), p)))
+                .collect();
+            Ok::<_, std::io::Error>((jobs, open))
+        });
+        // A helper that could not say has not said the servers are gone.
+        if let Ok(Ok((jobs, mut open))) = read.await {
+            settle_claims(claimed, &jobs, &mut seen, &mut open);
+            record(&mut seen, open);
+        }
+    }
+}
+
+/// One pass of [`watch_windows_servers`] over `holder`'s claims alone.
+#[cfg(test)]
+pub fn settle_ended(holder: &str, jobs: &[String]) {
+    // Copied out first: settling takes the claims' lock again.
+    let mut mine = claims().clone();
+    mine.retain(|(_, (who, _))| who == holder);
+    let (mut seen, mut open) = (Servers::new(), Servers::new());
+    settle_claims(mine, jobs, &mut seen, &mut open);
+    record(&mut seen, open);
+}
+
+/// Counts a claimed port as open while its server's job runs, listening yet or
+/// not. One whose job has ended counts as seen, so that [`record`] frees it.
+fn settle_claims(claimed: Claims, jobs: &[String], seen: &mut Servers, open: &mut Servers) {
+    for (job, server) in claimed {
+        if jobs.contains(&job) {
+            open.insert(server);
+        } else {
+            claims().retain(|(claimed, _)| *claimed != job);
+            seen.insert(server);
+        }
+    }
+}
+
+type Servers = BTreeSet<(String, u16)>;
+
+fn record(seen: &mut Servers, open: Servers) {
+    for (holder, p) in open.difference(seen) {
+        let resource = port(*p);
+        let grant = book().request(&resource, LeaseMode::Exclusive, holder, Timestamp::now());
+        if grant != Grant::Granted {
+            // Already listening, so there is nothing to wait for.
+            book().withdraw(&resource, holder);
+        }
+    }
+    for (holder, p) in seen.difference(&open) {
+        // A port its line declares stays its own between servers.
+        let item = super::engine::item(&WorkItemId::new(holder.as_str()));
+        if item.is_some_and(|i| ports_for(&i).contains(p)) {
+            continue;
+        }
+        release(&port(*p), holder);
+    }
+    *seen = open;
 }
 
 /// The holder name an item leases under.
@@ -334,6 +530,86 @@ mod tests {
             Ok(held) => drop(held),
             Err(why) => assert!(why.contains(OUTSIDE) && port_taken(p), "{why}"),
         }
+    }
+
+    #[test]
+    fn a_dev_servers_port_is_held_until_its_server_goes() {
+        let holds = |who: &str, p| book().holds(&port(p), who);
+        let first = claim(61_001, "WO-dev-a", false).unwrap();
+        drop(claim(61_001, "WO-dev-a", true).expect("it is its own"));
+        assert!(
+            holds("WO-dev-a", 61_001),
+            "a second server lets go of nothing"
+        );
+        let why = claim(61_001, "WO-dev-b", false).unwrap_err();
+        assert!(why.contains("held by WO-dev-a"), "{why}");
+        assert!(claim(61_002, "WO-dev-b", true)
+            .unwrap_err()
+            .contains(OUTSIDE));
+        assert!(!holds("WO-dev-b", 61_002));
+
+        // One declared, one not: both are seen, then their server stops.
+        first.serve("job-a".into());
+        claims().retain(|(job, _)| job != "job-a");
+        let mut seen = Servers::new();
+        let open = [
+            ("WO-dev-a".to_string(), 61_001),
+            ("WO-dev-a".into(), 61_003),
+        ];
+        record(&mut seen, open.into());
+        assert!(holds("WO-dev-a", 61_003));
+        record(&mut seen, Servers::new());
+        assert!(!holds("WO-dev-a", 61_001) && !holds("WO-dev-a", 61_003));
+        drop(claim(61_001, "WO-dev-b", false).unwrap());
+        assert!(!holds("WO-dev-b", 61_001), "its server never started");
+    }
+
+    #[test]
+    fn a_claimed_port_is_let_go_when_its_server_ends_before_it_listens() {
+        let holds = || book().holds(&port(61_005), "WO-dev-c");
+        let mine = || -> Claims {
+            let all = claims().clone();
+            all.into_iter().filter(|(job, _)| job == "job-c").collect()
+        };
+        claim(61_005, "WO-dev-c", false)
+            .unwrap()
+            .serve("job-c".into());
+        let mut seen = Servers::new();
+        let mut pass = |jobs: &[String]| {
+            let mut open = Servers::new();
+            settle_claims(mine(), jobs, &mut seen, &mut open);
+            record(&mut seen, open);
+        };
+        pass(&["job-c".into()]);
+        assert!(holds(), "still starting up");
+        pass(&[]);
+        assert!(!holds());
+        assert!(mine().is_empty());
+    }
+
+    #[test]
+    fn a_subagents_port_is_its_parents() {
+        use factory_core::{Isolation, ModelChoice, Plan, PlanId, Workspace};
+        let mut k = factory_core::Kingdom::unopened();
+        let mut run = Plan::opened(
+            PlanId::new("run"),
+            factory_core::CityId::new("c1"),
+            "x",
+            &ModelChoice::new("mock", None),
+            Workspace::in_place("wt"),
+            Isolation::Shared,
+        );
+        let child = Plan::spawned(PlanId::new("child"), &run, "call", "look");
+        let grandchild = Plan::spawned(PlanId::new("grandchild"), &child, "call", "look");
+        k.plans = vec![run.clone(), child.clone(), grandchild];
+        assert_eq!(holder_of(&k, &PlanId::new("grandchild")), "run");
+        let shared = k.sharing_checkout(&run.id);
+        assert_eq!(shared.len(), 3, "{shared:?}");
+        assert_eq!(k.sharing_checkout(&PlanId::new("grandchild")).len(), 1);
+
+        run.managed_by = Some(WorkItemId::new("WO-9"));
+        k.plans[0] = run;
+        assert_eq!(holder_of(&k, &child.id), "WO-9");
     }
 
     #[tokio::test]

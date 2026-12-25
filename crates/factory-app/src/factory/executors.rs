@@ -52,8 +52,9 @@ impl Bench {
 
 /// Runs the repro Reproduce reported, to see it fail before anything is
 /// fixed. A command that could not be found is `Skipped`, not a failure:
-/// "command not found" is not the bug.
-pub async fn confirm_red(bench: &Bench, cmd: &str, label: &str) -> CheckResult {
+/// "command not found" is not the bug. `Err` when it was never started, which
+/// says nothing about the bug or the command.
+pub async fn confirm_red(bench: &Bench, cmd: &str, label: &str) -> Result<CheckResult, String> {
     let _seat = super::leases::check_seat(&bench.item).await;
     run_one(bench, "repro", cmd, &format!("{label}-repro.log"), true).await
 }
@@ -64,39 +65,22 @@ async fn run_one(
     cmd: &str,
     log_name: &str,
     missing_is_skipped: bool,
-) -> CheckResult {
+) -> Result<CheckResult, String> {
     let started = Instant::now();
-    let enter = match enter(bench).await {
-        Ok(prefix) => prefix,
-        Err(why) => {
-            return CheckResult {
-                name: name.to_string(),
-                cmd: cmd.to_string(),
-                outcome: CheckOutcome::Failed,
-                log: keep(&bench.evidence, log_name, &why),
-                millis: 0,
-            }
-        }
-    };
-    let mut command = match enter.split_first() {
-        Some((program, rest)) => {
-            let mut c = tokio::process::Command::new(program);
-            c.args(rest).arg("bash");
-            c
-        }
-        None => tokio::process::Command::new("bash"),
-    };
+    let enter = enter(bench).await?;
+    let env = bench.workspace.as_ref().map_or_else(Vec::new, |ws| {
+        crate::tools::child_environment(&crate::tools::Sandbox::new(ws.clone()))
+    });
+    let job = format!("factory-check-{}", uuid::Uuid::new_v4());
+    let (argv, env) = crate::windows::shell(&job, &bench.dir, enter, &["-lc", cmd], env)
+        .map_err(|e| e.to_string())?;
+    let mut command = tokio::process::Command::new(&argv[0]);
     command
-        .arg("-lc")
-        .arg(cmd)
+        .args(&argv[1..])
+        .envs(env)
         .current_dir(&bench.dir)
         .stdin(std::process::Stdio::null())
         .kill_on_drop(true);
-    if let Some(ws) = &bench.workspace {
-        for (k, v) in crate::tools::child_environment(&crate::tools::Sandbox::new(ws.clone())) {
-            command.env(k, v);
-        }
-    }
 
     let started_at = super::engine::note_command_started(&bench.item, name, cmd);
     let output = super::console::capture(&bench.item, started_at, &mut command);
@@ -109,7 +93,11 @@ async fn run_one(
     let (outcome, log) = match ran {
         Ok(Ok(output)) => {
             let mut log = String::from_utf8_lossy(&output.stdout).to_string();
-            log.push_str(&String::from_utf8_lossy(&output.stderr));
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            if let Some(why) = crate::windows::never_ran(&argv, exit, &stderr) {
+                return Err(why);
+            }
+            log.push_str(&stderr);
             let missing = matches!(output.status.code(), Some(126 | 127));
             let outcome = if output.status.success() {
                 CheckOutcome::Passed
@@ -125,10 +113,7 @@ async fn run_one(
             };
             (outcome, log)
         }
-        Ok(Err(e)) => (
-            CheckOutcome::Failed,
-            format!("could not run `{cmd}`: {e}\n"),
-        ),
+        Ok(Err(e)) => return Err(format!("`{cmd}` could not be started: {e}")),
         Err(_) => (
             CheckOutcome::Failed,
             format!(
@@ -138,13 +123,13 @@ async fn run_one(
         ),
     };
 
-    CheckResult {
+    Ok(CheckResult {
         name: name.to_string(),
         cmd: cmd.to_string(),
         outcome,
         log: keep(&bench.evidence, log_name, &log),
         millis: started.elapsed().as_millis() as u64,
-    }
+    })
 }
 
 /// The namespace prefix checks run under: the item's run's own, when it is
