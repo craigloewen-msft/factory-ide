@@ -82,6 +82,22 @@ async fn drain(
     }
 }
 
+/// Kills the process group a child leads, if it is dropped before the child
+/// has ended. Killing only the child would leave whatever it had started.
+struct EndGroup(Option<i32>);
+impl Drop for EndGroup {
+    fn drop(&mut self) {
+        let Some(pid) = self.0 else { return };
+        // SAFETY: plain calls on a child not yet waited for, so the number is
+        // still its own. One in this server's group is left to `kill_on_drop`.
+        unsafe {
+            if libc::getpgid(pid) == pid {
+                libc::killpg(pid, libc::SIGKILL);
+            }
+        }
+    }
+}
+
 pub async fn capture(
     item: &WorkItemId,
     started: i64,
@@ -91,6 +107,7 @@ pub async fn capture(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
+    let mut group = EndGroup(child.id().map(|pid| pid as i32));
     let preview = Arc::new(Mutex::new(Preview::default()));
     let key = (item.clone(), started);
     checks()
@@ -101,7 +118,11 @@ pub async fn capture(
     let stdout = child.stdout.take().unwrap();
     let stderr = child.stderr.take().unwrap();
     let (status, stdout, stderr) = tokio::try_join!(
-        child.wait(),
+        async {
+            let status = child.wait().await;
+            group.0 = None;
+            status
+        },
         drain(stdout, &preview),
         drain(stderr, &preview)
     )?;
@@ -130,6 +151,31 @@ mod tests {
         let frame = tail.snapshot(true);
         assert!(frame.text.starts_with("2\n") && frame.text.ends_with("progress"));
         assert!(frame.quiet_ms.is_some());
+    }
+
+    /// As a check in a namespace is run: the shell is `nsenter`'s child there.
+    #[tokio::test]
+    async fn a_timed_out_check_ends_what_it_started() {
+        let mut command = tokio::process::Command::new("bash");
+        command
+            .args(["-c", "sleep 30 & echo $!; wait"])
+            .process_group(0)
+            .kill_on_drop(true);
+        let item = WorkItemId::new("WO-9984");
+        let ran = tokio::time::timeout(Duration::from_secs(1), capture(&item, 1, &mut command));
+        assert!(ran.await.is_err());
+
+        let tail = preview(&item, 1).unwrap().lock().unwrap().snapshot(false);
+        let started = tail.text.trim().parse::<u32>().unwrap();
+        for _ in 0..100 {
+            // Gone, or a zombie nobody has collected yet.
+            match std::fs::read_to_string(format!("/proc/{started}/stat")) {
+                Ok(stat) if !stat.contains(") Z ") => {}
+                _ => return,
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("the check's own child {started} is still running");
     }
 
     #[tokio::test]

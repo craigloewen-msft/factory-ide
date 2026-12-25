@@ -1441,14 +1441,6 @@ mod live {
             "THERE",
             "an isolated plan shares the user's filesystem, and must keep doing so"
         );
-        // And no mount namespace was taken.
-        assert!(
-            !crate::namespaces::enter_prefix(&plan)
-                .iter()
-                .any(|a| a.starts_with("--mount=")),
-            "only a sealed plan takes a mount namespace"
-        );
-
         crate::namespaces::shutdown(&plan);
     }
 }

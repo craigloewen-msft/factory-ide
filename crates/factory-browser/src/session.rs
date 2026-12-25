@@ -423,6 +423,8 @@ impl BrowserSession {
         }
         // Either way, collect the child rather than leaving a zombie.
         let _ = tokio::time::timeout(SHUTDOWN_TIMEOUT, self.browser.wait()).await;
+        // In a namespace the child is `nsenter`, and killing it leaves Chrome.
+        kill_holders_of(&self.profile);
 
         self.handler.abort();
 
@@ -522,6 +524,10 @@ impl BrowserSession {
         // leaves that mount pointing at an inode nothing can reach.
         let profile = profile_dir(plan);
         clear_profile(&profile);
+        // Claim it for this server, so [`sweep_orphans`] can tell a browser that
+        // is still owned from one whose owner died. Before the launch, because a
+        // server in another process table cannot see that Chrome is using it.
+        claim(&profile);
         let (width, height) = configured_viewport();
 
         // A fixed CDP port, only for a plan with a namespace of its own. See
@@ -635,14 +641,11 @@ impl BrowserSession {
         let (mut browser, mut handler) =
             tokio::time::timeout(INIT_TIMEOUT, Browser::launch(config))
                 .await
-                .map_err(|_| BrowserError::ChromeUnavailable("launch timed out".to_string()))?
-                .map_err(|error| BrowserError::ChromeUnavailable(error.to_string()))?;
-
-        // Claim the profile for this server, so [`sweep_orphans`] can tell a
-        // browser that is still owned from one whose owner died. Written only
-        // once the launch succeeded: a profile with no browser in it is not a
-        // thing anyone needs to reason about.
-        claim(&profile);
+                .unwrap_or_else(|_| Err(chromiumoxide::error::CdpError::msg("launch timed out")))
+                .map_err(|error| {
+                    kill_holders_of(&profile);
+                    BrowserError::ChromeUnavailable(error.to_string())
+                })?;
 
         let handler_task =
             tokio::spawn(async move { while let Some(_event) = handler.next().await {} });
@@ -651,11 +654,13 @@ impl BrowserSession {
             Ok(Err(error)) => {
                 handler_task.abort();
                 let _ = browser.kill().await;
+                kill_holders_of(&profile);
                 return Err(BrowserError::ChromeUnavailable(error.to_string()));
             }
             Err(_) => {
                 handler_task.abort();
                 let _ = browser.kill().await;
+                kill_holders_of(&profile);
                 return Err(BrowserError::ChromeUnavailable(
                     "Chrome launched but its first page timed out".to_string(),
                 ));
@@ -1334,8 +1339,8 @@ fn chrome_executable() -> Result<Option<PathBuf>, BrowserError> {
 /// itself, so `nsenter` cannot be prepended to the command -- there is no
 /// command to prepend it to yet. A tiny `exec` wrapper is the one place the
 /// prefix fits, and `exec` matters: it replaces the shell rather than forking,
-/// so the pid chromiumoxide waits on is Chrome's own and killing the session
-/// still kills the browser.
+/// so the pid chromiumoxide waits on is `nsenter`'s, which passes on how Chrome
+/// ended. Killing it does not kill Chrome: see [`kill_holders_of`].
 ///
 /// `inner` is **not necessarily Chrome**. It is whatever would have been
 /// launched without a namespace, which is [`cpu_shim`] when confinement is on --
@@ -1473,7 +1478,7 @@ pub fn profile_dir(plan: &str) -> PathBuf {
 /// dies with
 ///
 /// ```text
-/// nsenter: failed to execute /tmp/kingdom-chrome-<hash>/chrome-confined.sh: No such file or directory
+/// nsenter: failed to execute /tmp/factory-chrome-<hash>/chrome-confined.sh: No such file or directory
 /// ```
 ///
 /// Measured, on a namespace built by hand with the same flags
@@ -1533,7 +1538,13 @@ pub fn clear_profile(profile: &Path) {
 /// and [`sweep_orphans`] matches on it. A sweep that disagreed with the naming
 /// would either miss every orphan or, far worse, delete something that was
 /// never ours.
-const PROFILE_PREFIX: &str = "kingdom-chrome-";
+///
+/// Not the older `kingdom-chrome-`: a server from before owners recorded their
+/// process table would take one of these for abandoned if it ran in a plan.
+const PROFILE_PREFIX: &str = "factory-chrome-";
+
+/// What profiles were called by servers from before that. See [`fate_of_older`].
+const OLDER_PROFILE_PREFIX: &str = "kingdom-chrome-";
 
 /// The file inside a profile that says which server owns it.
 const OWNER_FILE: &str = "kingdom-owner";
@@ -1542,10 +1553,22 @@ const OWNER_FILE: &str = "kingdom-owner";
 ///
 /// Best effort. A profile with no claim reads as unowned, which makes it
 /// sweepable -- the safe direction: the cost of sweeping a live browser is
-/// bounded by the claim being written immediately after launch, while the cost
-/// of *never* sweeping is the eleven gigabytes this was written to reclaim.
+/// bounded by the claim being written before launch, while the cost of *never*
+/// sweeping is the eleven gigabytes this was written to reclaim.
 fn claim(profile: &Path) {
-    let _ = std::fs::write(profile.join(OWNER_FILE), std::process::id().to_string());
+    let _ = std::fs::write(profile.join(OWNER_FILE), owner_record(std::process::id()));
+}
+
+/// What a claim by process `pid` of this server's process table says: the id,
+/// then the table it is a number in. A server running inside a plan has a table
+/// of its own, where this one's id means nothing.
+fn owner_record(pid: u32) -> String {
+    format!("{pid}\n{}", own_process_table().unwrap_or_default())
+}
+
+fn own_process_table() -> Option<String> {
+    let link = std::fs::read_link("/proc/self/ns/pid").ok()?;
+    Some(link.to_string_lossy().into_owned())
 }
 
 /// Gives up every profile this server owns, for one about to replace itself.
@@ -1557,16 +1580,16 @@ pub fn disown_all() {
 }
 
 fn disown_in(root: &Path) {
-    let mine = std::process::id().to_string();
+    let mine = owner_record(std::process::id());
     for entry in std::fs::read_dir(root).into_iter().flatten().flatten() {
         let named = entry
             .file_name()
             .to_str()
             .is_some_and(|n| n.starts_with(PROFILE_PREFIX));
         let owner = entry.path().join(OWNER_FILE);
-        if named && std::fs::read_to_string(&owner).is_ok_and(|o| o.trim() == mine) {
+        if named && std::fs::read_to_string(&owner).is_ok_and(|o| o == mine) {
             // No process has the id 0, so this owner reads as dead.
-            let _ = std::fs::write(&owner, "0");
+            let _ = std::fs::write(&owner, owner_record(0));
         }
     }
 }
@@ -1611,26 +1634,52 @@ enum Fate {
 ///   matching on Chrome's command line could not do;
 /// - a claim naming a *dead* pid is the case this was built for: that server
 ///   died without closing its browsers, and they are still running;
+/// - a claim from another process table cannot be checked from here, so it is
+///   left to whoever ends that table: see [`sweep_namespace`];
 /// - no claim at all is the ambiguous case, and it is resolved conservatively
 ///   by [`Fate::Unclaimed`] rather than by guessing.
 fn fate_of(dir: &Path) -> Fate {
-    let is_ours = dir
-        .file_name()
-        .and_then(|name| name.to_str())
-        .is_some_and(|name| name.starts_with(PROFILE_PREFIX));
-    if !is_ours || !dir.is_dir() {
+    let name = dir.file_name().and_then(|name| name.to_str()).unwrap_or("");
+    if !dir.is_dir() {
+        return Fate::Keep;
+    }
+    if name.starts_with(OLDER_PROFILE_PREFIX) {
+        return fate_of_older(dir);
+    }
+    if !name.starts_with(PROFILE_PREFIX) {
         return Fate::Keep;
     }
 
     match std::fs::read_to_string(dir.join(OWNER_FILE)) {
-        Ok(owner) => match owner.trim().parse::<u32>() {
-            Ok(pid) if is_alive(pid) => Fate::Keep,
-            Ok(_) => Fate::Abandoned,
-            // A claim we cannot read tells us nothing, so it is treated as no
-            // claim rather than as permission.
-            Err(_) => Fate::Unclaimed,
-        },
+        Ok(owner) => {
+            let (pid, table) = owner.split_once('\n').unwrap_or((&owner, ""));
+            if !table.is_empty() && own_process_table().is_none_or(|ours| ours != table) {
+                return Fate::Keep;
+            }
+            match pid.trim().parse::<u32>() {
+                Ok(pid) if is_alive(pid) => Fate::Keep,
+                Ok(_) => Fate::Abandoned,
+                // A claim we cannot read tells us nothing, so it is treated as
+                // no claim rather than as permission.
+                Err(_) => Fate::Unclaimed,
+            }
+        }
         Err(_) => Fate::Unclaimed,
+    }
+}
+
+/// [`fate_of`], for a profile whose owner did not record its process table.
+///
+/// An owner that cannot be found may be running outside the plan this server
+/// is in, so that alone proves nothing. It is abandoned if it was given up, as
+/// a server does when it replaces itself with this one, or if the browser
+/// using it can be seen from here: then its owner would be seen too.
+fn fate_of_older(dir: &Path) -> Fate {
+    let owner = std::fs::read_to_string(dir.join(OWNER_FILE)).unwrap_or_default();
+    match owner.trim().parse::<u32>() {
+        Ok(0) => Fate::Abandoned,
+        Ok(pid) if !is_alive(pid) && is_held(dir) => Fate::Abandoned,
+        _ => Fate::Keep,
     }
 }
 
@@ -1655,6 +1704,27 @@ fn fate_of(dir: &Path) -> Fate {
 /// reclaimed, so the caller can say so in its banner.
 pub fn sweep_orphans() -> usize {
     sweep_in(Path::new("/tmp"))
+}
+
+/// Deletes the profiles of servers that ran in a process table which has ended,
+/// named as the kernel names it (`pid:[...]`). [`sweep_orphans`] leaves them,
+/// because it cannot tell an ended table from one it cannot see.
+pub fn sweep_namespace(table: &str) {
+    sweep_namespace_in(Path::new("/tmp"), table);
+}
+
+fn sweep_namespace_in(root: &Path, table: &str) {
+    for entry in std::fs::read_dir(root).into_iter().flatten().flatten() {
+        let named = entry
+            .file_name()
+            .to_str()
+            .is_some_and(|n| n.starts_with(PROFILE_PREFIX));
+        let theirs = std::fs::read_to_string(entry.path().join(OWNER_FILE))
+            .is_ok_and(|o| o.split_once('\n').is_some_and(|(_, t)| t == table));
+        if named && theirs {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
 }
 
 /// The sweep, against a given directory.
@@ -1703,8 +1773,8 @@ fn sweep_in(root: &Path) -> usize {
 /// out from under running browsers.
 ///
 /// So the search is a substring search, bounded at the end. The boundary is not
-/// optional: `/tmp/kingdom-chrome-abc` is a prefix of
-/// `/tmp/kingdom-chrome-abcd`, and without it a sweep of the first would
+/// optional: `/tmp/factory-chrome-abc` is a prefix of
+/// `/tmp/factory-chrome-abcd`, and without it a sweep of the first would
 /// consider the second's browser to be holding it.
 fn holders_of(profile: &Path) -> Vec<u32> {
     let Some(profile) = profile.to_str() else {
@@ -1756,7 +1826,7 @@ fn is_held(profile: &Path) -> bool {
     !holders_of(profile).is_empty()
 }
 
-/// Kills whatever is still holding an abandoned profile.
+/// Kills whatever is still holding a profile that is finished with.
 ///
 /// Deleting the directory alone would leave the orphaned browser running with
 /// its files pulled out from under it -- still holding memory, still burning
@@ -1888,7 +1958,7 @@ mod tests {
         // namespace to exist -- with no hook installed the prefix is empty,
         // which is the shared-network case, so the script is asserted on
         // directly rather than through a launch.
-        let confined = Path::new("/tmp/kingdom-chrome-abc/chrome-confined.sh");
+        let confined = Path::new("/tmp/factory-chrome-abc/chrome-confined.sh");
 
         let wrapper = write_namespace_wrapper("plan-nesting", confined)
             .expect("the wrapper should be writable");
@@ -2102,31 +2172,31 @@ mod tests {
     /// one profile's name is very often a prefix of another's.
     #[test]
     fn a_command_line_is_searched_in_both_shapes_it_really_takes() {
-        let wanted = b"--user-data-dir=/tmp/kingdom-chrome-abc";
+        let wanted = b"--user-data-dir=/tmp/factory-chrome-abc";
 
         // As the kernel stores it for an ordinary program.
-        let separated = b"/usr/bin/chromium\0--headless\0--user-data-dir=/tmp/kingdom-chrome-abc\0--no-sandbox\0";
+        let separated = b"/usr/bin/chromium\0--headless\0--user-data-dir=/tmp/factory-chrome-abc\0--no-sandbox\0";
         assert!(mentions(separated, wanted), "NUL-separated argv missed");
 
         // As Chrome rewrites it for its process title.
         let flattened =
-            b"/usr/bin/chromium --headless --user-data-dir=/tmp/kingdom-chrome-abc --no-sandbox";
+            b"/usr/bin/chromium --headless --user-data-dir=/tmp/factory-chrome-abc --no-sandbox";
         assert!(mentions(flattened, wanted), "flattened argv missed");
 
         // At the very end, with nothing after it.
-        let at_the_end = b"/usr/bin/chromium --user-data-dir=/tmp/kingdom-chrome-abc";
+        let at_the_end = b"/usr/bin/chromium --user-data-dir=/tmp/factory-chrome-abc";
         assert!(mentions(at_the_end, wanted), "a trailing argument missed");
 
         // A different profile that merely begins with this one's name must
         // not count as using it.
-        let longer = b"/usr/bin/chromium --user-data-dir=/tmp/kingdom-chrome-abcdef --no-sandbox";
+        let longer = b"/usr/bin/chromium --user-data-dir=/tmp/factory-chrome-abcdef --no-sandbox";
         assert!(
             !mentions(longer, wanted),
             "a longer path was mistaken for this one"
         );
 
         // And an unrelated browser is not a holder either.
-        let other = b"/usr/bin/chromium --user-data-dir=/tmp/kingdom-chrome-zzz";
+        let other = b"/usr/bin/chromium --user-data-dir=/tmp/factory-chrome-zzz";
         assert!(!mentions(other, wanted), "an unrelated profile matched");
     }
 
@@ -2188,6 +2258,72 @@ mod tests {
 
         assert_eq!(fate_of(&mine), Fate::Abandoned);
         assert_eq!(fate_of(&theirs), Fate::Keep);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A server inside a plan cannot see the processes outside it, so an owner
+    /// it cannot find is not one that has died.
+    #[test]
+    fn a_profile_owned_in_another_process_table_survives() {
+        let root = test_dir("elsewhere");
+        let theirs = root.join(format!("{PROFILE_PREFIX}000000000000000e"));
+        let mine = root.join(format!("{PROFILE_PREFIX}000000000000000f"));
+        std::fs::create_dir_all(&theirs).unwrap();
+        std::fs::create_dir_all(&mine).unwrap();
+        // No process has the id 0, so only the table can save it.
+        std::fs::write(theirs.join(OWNER_FILE), "0\npid:[1]").unwrap();
+        claim(&mine);
+
+        assert_eq!(sweep_in(&root), 0);
+        assert!(theirs.is_dir());
+
+        // Until that table ends, which takes its profiles and nobody else's.
+        sweep_namespace_in(&root, "pid:[1]");
+        assert!(!theirs.exists());
+        assert!(mine.is_dir());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The update that brings the new names in must still end the browsers the
+    /// server before it gave up, and must not take one it cannot judge.
+    #[test]
+    fn an_older_profile_is_reclaimed_only_when_it_was_given_up() {
+        let root = test_dir("older");
+        let profile = |n: u32, owner: &str| {
+            let dir = root.join(format!("{OLDER_PROFILE_PREFIX}{n:016x}"));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join(OWNER_FILE), owner).unwrap();
+            dir
+        };
+        // Past the largest process id Linux gives out.
+        const NOBODY: &str = "4194305";
+        let given_up = profile(1, "0");
+        let owned = profile(2, &std::process::id().to_string());
+        let unseen = profile(3, NOBODY);
+        let orphan = profile(4, NOBODY);
+        let mut browser = std::process::Command::new("sh")
+            .args(["-c", "while :; do sleep 1; done"])
+            .arg(format!("--user-data-dir={}", orphan.display()))
+            .spawn()
+            .unwrap();
+
+        let reclaimed = sweep_in(&root);
+        // Looked at before this test ends it itself.
+        let mut ended = false;
+        for _ in 0..100 {
+            ended = browser.try_wait().unwrap().is_some();
+            if ended {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let _ = browser.kill();
+        let _ = browser.wait();
+
+        assert_eq!(reclaimed, 2);
+        assert!(!given_up.exists() && !orphan.exists());
+        assert!(owned.is_dir() && unseen.is_dir());
+        assert!(ended, "the abandoned browser was left running");
         let _ = std::fs::remove_dir_all(&root);
     }
 

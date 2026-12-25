@@ -16,10 +16,12 @@
 //! Three processes per isolated plan, none of them privileged:
 //!
 //! ```text
-//!   holder     unshare --user --net --fork sleep infinity
-//!              Owns the namespace. Exists only so the namespace outlives the
-//!              tool call that made it -- a namespace with no process in it is
-//!              collected by the kernel.
+//!   holder     unshare --user --net --mount --pid --fork sh -c ...
+//!              Owns the namespaces, and is pid 1 of the plan's own process
+//!              table: a `pkill` in the plan cannot reach anything outside it.
+//!              Exists only so the namespace outlives the tool call that made
+//!              it -- a namespace with no process in it is collected by the
+//!              kernel.
 //!
 //!   slirp4netns  Gives the namespace a way OUT. A fresh namespace has only
 //!              `lo`: no DNS, no crates.io, no git. slirp4netns puts a `tap0`
@@ -83,10 +85,10 @@
 //! # What this is not
 //!
 //! **Not a security boundary.** A process in here still has the whole
-//! filesystem and the user's own uid. It cannot take a port from another plan;
-//! it can still delete his home directory. This is collision avoidance, and
-//! saying so plainly is worth more than a guarantee that does not hold --
-//! `tools::Sandbox::root` makes the same admission about paths.
+//! filesystem and the user's own uid. It cannot take a port from another plan
+//! or signal its processes; it can still delete his home directory. This is
+//! collision avoidance, and saying so plainly is worth more than a guarantee
+//! that does not hold -- `tools::Sandbox::root` makes the same admission about paths.
 
 use super::{kill, lock, sanitise, wait_for_child, Namespace, NetworkError, Request};
 use factory_core::PlanId;
@@ -608,8 +610,8 @@ impl Namespace {
         reclaim_previous(plan);
 
         // What the holder will be, which is the whole of the difference
-        // between the two isolated kinds. A sealed plan takes two more
-        // namespaces and a script that builds it a filesystem; everything
+        // between the two isolated kinds. A sealed plan's script builds it a
+        // filesystem, where the other's only mounts a fresh `/proc`; everything
         // below this point -- slirp, the api socket, the pidfile, the registry
         // entry -- is identical for both, which is the point of building it
         // this way rather than as two `create`s.
@@ -623,24 +625,29 @@ impl Namespace {
             )
         });
 
-        let mut unshare_args = vec!["--user", "--map-root-user", "--net"];
-        if sealed {
-            // The filesystem and the process table. `--pid` is what makes `ps`
-            // inside show this plan's own handful of processes rather than the
-            // user's several hundred, and it is why the holder must be the
-            // thing that `exec`s `sleep` -- pid 1 of that namespace.
-            unshare_args.push("--mount");
-            unshare_args.push("--pid");
-        }
-        unshare_args.push("--fork");
-        unshare_args.push("--");
+        // `--pid` gives the plan a process table of its own, so a `pkill` in it
+        // cannot reach the user's server or another plan's. `--mount` is what
+        // lets it have a `/proc` that shows that table. The holder is pid 1.
+        let unshare_args = [
+            "--user",
+            "--map-root-user",
+            "--net",
+            "--mount",
+            // A drive the user mounts later still appears in the plan, and
+            // nothing the plan mounts appears outside it.
+            "--propagation",
+            "slave",
+            "--pid",
+            "--fork",
+            "--",
+        ];
 
         // `lo` up: a plan's own server on 127.0.0.1 is the entire point, and a
         // fresh namespace's loopback is DOWN. A sealed plan's script does the
         // same thing at its end, after it has a filesystem to do it from.
         let script = match &mount_plan {
             Some(mount_plan) => super::mount::holder_script(mount_plan),
-            None => "ip link set lo up; exec sleep infinity".to_string(),
+            None => ISOLATED_HOLDER.to_string(),
         };
 
         // The holder. `--map-root-user` so the agent is root *inside* its own
@@ -649,7 +656,7 @@ impl Namespace {
         // everywhere that matters, because a user namespace maps rather than
         // grants: measured, a write to `/usr/bin` from inside is refused.
         let mut holder = Command::new("unshare")
-            .args(&unshare_args)
+            .args(unshare_args)
             .arg("sh")
             .arg("-c")
             .arg(&script)
@@ -710,7 +717,8 @@ impl Namespace {
         // for the file is what stops the first forward racing the daemon.
         if !wait_for_socket(&api_socket).await {
             kill(slirp_pid);
-            kill(holder_pid);
+            // Killing `unshare` alone would leave the holder behind.
+            kill(inner);
             let _ = holder.start_kill();
             return Err(NetworkError::Failed(
                 "slirp4netns did not come up; its API socket never appeared".to_string(),
@@ -722,24 +730,31 @@ impl Namespace {
         // worse than none.
         remember_pids(&api_socket, inner, slirp_pid);
 
-        // A sealed plan is not ready when its holder *exists* -- it is ready
-        // when the holder has finished building its root. Between those two
-        // moments the script is still mounting, and `pivot_root` has not
-        // happened, so anything entering sees a half-built namespace: the old
-        // root, no private `/tmp`, no resolver. Measured as an intermittent
-        // failure of the live test (`/proc/1/comm` answering `sh` rather than
-        // `sleep`), which is exactly that window seen from outside.
+        // A plan is not ready when its holder *exists* -- it is ready when the
+        // holder's script has finished. A command let in before `/proc` is
+        // mounted would see the user's processes, and a sealed plan has more
+        // to wait for: between those two moments its script is still mounting,
+        // and `pivot_root` has not happened, so anything entering sees a
+        // half-built namespace: the old root, no private `/tmp`, no resolver.
+        // Measured as an intermittent failure of the live test (`/proc/1/comm`
+        // answering `sh` rather than `sleep`), which is exactly that window
+        // seen from outside.
         //
-        // The holder `exec`s `sleep` as the very last thing it does, so pid 1
-        // of the namespace turning into `sleep` is the script's own report
-        // that it finished. Waited for here rather than in each of the ~100
-        // callers of `enter_prefix`.
-        if sealed && !wait_for_sealed_root(inner).await {
+        // The holder changes its name as the very last thing it does, which is
+        // the script's own report that it finished. Waited for here rather
+        // than in each of the ~100 callers of `enter_prefix`.
+        let ready = if sealed { "sleep" } else { ISOLATED_READY };
+        if !wait_for_holder(inner, ready).await {
             kill(slirp_pid);
-            kill(holder_pid);
+            kill(inner);
             let _ = holder.start_kill();
             return Err(NetworkError::Failed(
-                "the sealed plan's filesystem was never finished".to_string(),
+                if sealed {
+                    "the sealed plan's filesystem was never finished"
+                } else {
+                    "this machine would not give it a process list of its own"
+                }
+                .to_string(),
             ));
         }
 
@@ -752,9 +767,9 @@ impl Namespace {
             wells: HashMap::new(),
             // Recorded only for a sealed plan, and it is what every later
             // `enter_prefix` reads to know this namespace has a filesystem of
-            // its own -- and where to stand in it.
+            // its own.
             scratch: mount_plan.as_ref().map(|plan| plan.root.clone()),
-            workdir: mount_plan.map(|plan| plan.workdir),
+            workdir: mount_plan.map_or_else(|| request.workspace.clone(), |plan| plan.workdir),
             // `ensure` picks these, once it can see what other plans hold.
             host_ports: None,
         })
@@ -782,10 +797,9 @@ impl Namespace {
             kill(well.pid);
         }
 
-        // Everything else the plan left in there. This is what makes
-        // `shutdown`'s promise -- "and everything still running in it" -- true
-        // for an *isolated* plan, which unlike a sealed one has no PID
-        // namespace to collect its strays for it.
+        // Anything else on that network. What the plan ran goes with the holder
+        // below, which is pid 1 of their process table; this is for a relay
+        // that lost its place in the lists above.
         //
         // Swept BEFORE the holder is killed, deliberately: while the holder
         // lives the namespace cannot be collected, so its inode cannot be
@@ -798,7 +812,7 @@ impl Namespace {
         // slirp next: it holds a descriptor on the namespace, and killing the
         // holder while it watches produces a noisy log for no benefit.
         kill(self.slirp);
-        kill(self.holder);
+        end_holder(self.holder);
         let _ = std::fs::remove_file(&self.api_socket);
         let _ = std::fs::remove_file(pid_path(&self.api_socket));
 
@@ -833,11 +847,13 @@ fn pid_path(api_socket: &std::path::Path) -> PathBuf {
 /// Killing the holder is not enough, because the holder is not the only thing
 /// in there.
 ///
-/// Only a *sealed* plan gets `--pid`, where the kernel reaps the whole table
-/// the moment pid 1 dies. An **isolated** plan has a network namespace and no
-/// process namespace, so anything that daemonised inside it simply carries on:
-/// reparented to the user's `systemd --user`, off every process tree Kingdom
-/// knows about, pinning a namespace nothing can name any more.
+/// What a plan runs is in a process namespace too, where the kernel ends the
+/// whole table the moment pid 1 dies. But the relays are not: they enter only
+/// the network, so that nothing in the plan can signal them. Nor is anything a
+/// server from before plans had a process table left behind, and that is what
+/// this was written for: whatever daemonised simply carried on, reparented to
+/// the user's `systemd --user`, off every process tree Kingdom knows about,
+/// pinning a namespace nothing can name any more.
 ///
 /// Measured on a developer machine: **20 stray `dbus-daemon --session`
 /// processes**, in three batches matching three plans torn down over two days,
@@ -906,8 +922,53 @@ fn sweep(theirs: &std::path::Path, keep: u32) {
     }
 }
 
+/// The process table `pid` is in, as the kernel names it. `pid` may be `self`.
+fn process_table(pid: impl std::fmt::Display) -> Option<String> {
+    let link = std::fs::read_link(format!("/proc/{pid}/ns/pid")).ok()?;
+    Some(link.to_string_lossy().into_owned())
+}
+
+/// Kills a holder and, with it, everything in its process table.
+///
+/// Returns once they have gone, so that the caller can remove their files. A
+/// copy of this server that ran in there may have left browser profiles that
+/// no later server could tell were abandoned, so those go too.
+fn end_holder(holder: u32) {
+    let theirs = process_table(holder);
+    kill(holder);
+    let Some(theirs) = theirs.filter(|t| process_table("self").is_some_and(|ours| ours != *t))
+    else {
+        return;
+    };
+    for _ in 0..40 {
+        if !std::path::Path::new(&format!("/proc/{holder}")).exists() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    factory_browser::sweep_namespace(&theirs);
+}
+
 fn remember_pids(api_socket: &std::path::Path, holder: u32, slirp: u32) {
-    let _ = std::fs::write(pid_path(api_socket), format!("{holder}\n{slirp}\n"));
+    let table = process_table("self").unwrap_or_default();
+    let _ = std::fs::write(
+        pid_path(api_socket),
+        format!("{holder}\n{slirp}\n{table}\n"),
+    );
+}
+
+/// The holder and slirp a pidfile names, if they are numbers in the process
+/// table `ours`. A copy of this server inside a plan has its own numbering but
+/// shares the runtime directory. A file with no table is from before plans had
+/// one, and is taken at its word.
+fn recorded_pids(recorded: &str, ours: Option<&str>) -> (Option<u32>, Option<u32>) {
+    let mut lines = recorded.lines().map(str::trim);
+    let mut pid = || lines.next().and_then(|line| line.parse().ok());
+    let pids = (pid(), pid());
+    match lines.next() {
+        Some(table) if !table.is_empty() && Some(table) != ours => (None, None),
+        _ => pids,
+    }
 }
 
 /// Kills the holder, slirp and any relays a previous server left for this
@@ -938,11 +999,7 @@ fn reclaim_previous(plan: &PlanId) {
         return;
     };
 
-    let mut pids = recorded
-        .lines()
-        .filter_map(|line| line.trim().parse::<u32>().ok());
-    let holder = pids.next();
-    let slirp = pids.next();
+    let (holder, slirp) = recorded_pids(&recorded, process_table("self").as_deref());
 
     // slirp first, as in `tear_down`: it watches the namespace, and killing
     // what it watches out from under it logs noise for no benefit.
@@ -973,7 +1030,7 @@ fn reclaim_previous(plan: &PlanId) {
         // A process on our own network is not a holder of anything, whatever
         // the file says. This is the check that makes a stale pid harmless.
         if theirs.is_some() && theirs != ours {
-            kill(pid);
+            end_holder(pid);
         }
     }
 
@@ -1004,19 +1061,32 @@ async fn wait_for_socket(path: &std::path::Path) -> bool {
     false
 }
 
-/// Waits for a sealed plan's holder to finish building its root.
+/// The script an isolated plan's holder runs, as pid 1 of its process table.
 ///
-/// The holder script ends in `exec sleep infinity`, which replaces the shell
+/// It must outlive anything the plan does, so it ignores the signals a plan's
+/// command could send it. It stays a shell because pid 1 inherits every orphan
+/// and has to collect it: a bare `sleep` there leaves each one a zombie.
+const ISOLATED_HOLDER: &str = "set -e; mount -t proc proc /proc; ip link set lo up; \
+     trap '' HUP INT QUIT TERM; set +e; printf plan-init > /proc/self/comm; \
+     while :; do sleep infinity & wait; done";
+
+/// What [`ISOLATED_HOLDER`] calls itself once it is ready.
+const ISOLATED_READY: &str = "plan-init";
+
+/// Waits for a holder's script to finish, which it reports by becoming `ready`.
+///
+/// A sealed plan's ends in `exec sleep infinity`, which replaces the shell
 /// **in place** -- so the moment `/proc/<holder>/comm` reads `sleep`, every
 /// mount is made and the `pivot_root` is done. Before that it reads `sh`, and
-/// anything entering lands in a namespace that is still being assembled.
+/// anything entering lands in a namespace that is still being assembled. An
+/// isolated plan's names itself instead: see [`ISOLATED_HOLDER`].
 ///
-/// Read from the host's `/proc`, which is the only side that can see the
+/// Read from the host's `/proc` on purpose: from out here `holder` names the
 /// holder by its real pid; inside its own PID namespace it is pid 1.
-async fn wait_for_sealed_root(holder: u32) -> bool {
+async fn wait_for_holder(holder: u32, ready: &str) -> bool {
     for _ in 0..250 {
         match std::fs::read_to_string(format!("/proc/{holder}/comm")) {
-            Ok(comm) if comm.trim() == "sleep" => return true,
+            Ok(comm) if comm.trim() == ready => return true,
             // Gone entirely: the script failed -- a refused resolver, most
             // likely. Nothing to wait for, and the caller reports it.
             Err(_) => return false,
@@ -1311,7 +1381,7 @@ pub(crate) fn pretend_wells_are_open(plan: &PlanId, targets: &[&str]) {
         forwards: HashMap::new(),
         cdp_ports: HashMap::new(),
         wells: HashMap::new(),
-        workdir: None,
+        workdir: PathBuf::from("/"),
         scratch: None,
         host_ports: None,
     });
@@ -1724,7 +1794,7 @@ mod tests {
                 forwards,
                 cdp_ports,
                 wells: HashMap::new(),
-                workdir: None,
+                workdir: PathBuf::from("/"),
                 scratch: None,
                 host_ports: None,
             },
@@ -1914,7 +1984,7 @@ mod tests {
                 forwards: HashMap::new(),
                 cdp_ports: HashMap::new(),
                 wells,
-                workdir: None,
+                workdir: PathBuf::from("/"),
                 scratch: None,
                 host_ports: None,
             },
@@ -2059,6 +2129,168 @@ mod tests {
         for status in answered {
             assert!(status.starts_with("HTTP/1.0 200"), "{status:?}");
         }
+    }
+
+    /// A plan clearing up with `pkill` stops its own server and nobody else's.
+    ///
+    /// An agent that had rehearsed a copy of this server ran `pkill -INT -f
+    /// "cargo leptos serve"`, and the user's own server matched it too. Both
+    /// processes here carry a name made up for this run, so the pattern cannot
+    /// match anything else on the machine.
+    #[tokio::test]
+    #[ignore = "creates a real namespace; needs slirp4netns, pkill and user namespaces"]
+    async fn a_plans_pkill_does_not_reach_a_process_outside_it() {
+        use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
+        use std::process::{Child, Command, Stdio};
+
+        let name = format!("stand-in-server-{}", uuid::Uuid::new_v4());
+        // Waits on its stdin, so it goes by itself if this test panics.
+        let serve = |enter: &[String]| -> Child {
+            let mut argv = enter.to_vec();
+            argv.extend(["sh", "-c", "echo ready; read _"].map(String::from));
+            argv.push(name.clone());
+            let mut command = Command::new(&argv[0]);
+            command
+                .args(&argv[1..])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped());
+            // A test run started in the background inherits an ignored SIGINT,
+            // which would let the process outside survive for the wrong reason.
+            unsafe {
+                command.pre_exec(|| {
+                    libc::signal(libc::SIGINT, libc::SIG_DFL);
+                    Ok(())
+                });
+            }
+            let mut child = command.spawn().expect("the stand-in must start");
+            let mut said = String::new();
+            std::io::BufRead::read_line(
+                &mut std::io::BufReader::new(child.stdout.take().unwrap()),
+                &mut said,
+            )
+            .unwrap();
+            assert_eq!(said.trim(), "ready");
+            child
+        };
+        let ended = |child: &mut Child| {
+            for _ in 0..20 {
+                if let Some(status) = child.try_wait().unwrap() {
+                    return Some(status);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            None
+        };
+
+        let plan = PlanId::new("plan-pkill-live");
+        super::super::ensure(&plan, &Request::network_only())
+            .await
+            .expect("a network namespace must come up");
+        let enter = super::super::enter_prefix(&plan);
+        let mut outside = serve(&[]);
+        let mut inside = serve(&enter);
+
+        let pkill = Command::new(&enter[0])
+            .args(&enter[1..])
+            .args(["pkill", "-INT", "-f", &name])
+            .status();
+        let inside_ended = ended(&mut inside);
+        let outside_ended = ended(&mut outside);
+
+        super::super::shutdown(&plan);
+        for child in [&mut inside, &mut outside] {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+
+        assert!(pkill.unwrap().success(), "pkill matched nothing at all");
+        assert!(inside_ended.is_some(), "the plan's own server kept running");
+        assert!(
+            outside_ended.is_none(),
+            "a pkill inside the plan stopped a process outside it, with signal {:?}",
+            outside_ended.and_then(|status| status.signal())
+        );
+    }
+
+    /// What a plan's commands can rely on now that they are in a process table
+    /// of their own, and what ending the plan does to it.
+    #[tokio::test]
+    #[ignore = "creates a real namespace; needs slirp4netns, pkill and user namespaces"]
+    async fn a_plans_process_table_outlives_its_commands_and_not_the_plan() {
+        use std::process::Command;
+
+        let root = std::env::temp_dir().join(format!("factory-pid-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(root.join("inner")).unwrap();
+        let root = root.canonicalize().unwrap();
+        let plan = PlanId::new("plan-process-table-live");
+        let request = Request {
+            workspace: root.clone(),
+            ..Request::network_only()
+        };
+        super::super::ensure(&plan, &request)
+            .await
+            .expect("a namespace must come up");
+        let holder = lock().get(&plan).unwrap().holder;
+        let run = |enter: Vec<String>, script: &str| {
+            let out = Command::new(&enter[0])
+                .args(&enter[1..])
+                .args(["bash", "-c", script])
+                .output()
+                .unwrap();
+            let said = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            (said, out.status.code())
+        };
+        let here = || super::super::enter_prefix(&plan);
+        let inner = super::super::enter_prefix_in(&plan, &root.join("inner"));
+
+        let at_root = run(here(), "pwd; exit 7");
+        let at_inner = run(inner, "pwd");
+        // Everything a plan could send its own pid 1, then two orphans for it.
+        run(
+            here(),
+            "for s in KILL TERM INT HUP QUIT; do kill -$s 1; done; pkill -KILL -x sleep; \
+             (setsid sleep 0.05 &); (setsid sleep 0.05 &); sleep 0.4",
+        );
+        let zombies = run(here(), "ps -eo stat= | grep -c Z");
+        // One that daemonised, by its number out here.
+        let table = process_table(holder).unwrap();
+        run(here(), "setsid sleep 600 >/dev/null 2>&1 &");
+        let inside = || {
+            std::fs::read_dir("/proc")
+                .unwrap()
+                .flatten()
+                .filter_map(|e| e.file_name().to_str()?.parse::<u32>().ok())
+                .filter(|pid| process_table(pid).as_deref() == Some(table.as_str()))
+                .count()
+        };
+        let before = inside();
+        super::super::shutdown(&plan);
+        let after = inside();
+        let _ = std::fs::remove_dir_all(&root);
+
+        assert_eq!(at_root, (root.display().to_string(), Some(7)));
+        assert_eq!(at_inner.0, root.join("inner").display().to_string());
+        assert_eq!(zombies.0, "0", "the holder must collect orphans");
+        assert!(
+            before >= 3,
+            "the holder, its sleep and the daemon: {before}"
+        );
+        assert_eq!(after, 0, "ending the plan left something running");
+    }
+
+    /// A number recorded in another process table names a different process
+    /// here, so it must never be signalled.
+    #[test]
+    fn only_pids_from_this_process_table_are_reclaimed() {
+        let ours = Some("pid:[2]");
+        assert_eq!(
+            recorded_pids("41\n42\npid:[2]\n", ours),
+            (Some(41), Some(42))
+        );
+        assert_eq!(recorded_pids("41\n42\npid:[1]\n", ours), (None, None));
+        assert_eq!(recorded_pids("41\n42\npid:[1]\n", None), (None, None));
+        // Written before plans had a table of their own.
+        assert_eq!(recorded_pids("41\n42\n", ours), (Some(41), Some(42)));
     }
 
     /// The first line a server on the host's loopback answers with.

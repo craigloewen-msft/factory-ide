@@ -115,7 +115,7 @@ pub fn PlantPage() -> impl IntoView {
                             </For>
                         </table>
                     </div>
-                    <p class="sub small">"Shared files allow access to the host filesystem, not a shared worktree. An isolated network gives each run its own ports, not an internet block."</p>
+                    <p class="sub small">"Shared files allow access to the host filesystem, not a shared worktree. An isolated network gives each run its own ports and process list, not an internet block."</p>
                     <details>
                         <summary class="small">"Line settings & ports"{move || lines.with(|ls| {
                             let n = ls.iter().filter(|l| l.isolation != Isolation::PROJECT_DEFAULT).count();

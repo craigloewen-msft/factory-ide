@@ -1031,8 +1031,9 @@ fn NetworkChoices(refusal: Signal<Option<String>>, barred: Signal<bool>) -> impl
                 >
                     <span class="workspace-name">"Its own network"</span>
                     <span class="workspace-detail">
-                        "Its own loopback: it can take :3000 without touching \
-                         yours, and the ports it opens are forwarded back to you."
+                        "Its own loopback and process list: it can take :3000 \
+                         without touching yours, and cannot stop what you or other \
+                         work orders run. The ports it opens are forwarded back to you."
                     </span>
                 </button>
             </li>

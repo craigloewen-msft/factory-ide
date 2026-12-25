@@ -326,6 +326,10 @@ fn die_when_the_parent_does() {
 /// would take down the user's own terminal job along with it.
 #[cfg(feature = "ssr")]
 fn stop_the_household() {
+    // A plan's holder ignores the signal below, and what the plan runs may be
+    // in a group of its own. Both go with its namespaces.
+    factory_app::namespaces::shutdown_all();
+
     // SAFETY: plain process-group calls, no pointers, and nothing here can
     // touch a process outside this server's own group.
     unsafe {

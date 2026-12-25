@@ -337,7 +337,7 @@ async fn start(plan_id: &PlanId, copilot: bool) -> Result<Arc<Session>, String> 
 
     // The same prefix every tool gets, and empty for a shared-network plan --
     // so this is the user's ordinary shell unless he asked for isolation.
-    let enter = crate::namespaces::enter_prefix(plan_id);
+    let enter = crate::namespaces::enter_prefix_in(plan_id, &cwd);
 
     // Belt and braces on the guarantee above. An isolated plan whose prefix came
     // back empty would silently be a host shell, and that is the one outcome
@@ -572,6 +572,59 @@ mod tests {
         // The folder is an argument, never part of the script.
         assert!(!args[1].contains("it's"));
         assert_eq!(args[3], "/work/it's here");
+    }
+
+    /// The shell is `nsenter`'s child in a plan with a network of its own, so
+    /// killing only what this server started could leave it running.
+    #[tokio::test]
+    #[ignore = "creates a real namespace; needs slirp4netns and user namespaces"]
+    async fn closing_a_shell_in_a_namespace_ends_what_it_runs() {
+        let id = PlanId::new("plan-terminal-live");
+        let dir = tempfile::tempdir().unwrap();
+        let plan = factory_core::Plan::opened(
+            id.clone(),
+            factory_core::CityId::new("c-terminal-live"),
+            "Terminal",
+            &factory_core::ModelChoice::new("mock", None),
+            factory_core::Workspace::in_place(dir.path().to_str().unwrap()),
+            factory_core::Isolation::Isolated,
+        );
+        crate::api::lock().unwrap().plans.push(plan);
+
+        // In arguments, because the echo of what was typed must not match.
+        let mark = format!("7{}", std::process::id());
+        let running = || {
+            std::fs::read_dir("/proc")
+                .unwrap()
+                .flatten()
+                .filter_map(|e| std::fs::read(e.path().join("cmdline")).ok())
+                .filter(|c| *c == format!("sleep\0{mark}\0").into_bytes())
+                .count()
+        };
+        let session = start(&id, false).await.unwrap_or_else(|e| panic!("{e}"));
+        session
+            .writer
+            .lock()
+            .unwrap()
+            .write_all(format!("sleep {mark}\n").as_bytes())
+            .unwrap();
+        let settle = |wanted: usize| async move {
+            for _ in 0..200 {
+                if running() == wanted {
+                    return true;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            false
+        };
+        let started = settle(1).await;
+        shutdown(&id);
+        let ended = settle(0).await;
+
+        crate::namespaces::shutdown(&id);
+        crate::api::lock().unwrap().plans.retain(|p| p.id != id);
+        assert!(started, "the shell never ran the command");
+        assert!(ended, "closing the shell left its command running");
     }
 
     #[test]

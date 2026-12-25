@@ -293,14 +293,14 @@ without an isolation field still deserialize as `Shared`.
 | Shown as | In code | What it gets |
 |---|---|---|
 | Host network, host machine | `Isolation::Shared` | Nothing of its own. |
-| Its own network | `Isolation::Isolated` | Its own loopback and ports, forwarded back to the host (default) |
-| Own file system | `Isolation::Sealed` | That, plus its own filesystem and process table |
+| Its own network | `Isolation::Isolated` | Its own loopback and ports, forwarded back to the host, and its own process table (default) |
+| Own file system | `Isolation::Sealed` | That, plus its own filesystem |
 
 The user chooses on **two tabs** — Network and Files — because those are the two
 questions he actually has. The panel is a projection of the one enum rather than
 a second model of it: host/host is `Shared`, own/host is `Isolated`, own/own is
 `Sealed`, and the fourth square does not exist because the holder is one
-`unshare` in which `--mount` is *added* to `--net`. That square is said rather
+`unshare` that always takes `--net`. That square is said rather
 than hidden — with Files on "own file system", the Network tab's host row is
 disabled and carries the reason.
 
@@ -336,7 +336,7 @@ and the user's terminal all prepend `namespaces::enter_prefix`, which is **empty
 for a shared-network plan** — that emptiness is what makes the shared path
 behave exactly as it did before this existed.
 
-Six things learned by running it:
+Seven things learned by running it:
 
 - **`nsenter` needs `--preserve-credentials`.** Re-entering a namespace you made
   yourself otherwise fails with `setgroups failed`. A test pins the flag: its
@@ -354,15 +354,30 @@ Six things learned by running it:
   Nothing here may fall back to the host network silently. A second version of
   the same trap hit **tmux**, whose socket is named from the plan id and is
   found again after a restart regardless — so `ensure_server` compares the
-  daemon's `/proc/<pid>/ns/net` against the namespace the plan should be in, and
+  namespace stamped on the daemon against the one the plan should be in, and
   restarts on a mismatch rather than trusting that a live daemon is the right
   one.
-- **Teardown is defined over the namespace, not over a list of pids.** Killing
-  the holder is not enough: a namespace dies when its *last* process does, so
-  one survivor keeps it alive for the life of the machine. Only a sealed plan
-  has `--pid` to reap its own strays; an isolated plan does not, so anything
-  that daemonised inside it is reparented away and off every tree Kingdom
-  knows. Found as twenty stray `dbus-daemon --session` processes — a session
+- **Every walled-off plan has its own process table.** Agents clear up with
+  `pkill -f`, and one that had rehearsed a copy of the factory stopped the
+  user's own server with it: a network of its own did not stop a signal. The
+  holder is pid 1 of that table. It ignores signals, so nothing in the plan can
+  end the plan's namespaces, and it collects orphans. Four things follow:
+  - `nsenter` forks to enter the table, so killing only `nsenter` leaves the
+    command running. A check, a browser and a `bash` call are each ended by
+    process group, or by whoever still holds the profile.
+  - A process id means nothing without its table. Browser profiles and the
+    holder's pidfile record both, because a copy of the factory rehearsed inside
+    a plan shares `/tmp` and the runtime directory but not the numbers.
+  - The plan's tmux starts without the user's session bus. tmux asks systemd
+    there to move each new pane by its process id, and systemd moved unrelated
+    processes of the user's that had the same number.
+  - The holder ignores the signal that stops everything else, so `main` calls
+    `namespaces::shutdown_all` on the way out.
+- **Teardown is defined over the namespace, not over a list of pids.** A
+  namespace dies when its *last* process does, so one survivor keeps it alive
+  for the life of the machine. Killing the holder ends the plan's process table,
+  but the relays are outside it, and so is anything left by a server from before
+  plans had one. Found as twenty stray `dbus-daemon --session` processes — a session
   bus libdbus autolaunches by itself when `DBUS_SESSION_BUS_ADDRESS` is unset,
   which inside a fresh namespace it always is — pinning one orphaned namespace
   with no holder, slirp or relay left. `net::sweep` therefore kills every pid
@@ -401,8 +416,8 @@ program whose port cannot be changed still needs the host network, set per
 project on Plant & resources.
 
 **It is not a security boundary.** A process in the namespace still has the
-whole filesystem and the user's uid. It cannot take another plan's port; it can
-still delete his home directory. The same admission `Sandbox::root` makes about
+whole filesystem and the user's uid. It cannot take another plan's port or
+signal its processes; it can still delete his home directory. The same admission `Sandbox::root` makes about
 paths: a limit people can see beats a guarantee that does not hold.
 
 `slirp4netns` is **required**, not optional. Without it a namespace has only

@@ -353,7 +353,9 @@ fn shared_machine_block(isolation: factory_core::Isolation) -> String {
          a WSL container runtime VM connecting back to 127.0.0.1: use one of the \
          16 ports starting at $FACTORY_HOST_PORT_BASE, which keep their number on \
          the user's machine, and allow a few seconds for a new one to answer \
-         there. Stop long-running processes when you are done with them."
+         there. It has a process list of its own too: `ps` and `pkill` see only \
+         what this plan and its helpers started. Stop long-running processes \
+         when you are done with them."
             .to_string()
     } else {
         "On ports and long-running processes. This machine is shared -- the \
@@ -1320,6 +1322,10 @@ mod tests {
             assert!(
                 rendered.contains("$FACTORY_HOST_PORT_BASE"),
                 "{isolation:?} has ports that keep their number and should be told so: {rendered}"
+            );
+            assert!(
+                rendered.contains("`pkill` see only"),
+                "{isolation:?} has a process table of its own and should be told so: {rendered}"
             );
             assert!(
                 !rendered.contains("Never kill a process you did not start"),

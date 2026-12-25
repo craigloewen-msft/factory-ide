@@ -68,6 +68,7 @@ async fn run_one(
 ) -> Result<CheckResult, String> {
     let started = Instant::now();
     let enter = enter(bench).await?;
+    let entered = !enter.is_empty();
     let env = bench.workspace.as_ref().map_or_else(Vec::new, |ws| {
         crate::tools::child_environment(&crate::tools::Sandbox::new(ws.clone()))
     });
@@ -81,6 +82,12 @@ async fn run_one(
         .current_dir(&bench.dir)
         .stdin(std::process::Stdio::null())
         .kill_on_drop(true);
+    if entered {
+        // A group of its own, so `capture` can end the command and not only
+        // the `nsenter` in front of it. One outside a namespace stays in this
+        // server's group, which is what ends it when the server stops.
+        command.process_group(0);
+    }
 
     let started_at = super::engine::note_command_started(&bench.item, name, cmd);
     let output = super::console::capture(&bench.item, started_at, &mut command);
@@ -155,7 +162,7 @@ async fn enter(bench: &Bench) -> Result<Vec<String>, String> {
     // A check that runs before any turn, as after a server restart, still
     // needs what it serves forwarded.
     crate::namespaces::net::watch(run);
-    let prefix = crate::namespaces::enter_prefix(run);
+    let prefix = crate::namespaces::enter_prefix_in(run, &bench.dir);
     if prefix.is_empty() {
         return Err("This work's own network could not be entered, so no check was run.\n".into());
     }

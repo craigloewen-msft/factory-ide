@@ -360,7 +360,12 @@ async fn start(input: &Value, shop: &Sandbox) -> ToolOutcome {
         .into();
     };
 
-    let enter = crate::namespaces::enter_prefix(shop.plan());
+    let cwd = match working_dir(input, shop.root()) {
+        Ok(cwd) => cwd,
+        Err(refusal) => return refusal.into(),
+    };
+
+    let enter = crate::namespaces::enter_prefix_in(shop.plan(), &cwd);
     // Adopted from `terminal.rs`'s own guard: an isolated plan whose prefix
     // comes back empty must refuse rather than run on the host network with a
     // straight face about being isolated. A silent fallback there is what once
@@ -376,11 +381,6 @@ async fn start(input: &Value, shop: &Sandbox) -> ToolOutcome {
         )
         .into();
     }
-
-    let cwd = match working_dir(input, shop.root()) {
-        Ok(cwd) => cwd,
-        Err(refusal) => return refusal.into(),
-    };
 
     let owner = shop
         .tool_call()

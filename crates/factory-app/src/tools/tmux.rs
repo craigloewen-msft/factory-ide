@@ -682,8 +682,19 @@ async fn ensure_server(
     // tmux server is a daemon, and every pane it later opens is its child and
     // inherits its network. Entering per-window would be both redundant and
     // wrong -- the first `new-session` already forked the daemon outside.
+    //
+    // Without the user's session bus: tmux asks the systemd there to move each
+    // new pane into a scope of its own, by process id. An id from the plan's
+    // process table can be anybody's out here -- measured, it moved unrelated
+    // processes of the user's. The panes are given the bus back below.
+    let mut enter = enter.to_vec();
+    let entered = !enter.is_empty();
+    if entered {
+        enter.push("env".to_string());
+        enter.push(format!("{SESSION_BUS}=disabled:"));
+    }
     let created = enter_cli(
-        enter,
+        &enter,
         socket,
         &[
             "new-session",
@@ -700,6 +711,15 @@ async fn ensure_server(
             "this plan's tmux server would not start: {}",
             text(&created.stderr).trim()
         ));
+    }
+
+    if entered {
+        let bus = std::env::var(SESSION_BUS);
+        let restore = match &bus {
+            Ok(bus) => vec!["set-environment", "-g", SESSION_BUS, bus],
+            Err(_) => vec!["set-environment", "-g", "-u", SESSION_BUS],
+        };
+        let _ = cli(socket, &restore).await;
     }
 
     // Stamped with the namespace this server was started in, so a later call
@@ -734,6 +754,9 @@ async fn ensure_server(
     Ok(())
 }
 
+/// Where a program finds the user's session bus.
+const SESSION_BUS: &str = "DBUS_SESSION_BUS_ADDRESS";
+
 /// The tmux environment variable carrying the holder this server was started
 /// under.
 ///
@@ -751,9 +774,8 @@ const HOLDER_STAMP: &str = "KINGDOM_HOLDER_NS";
 ///
 /// # Why the daemon is stamped rather than asked for its pid
 ///
-/// This used to read `#{pid}` and `readlink /proc/<pid>/ns/net`. That works for
-/// a plan with only a network of its own and is **silently wrong for a sealed
-/// one**: a sealed plan's tmux runs in a PID namespace, so `#{pid}` is a number
+/// This used to read `#{pid}` and `readlink /proc/<pid>/ns/net`, which is
+/// **silently wrong**: a walled-off plan's tmux runs in a PID namespace, so `#{pid}` is a number
 /// in *its* numbering, not the host's. Measured -- tmux reported `21`, and
 /// `readlink /proc/21/ns/net` on the host fails or, far worse, names an
 /// unrelated process that happens to be pid 21.
@@ -1068,6 +1090,43 @@ mod tests {
 
         let _ = cli(&socket_for(&mine), &["kill-server"]).await;
         let _ = cli(&socket_for(&theirs), &["kill-server"]).await;
+    }
+
+    /// A window in a walled-off plan starts in the workspace, in the plan's own
+    /// process table, and with the session bus its tmux was started without.
+    #[tokio::test]
+    #[ignore = "creates a real namespace; needs tmux, slirp4netns and user namespaces"]
+    async fn a_window_in_a_namespace_is_in_its_process_table() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let shop = shop_for("plan-tmux-live", &root);
+        let request = crate::namespaces::Request {
+            workspace: root.clone(),
+            ..crate::namespaces::Request::network_only()
+        };
+        crate::namespaces::ensure(shop.plan(), &request)
+            .await
+            .expect("a namespace must come up");
+
+        let cmd = format!(
+            "echo \"$(cat /proc/1/comm)|$PWD|${{{SESSION_BUS}-unset}}\" > seen; echo finished"
+        );
+        let outcome = TmuxRun
+            .run(
+                json!({"cmd": cmd, "readiness": {"text": "finished", "timeout_seconds": 20}}),
+                &shop,
+            )
+            .await;
+        let seen = std::fs::read_to_string(root.join("seen"));
+        crate::namespaces::shutdown(shop.plan());
+        let _ = std::fs::remove_file(socket_for(&shop));
+
+        done(outcome);
+        let bus = std::env::var(SESSION_BUS).unwrap_or_else(|_| "unset".to_string());
+        assert_eq!(
+            seen.unwrap().trim(),
+            format!("plan-init|{}|{bus}", root.display())
+        );
     }
 
     /// The isolation is only as good as the pass-through's refusal to be

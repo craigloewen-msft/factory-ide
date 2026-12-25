@@ -401,7 +401,7 @@ fn profile_of(plan: &str) -> std::path::PathBuf {
     use std::hash::{DefaultHasher, Hash, Hasher};
     let mut hasher = DefaultHasher::new();
     plan.hash(&mut hasher);
-    std::path::Path::new("/tmp").join(format!("kingdom-chrome-{:016x}", hasher.finish()))
+    std::path::Path::new("/tmp").join(format!("factory-chrome-{:016x}", hasher.finish()))
 }
 
 /// Every process holding this profile, read from `/proc`.

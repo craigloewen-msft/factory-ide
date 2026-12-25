@@ -60,18 +60,18 @@
 //!
 //! **Not a security boundary, and how far short it falls depends on the mode.**
 //! A plan with only a network of its own still has the whole filesystem and the
-//! user's own uid: it cannot take a port from another plan, but it can still
-//! delete his home directory. A sealed plan cannot, because it cannot see it --
-//! but a mount namespace is still not a jail, and saying so plainly is worth
-//! more than a guarantee that does not hold. `tools::Sandbox::root` makes the
-//! same admission about paths.
+//! user's own uid: it cannot take a port from another plan or signal its
+//! processes, but it can still delete his home directory. A sealed plan cannot,
+//! because it cannot see it -- but a mount namespace is still not a jail, and
+//! saying so plainly is worth more than a guarantee that does not hold.
+//! `tools::Sandbox::root` makes the same admission about paths.
 
 pub mod mount;
 pub mod net;
 
 use factory_core::PlanId;
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
 use net::{Forward, Well};
@@ -108,18 +108,12 @@ pub struct Namespace {
     /// *in* to the plan. [`Namespace::listeners`] is where that distinction
     /// earns its keep.
     wells: HashMap<u16, Well>,
-    /// Where commands start inside this plan's own filesystem -- `Some` only
-    /// for a sealed plan, and the flag that tells the two isolated kinds apart
-    /// throughout this module.
-    ///
-    /// It holds the *working directory* rather than a bare `is_sealed` bool
-    /// because that is what is actually needed at the moment it matters: the
-    /// path has to be handed to `nsenter --wdns`, and a namespace that recorded
-    /// only "sealed" would have to go and ask somebody else where to stand.
-    /// See [`Namespace::enter_prefix`].
-    workdir: Option<PathBuf>,
+    /// Where commands start: the workspace, or where a sealed plan's own
+    /// filesystem has it. See [`Namespace::enter_prefix`].
+    workdir: PathBuf,
     /// Where a sealed plan's root was assembled, so it can be swept away with
-    /// the plan. `None` for a plan that has no filesystem of its own.
+    /// the plan. `None` for a plan that has no filesystem of its own, which is
+    /// what tells the two isolated kinds apart.
     scratch: Option<PathBuf>,
     /// The first of the [`net::HOST_BLOCK`] ports that keep their number on
     /// the host. Chosen in [`ensure`]; `None` only when every block was taken.
@@ -237,7 +231,21 @@ fn owner_of(plan: &PlanId) -> PlanId {
 /// starts a server on the user's own `:3000`.
 ///
 /// For a subagent this is its *parent's* prefix. See [`owner_of`].
+///
+/// Commands start in the workspace. Use [`enter_prefix_in`] for one that
+/// starts anywhere else: the caller's own working directory does not survive
+/// the entry.
 pub fn enter_prefix(plan: &PlanId) -> Vec<String> {
+    prefix_of(plan, None)
+}
+
+/// [`enter_prefix`], for a command that starts in `dir`. A sealed plan's
+/// commands start in its workspace whatever `dir` says.
+pub fn enter_prefix_in(plan: &PlanId, dir: &Path) -> Vec<String> {
+    prefix_of(plan, Some(dir))
+}
+
+fn prefix_of(plan: &PlanId, dir: Option<&Path>) -> Vec<String> {
     let owner = owner_of(plan);
     let registry = match namespaces().lock() {
         Ok(r) => r,
@@ -245,7 +253,7 @@ pub fn enter_prefix(plan: &PlanId) -> Vec<String> {
     };
     registry
         .get(&owner)
-        .map(|ns| ns.enter_prefix())
+        .map(|ns| ns.enter_prefix(dir))
         .unwrap_or_default()
 }
 
@@ -265,7 +273,11 @@ pub fn holder_ns(plan: &PlanId) -> Option<PathBuf> {
 }
 
 impl Namespace {
-    fn enter_prefix(&self) -> Vec<String> {
+    fn enter_prefix(&self, dir: Option<&Path>) -> Vec<String> {
+        let workdir = match dir {
+            Some(dir) if self.scratch.is_none() => dir,
+            _ => &self.workdir,
+        };
         let mut argv = vec![
             "nsenter".to_string(),
             // Load-bearing. See the module docs: without it, re-entering our
@@ -273,16 +285,18 @@ impl Namespace {
             "--preserve-credentials".to_string(),
             format!("--user=/proc/{}/ns/user", self.holder),
             format!("--net=/proc/{}/ns/net", self.holder),
+            // The mounts are what give the process table a `/proc` that shows
+            // it, and are a sealed plan's whole filesystem.
+            format!("--mount=/proc/{}/ns/mnt", self.holder),
+            format!("--pid=/proc/{}/ns/pid", self.holder),
         ];
 
-        // A sealed plan's filesystem and process table as well.
-        //
         // `--wdns` is the load-bearing one here, and it took a measurement to
         // find. Every caller -- `bash`, `tmux`, the user's terminal -- sets the
         // working directory on the **host** side, with `Command::current_dir`
         // or tmux's own `-c`. That path is resolved before `nsenter` enters the
-        // mount namespace, so inside a sealed plan it is silently ignored and
-        // the command runs in `/`. Measured: with the workspace bound at its
+        // mount namespace, so inside it is silently ignored and the command runs
+        // in `/`. Measured: with the workspace bound at its
         // own path inside, `pwd` still answered `/`. `--wd` does not help --
         // it resolves on the host too and fails outright. `--wdns` resolves
         // *in the namespace*, which is the only one of the three that is
@@ -290,11 +304,7 @@ impl Namespace {
         //
         // An agent quietly running every build in `/` is the failure this
         // prevents, and nothing about it would look like an error.
-        if let Some(workdir) = &self.workdir {
-            argv.push(format!("--mount=/proc/{}/ns/mnt", self.holder));
-            argv.push(format!("--pid=/proc/{}/ns/pid", self.holder));
-            argv.push(format!("--wdns={}", workdir.display()));
-        }
+        argv.push(format!("--wdns={}", workdir.display()));
 
         argv.push("--".to_string());
 
@@ -408,6 +418,17 @@ pub fn shutdown(plan: &PlanId) {
     }
 }
 
+/// Tears down every plan's network, for a server that is about to stop.
+///
+/// A holder ignores the signals that stop the rest of what this server
+/// started, so it has to be ended by name.
+pub fn shutdown_all() {
+    let all: Vec<Namespace> = lock().drain().map(|(_, namespace)| namespace).collect();
+    for namespace in all {
+        namespace.tear_down();
+    }
+}
+
 /// Keeps a plan id to characters that are safe in a filename.
 fn sanitise(id: &str) -> String {
     id.chars()
@@ -468,11 +489,11 @@ mod tests {
             forwards: HashMap::new(),
             cdp_ports: HashMap::new(),
             wells: HashMap::new(),
-            workdir: None,
+            workdir: PathBuf::from("/work"),
             scratch: None,
             host_ports: None,
         };
-        let prefix = namespace.enter_prefix();
+        let prefix = namespace.enter_prefix(None);
 
         assert_eq!(prefix.first().map(String::as_str), Some("nsenter"));
         assert!(
@@ -483,6 +504,14 @@ mod tests {
         // makes the net namespace enterable unprivileged.
         assert!(prefix.iter().any(|p| p == "--user=/proc/4242/ns/user"));
         assert!(prefix.iter().any(|p| p == "--net=/proc/4242/ns/net"));
+        // And the process table, without which a `pkill` in the plan reaches
+        // the user's own processes.
+        assert!(prefix.iter().any(|p| p == "--pid=/proc/4242/ns/pid"));
+        assert!(prefix.iter().any(|p| p == "--mount=/proc/4242/ns/mnt"));
+        // Entering resets the working directory, so it is always named.
+        assert!(prefix.iter().any(|p| p == "--wdns=/work"));
+        let elsewhere = namespace.enter_prefix(Some(Path::new("/work/crates")));
+        assert!(elsewhere.iter().any(|p| p == "--wdns=/work/crates"));
         // The terminator, so a command starting with a dash is not read as a
         // flag to nsenter itself.
         assert_eq!(prefix.last().map(String::as_str), Some("--"));
@@ -493,7 +522,7 @@ mod tests {
             ..namespace
         };
         assert!(namespace
-            .enter_prefix()
+            .enter_prefix(None)
             .ends_with(&["--", "env", "FACTORY_HOST_PORT_BASE=20016"].map(String::from)));
     }
 
@@ -551,7 +580,7 @@ mod tests {
                 forwards: HashMap::new(),
                 cdp_ports: HashMap::new(),
                 wells: HashMap::new(),
-                workdir: None,
+                workdir: PathBuf::from("/"),
                 scratch: None,
                 host_ports: Some(20_000),
             },
