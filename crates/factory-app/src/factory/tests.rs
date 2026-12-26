@@ -944,6 +944,236 @@ async fn a_stage_a_restart_cut_off_carries_on() {
     finish(&item.id).await;
 }
 
+const CUT_TEST: &str = "cut-test";
+const FIRST_REPORT: &str = "PASS: the first page greets the user.";
+const SECOND_REMARK: &str = "The second page opened; now I'll try its form.";
+const SECOND_SHOT: &str = ".kingdom/artifacts/second-page.png";
+
+/// A Build stage waiting on a `browser_test` of two helpers when the server
+/// stops: the first has reported, the second is part-way through. Returns the
+/// item, its run and the two helpers, as recorded before the stop.
+async fn stage_waiting_on_a_browser_test(
+) -> (WorkItemId, factory_core::PlanId, [factory_core::PlanId; 2]) {
+    use factory_core::{Plan, PlanId, PlanStatus, Speaker, ToolArtifact, ToolCall, ToolOutcome};
+    const MOCK: &str = crate::llm::mock::MODEL_ID;
+    let item = engine::create(&CityId::new("c1"), "Add a greeting", line()).unwrap();
+    let running = engine::apply(&item.id, Event::Dispatched).unwrap();
+    let run = super::runs::ensure(&running).await.unwrap();
+    let call = |id: &str, tool: &str| ToolCall::started(id, tool, serde_json::json!({})).by(MOCK);
+
+    let mut k = lock().unwrap();
+    let parent = crate::api::update(&mut k, &run, |p| {
+        p.say(
+            Speaker::User,
+            super::runs::stage_prompt(&running, 0, 1, None, true),
+        );
+        p.begin_tool_call(call(CUT_TEST, "browser_test"));
+    })
+    .unwrap();
+
+    let helpers = ["first", "second"].map(|n| PlanId::new(format!("{run}-{n}")));
+    let mut first = Plan::spawned(helpers[0].clone(), &parent, CUT_TEST, "Test the first page");
+    first.say(Speaker::Assistant, FIRST_REPORT);
+    first.status = PlanStatus::AwaitingReview;
+
+    let mut second = Plan::spawned(
+        helpers[1].clone(),
+        &parent,
+        CUT_TEST,
+        "Test the second page",
+    );
+    let mut opened = call("open", "browser_navigate");
+    opened.narration = Some(SECOND_REMARK.into());
+    second.begin_tool_call(opened);
+    second.settle_tool_call("open", ToolOutcome::done("Navigated to the second page"));
+    second.begin_tool_call(call("shot", "browser_take_screenshot"));
+    second.settle_tool_call(
+        "shot",
+        ToolOutcome::produced(
+            "Screenshot saved",
+            vec![ToolArtifact {
+                path: SECOND_SHOT.into(),
+                media_type: "image/png".into(),
+            }],
+        ),
+    );
+    second.begin_tool_call(call("form", "browser_eval"));
+
+    let root = PathBuf::from(&k.root);
+    for mut helper in [first, second] {
+        crate::api::remember(&root, &mut helper);
+        k.plans.push(helper);
+    }
+    drop(k);
+    (item.id, run, helpers)
+}
+
+/// The helpers' work is not lost with the server: the one cut off goes on, and
+/// the call the stage made is answered with both reports.
+#[tokio::test]
+async fn a_browser_test_a_restart_cut_off_carries_on() {
+    use factory_core::{Entry, Speaker, ToolOutcome};
+    let _gate = GLOBAL_KINGDOM.lock().await;
+    let floor = floor();
+    let (item, run, [_, second]) = stage_waiting_on_a_browser_test().await;
+    // The server starts again, and reads its records.
+    lock().unwrap().plans = crate::store::load(floor.project.parent().unwrap());
+
+    let done = until(&item, "QC", |i| matches!(i.state, ItemState::Waiting(_))).await;
+    assert_eq!(done.report.as_ref().map(|r| r.attempt), Some(1));
+
+    let plan = crate::api::snapshot(&run).unwrap();
+    let tests: Vec<_> = plan
+        .transcript
+        .iter()
+        .filter_map(|e| match e {
+            Entry::Tool(c) if c.tool == "browser_test" => Some(c),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(tests.len(), 1, "the test is not run again: {tests:#?}");
+    let Some(ToolOutcome::Done { output, .. }) = &tests[0].outcome else {
+        panic!(
+            "the browser test was lost with the server: {:?}",
+            tests[0].outcome
+        );
+    };
+    assert!(output.contains(FIRST_REPORT), "{output}");
+    let helper = crate::api::snapshot(&second).unwrap();
+    let last = helper.messages().last().unwrap();
+    assert_eq!(last.speaker, Speaker::Assistant, "{last:#?}");
+    assert!(output.contains(last.body.trim()), "{output}");
+    let sent = lock().unwrap().subagents_of(&run, CUT_TEST).count();
+    assert_eq!(sent, 2, "no helper is sent a second time");
+    finish(&item).await;
+}
+
+/// Has the second helper take its time once it carries on.
+fn dawdle(helper: &factory_core::PlanId) {
+    let mut k = lock().unwrap();
+    crate::api::update(&mut k, helper, |p| {
+        let task = "Test the second page [[scenario:slow-test]]";
+        p.prompt = task.into();
+        let task = factory_core::Message::new(factory_core::Speaker::User, task);
+        p.transcript[0] = factory_core::Entry::Message(task);
+    });
+}
+
+/// How the run's cut-off browser test stands. `None` while it is running.
+fn cut_test_outcome(run: &factory_core::PlanId) -> Option<factory_core::ToolOutcome> {
+    let plan = crate::api::snapshot(run).unwrap();
+    plan.transcript.iter().find_map(|e| match e {
+        factory_core::Entry::Tool(c) if c.id == CUT_TEST => c.outcome.clone(),
+        _ => None,
+    })
+}
+
+/// While it is carried on the test shows as running, so a second restart finds
+/// it as the first did, and a stop closes it and its helper.
+#[tokio::test]
+async fn a_carried_on_browser_test_is_running_and_can_be_stopped() {
+    let _gate = GLOBAL_KINGDOM.lock().await;
+    let floor = floor();
+    let (item, run, [first, second]) = stage_waiting_on_a_browser_test().await;
+    dawdle(&second);
+    let root = floor.project.parent().unwrap();
+    lock().unwrap().plans = crate::store::load(root);
+    until(&item, "the helper", |_| crate::turns::is_running(&second)).await;
+    assert_eq!(cut_test_outcome(&run), None);
+    assert!(!crate::turns::is_running(&first), "it had finished");
+
+    let again = crate::store::load(root);
+    let plan = again.iter().find(|p| p.id == run).unwrap();
+    assert_eq!(plan.summary, crate::store::INTERRUPTED);
+    let kept = format!("{:?}", plan.transcript);
+    assert!(kept.contains(FIRST_REPORT) && kept.contains(SECOND_SHOT));
+
+    engine::apply(
+        &item,
+        Event::Stop {
+            why: "test over".into(),
+            kind: StopKind::Pulled,
+        },
+    )
+    .unwrap();
+    until(&item, "the end of both turns", |_| {
+        !crate::turns::is_running(&second) && !crate::turns::is_running(&run)
+    })
+    .await;
+    assert!(cut_test_outcome(&run).unwrap().is_interrupted());
+    assert!(!crate::api::snapshot(&second).unwrap().mid_turn());
+}
+
+/// Only the test an attempt was waiting on when it was cut off, and only for a
+/// run that is carrying on.
+#[tokio::test]
+async fn only_the_browser_test_a_restart_cut_off_is_carried_on() {
+    use factory_core::{Speaker, ToolCall, ToolOutcome};
+    let _gate = GLOBAL_KINGDOM.lock().await;
+    let floor = floor();
+    let (item, run, _) = stage_waiting_on_a_browser_test().await;
+    lock().unwrap().plans = crate::store::load(floor.project.parent().unwrap());
+    let found = || super::runs::browser_test_to_carry_on(&run).map(|c| c.id);
+    let change = |f: &dyn Fn(&mut factory_core::Plan)| {
+        crate::api::update(&mut lock().unwrap(), &run, |p| f(p));
+    };
+    let told = || super::runs::carry_on_prompt(1);
+
+    assert_eq!(found(), None, "nothing has told it to carry on");
+    change(&|p| p.say(Speaker::User, told()));
+    assert_eq!(found().as_deref(), Some(CUT_TEST));
+    change(&|p| p.say(Speaker::User, told()));
+    assert_eq!(found().as_deref(), Some(CUT_TEST), "a second restart");
+
+    let as_it_was = crate::api::snapshot(&run).unwrap();
+    // A changed model, or a new attempt, is told its stage from the start.
+    let running = engine::item(&item).unwrap();
+    change(&|p| {
+        p.say(
+            Speaker::User,
+            super::runs::stage_prompt(&running, 0, 1, None, true),
+        )
+    });
+    assert_eq!(found(), None, "the stage started again");
+    change(&|p| *p = as_it_was.clone());
+    change(&|p| p.managed_by = None);
+    assert_eq!(found(), None, "a conversation outside a line");
+    change(&|p| *p = as_it_was.clone());
+    change(&|p| {
+        p.begin_tool_call(ToolCall::started("later", "bash", serde_json::json!({})));
+        p.settle_tool_call("later", ToolOutcome::done("ok"));
+        p.say(Speaker::User, told());
+    });
+    assert_eq!(found(), None, "it has moved on since");
+}
+
+/// What the records say straight after a restart, before anything carries on:
+/// the cut-off call names what its helpers had found and the pictures they took.
+#[tokio::test]
+async fn a_browser_test_a_restart_cut_off_says_what_was_found() {
+    use factory_core::Entry;
+    let _gate = GLOBAL_KINGDOM.lock().await;
+    let floor = floor();
+    let (_, run, _) = stage_waiting_on_a_browser_test().await;
+
+    let plans = crate::store::load(floor.project.parent().unwrap());
+    let plan = plans.iter().find(|p| p.id == run).unwrap();
+    let call = plan
+        .transcript
+        .iter()
+        .find_map(|e| match e {
+            Entry::Tool(c) if c.id == CUT_TEST => Some(c),
+            _ => None,
+        })
+        .unwrap();
+    let cut = call.outcome.as_ref().is_some_and(|o| o.is_interrupted());
+    assert!(cut, "{:?}", call.outcome);
+    let said = call.report();
+    for found in [FIRST_REPORT, SECOND_REMARK, SECOND_SHOT] {
+        assert!(said.contains(found), "`{found}` is missing from: {said}");
+    }
+}
+
 /// A restart after Build reported and before its guards were done: the report
 /// is taken up again, and still goes past them.
 #[tokio::test]

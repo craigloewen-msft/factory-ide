@@ -266,13 +266,55 @@ pub fn load(root: &Path) -> Vec<Plan> {
         // rest of it while he works out what happened to that one.
         .filter_map(|p| std::fs::read_to_string(&p).ok())
         .filter_map(|raw| serde_json::from_str::<Plan>(&raw).ok())
-        .map(reconcile)
         .collect();
+
+    let cut_off: Vec<(PlanId, String)> = plans
+        .iter()
+        .flat_map(|p| {
+            p.transcript.iter().filter_map(|e| match e {
+                factory_core::Entry::Tool(c) if c.in_flight() => Some((p.id.clone(), c.id.clone())),
+                _ => None,
+            })
+        })
+        .collect();
+    plans = plans.into_iter().map(reconcile).collect();
 
     // Numeric order, so the rail lists a kingdom's plans in the order they were
     // opened rather than in whatever order the directory happened to yield.
     plans.sort_by_key(|p| (plan_number(&p.id).unwrap_or(u64::MAX), p.id.to_string()));
+
+    for (parent, call) in &cut_off {
+        pass_on_what_was_found(&mut plans, parent, call);
+    }
     plans
+}
+
+/// Gives a call that was waiting on subagents when the server stopped what they
+/// had found by then. It still counts as cut off. Any other call is left as
+/// [`reconcile`] closed it.
+fn pass_on_what_was_found(plans: &mut [Plan], parent: &PlanId, call: &str) {
+    let subagents: Vec<Plan> = plans
+        .iter()
+        .filter(|p| {
+            p.spawned_by
+                .as_ref()
+                .is_some_and(|s| &s.parent == parent && s.tool_call == call)
+        })
+        .cloned()
+        .collect();
+    if subagents.is_empty() {
+        return;
+    }
+    let Some(parent) = plans.iter_mut().find(|p| &p.id == parent) else {
+        return;
+    };
+    if parent.reopen_tool_call(call) {
+        let found = crate::turn::report(&subagents, true);
+        parent.settle_tool_call_at_an_unknown_time(
+            call,
+            factory_core::ToolOutcome::interrupted(&format!("{found}\nThe server stopped")),
+        );
+    }
 }
 
 /// The summary [`reconcile`] leaves on a plan whose turn the server's end cut off.
@@ -338,7 +380,9 @@ fn reconcile(mut plan: Plan) -> Plan {
     plan.working_on = None;
     plan.status = PlanStatus::Failed;
     plan.summary = INTERRUPTED.to_string();
-    let next = if plan.managed_by.is_some() {
+    let next = if plan.is_subagent() {
+        "The agent that started it carries it on, or is told what it had found."
+    } else if plan.managed_by.is_some() {
         "It carries on by itself."
     } else {
         "Say something to set it going again."

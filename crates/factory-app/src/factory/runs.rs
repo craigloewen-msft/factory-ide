@@ -368,9 +368,58 @@ pub(crate) fn carry_on_prompt(attempt: u32) -> String {
     )
 }
 
-/// Whether `body` is a [`carry_on_prompt`], which begins no new request.
+const TEST_RESTARTED: &str = "The factory restarted in the middle of this browser test.";
+
+/// What a `browser_test` subagent is told when a restart cut it off.
+pub(crate) fn carry_on_test_prompt() -> String {
+    format!(
+        "{TEST_RESTARTED} This conversation and the screenshots you took are as you left them, \
+         but your browser is a new one: open the page again, and log in again if you had. The \
+         checks you had finished still stand. Do the one you were in the middle of again, then \
+         the rest. Your final report must cover every check, including those from before the \
+         restart, with the paths of their screenshots."
+    )
+}
+
+/// Whether `body` is a [`carry_on_prompt`] or a [`carry_on_test_prompt`], which
+/// begin no new request.
 pub(crate) fn is_carry_on(body: &str) -> bool {
-    body.starts_with(RESTARTED)
+    body.starts_with(RESTARTED) || body.starts_with(TEST_RESTARTED)
+}
+
+/// The `browser_test` the server's end cut off in `plan`'s latest attempt, if
+/// that was the last thing the attempt did.
+fn cut_off_browser_test<'a>(plan: &'a Plan, item: &WorkItemId) -> Option<&'a ToolCall> {
+    let last = plan.transcript.iter().rev().find(|e| match e {
+        Entry::Note(_) => false,
+        // What the user said meanwhile, or an earlier restart, but not the
+        // prompt this attempt began with.
+        Entry::Message(m) => m.speaker != Speaker::User || is_stage_prompt(item, &m.body),
+        _ => true,
+    })?;
+    match last {
+        Entry::Tool(c)
+            if c.tool == "browser_test"
+                && c.outcome.as_ref().is_some_and(ToolOutcome::is_interrupted) =>
+        {
+            Some(c)
+        }
+        _ => None,
+    }
+}
+
+/// The browser test `run` must finish before its model is asked anything: only
+/// for a run just told to carry on, whose test had sent its subagents.
+pub(crate) fn browser_test_to_carry_on(run: &PlanId) -> Option<ToolCall> {
+    let kingdom = lock().ok()?;
+    let plan = kingdom.plan(run)?;
+    let told = matches!(plan.transcript.last(), Some(Entry::Message(m)) if is_carry_on(&m.body));
+    if !told {
+        return None;
+    }
+    let call = cut_off_browser_test(plan, plan.managed_by.as_ref()?)?;
+    kingdom.subagents_of(run, &call.id).next()?;
+    Some(call.clone())
 }
 
 /// Whether the server's end cut `plan` off in the attempt `item` is on, with
@@ -598,6 +647,15 @@ pub async fn run_stage(id: &WorkItemId, stage: usize, attempt: u32) -> Result<()
         }
         if cut_off {
             prompt = carry_on_prompt(attempt);
+            let testing = cut_off_browser_test(&plan, id)
+                .is_some_and(|c| kingdom.subagents_of(&run, &c.id).next().is_some());
+            if testing {
+                prompt.push_str(
+                    "\n\nThe browser_test you were waiting on was carried on after the restart. \
+                     Its report is above, as the result of that call, so there is no need to run \
+                     it again.",
+                );
+            }
         }
         update(&mut kingdom, &run, |p| {
             p.permissions = spec.permissions;

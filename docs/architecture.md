@@ -835,7 +835,10 @@ replaces the running server with a build of it. In order:
    The process id does not change, so `cargo leptos serve` goes on waiting for
    it. A stage that was cut off carries on at the same attempt with its
    conversation kept (`factory::runs::was_cut_off`), or starts again if its
-   model has changed. A ship that was cut off compiles the work again before it
+   model has changed. A `browser_test` it was waiting on is finished first, by
+   the same subagents with new browsers (`turn::carry_on_browser_test`). Where
+   that cannot be done, the call's result lists what they had found
+   (`store::pass_on_what_was_found`). A ship that was cut off compiles the work again before it
    lands.
 5. Each page carries the id of the build that served it, and hears the
    answering build's id on the factory-wide socket. When they differ the tab

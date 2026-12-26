@@ -164,6 +164,17 @@ pub(crate) async fn converse(
         Err(settled) => return settled,
     };
 
+    // A browser test this plan was waiting on when the server stopped is
+    // finished before the model is asked anything, so it reads the report of
+    // the call it made rather than making it again. After `prepare`, because
+    // the subagents work in this plan's network.
+    if let Some(call) = crate::factory::runs::browser_test_to_carry_on(&plan_id) {
+        let ended = carry_on_browser_test(&plan_id, &call, &city, &city_name, &mut halt).await?;
+        if let Some(plan) = ended {
+            return Ok(plan);
+        }
+    }
+
     // Distinguishes this turn's rounds from every other turn's on the same
     // plan. See `batch_id`.
     let turn = uuid::Uuid::new_v4().to_string();
@@ -945,77 +956,201 @@ pub(crate) async fn spawn_subagents(
             // speaks.
             crate::events::publish_within(&subagent, Some(&city_root));
             kingdom.plans.push(subagent);
-            subagents.push((id, helper_plan));
+            subagents.push((id, helper_plan.max_turns));
         }
 
         (subagents, city_brief, city.name)
     };
 
-    // All at once. The permissions are what make this safe: they share one
-    // worktree and none of them can write to it. That is settled on the
-    // subagent itself, by `Plan::spawned`, and read back by the loop -- so the
-    // invariant travels with the plan rather than with this call site.
-    let running: Vec<_> = subagents
+    run_subagents(&subagents, &city_brief, &city_name, patience).await;
+
+    // Read from the record rather than from what each turn returned: a subagent
+    // that timed out may still have said something, and its record is where that
+    // would be.
+    let found: Vec<Plan> = subagents
         .iter()
-        .map(|(id, helper_plan)| {
-            let id = id.clone();
-            let city_brief = city_brief.clone();
-            let city_name = city_name.clone();
-            // How many rounds this one gets: what the model asked for, or the
-            // default. Per subagent rather than one figure for the batch, so a
-            // cheap lookup can be capped short without shortening the survey
-            // running beside it.
-            let cap = helper_plan.max_turns;
-            // Read back rather than carried down, so a subagent is drafted by
-            // what its own record says -- the same rule `draft_plan` follows.
-            let found = snapshot(&id).map(|p| (p.workspace.clone(), p.choice()));
-            tokio::spawn(async move {
-                let Some((workspace, choice)) = found else {
-                    return Err(ServerFnError::new(
-                        "That helper agent disappeared before it began.",
-                    ));
-                };
-                let halt = crate::turns::begin(&id);
-                converse(id, halt, city_brief, workspace, city_name, choice, cap).await
-            })
-        })
+        .filter_map(|(id, _)| snapshot(id))
         .collect();
+    Ok(report(&found, false))
+}
 
-    // One deadline across the whole call rather than one per subagent: they run
-    // concurrently, so the bound that matters is how long the *parent* waits.
-    //
-    // Collected one at a time against that shared deadline, which is what keeps
-    // a partial answer possible -- a subagent that has already reported is
-    // collected even if a later one has to be given up on. Timing the whole
-    // batch out as a unit would throw away work that was finished and paid for.
-    let deadline = tokio::time::Instant::now() + patience;
-    let mut outcomes: Vec<Option<Plan>> = Vec::with_capacity(running.len());
-    for handle in running {
-        let settled = tokio::time::timeout_at(deadline, handle)
-            .await
-            .ok()
-            .and_then(|joined| joined.ok())
-            .and_then(|result| result.ok());
-        outcomes.push(settled);
+/// Runs subagents already in the records, each for at most the rounds beside
+/// it, and waits up to `patience` for them all to finish.
+///
+/// Boxed because [`converse`] reaches this, and this runs `converse`: the
+/// compiler cannot name a future that holds itself.
+fn run_subagents<'a>(
+    subagents: &'a [(PlanId, usize)],
+    city_brief: &'a crate::llm::CityBrief,
+    city_name: &'a str,
+    patience: std::time::Duration,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
+    Box::pin(async move {
+        // All at once. The permissions are what make this safe: they share one
+        // worktree and none of them can write to it. That is settled on the
+        // subagent itself, by `Plan::spawned`, and read back by the loop -- so the
+        // invariant travels with the plan rather than with this call site.
+        let running: Vec<_> = subagents
+            .iter()
+            .map(|(id, cap)| {
+                let id = id.clone();
+                let city_brief = city_brief.clone();
+                let city_name = city_name.to_string();
+                // Per subagent rather than one figure for the batch, so a cheap
+                // lookup can be capped short without shortening the survey running
+                // beside it.
+                let cap = *cap;
+                // Read back rather than carried down, so a subagent is drafted by
+                // what its own record says -- the same rule `draft_plan` follows.
+                let found = snapshot(&id).map(|p| (p.workspace.clone(), p.choice()));
+                // Registered before the task starts, so a halt always finds it.
+                let halt = crate::turns::begin(&id);
+                tokio::spawn(async move {
+                    let Some((workspace, choice)) = found else {
+                        return Err(ServerFnError::new(
+                            "That helper agent disappeared before it began.",
+                        ));
+                    };
+                    converse(id, halt, city_brief, workspace, city_name, choice, cap).await
+                })
+            })
+            .collect();
+
+        // One deadline across the whole call rather than one per subagent: they run
+        // concurrently, so the bound that matters is how long the *parent* waits.
+        // One that misses it does not cost the others what they found.
+        let deadline = tokio::time::Instant::now() + patience;
+        for handle in running {
+            let _ = tokio::time::timeout_at(deadline, handle).await;
+        }
+
+        // Every subagent's browser is closed here. `api::finish_plan` is where a
+        // plan's Chrome is normally dismissed -- and a subagent is never finished,
+        // by design (`Plan::is_subagent` guards it), because merging one would land
+        // its parent's half-done work. So without this each browsing subagent
+        // leaves nine processes and most of a gigabyte held by a plan that can
+        // never reach the path that would free them: exactly the orphaned resource
+        // this product exists to prevent.
+        //
+        // After the deadline rather than before, so a subagent that timed out is
+        // still shut down; `dismiss` is deliberately quiet and infallible, and
+        // closing a session that was never opened costs nothing.
+        for (id, _) in subagents {
+            crate::tools::browser::dismiss(id).await;
+        }
+    })
+}
+
+/// Whether the server's end stopped this subagent before it had finished: part
+/// way through, or before its first round. Only for a subagent with no turn
+/// running, as every one is when the server has just started.
+fn left_unfinished(subagent: &Plan) -> bool {
+    use factory_core::PlanStatus;
+    match subagent.status {
+        PlanStatus::Drafting => true,
+        PlanStatus::Failed => subagent.summary == crate::store::INTERRUPTED,
+        _ => false,
+    }
+}
+
+/// How many of a browser test's rounds `subagent` has not used yet. At least
+/// one, so it can always give its report.
+fn rounds_left(subagent: &Plan) -> usize {
+    let mut replies = std::collections::HashSet::new();
+    let mut alone = 0;
+    for entry in &subagent.transcript {
+        if let factory_core::Entry::Tool(call) = entry {
+            match &call.batch {
+                Some(batch) => {
+                    replies.insert(batch);
+                }
+                None => alone += 1,
+            }
+        }
+    }
+    crate::tools::browser_test::BROWSER_TEST_ROUNDS
+        .saturating_sub(replies.len() + alone)
+        .max(1)
+}
+
+/// Finishes a `browser_test` that the server's end cut off, and settles the
+/// call with the report it would have had.
+///
+/// The subagents and everything they did are in the records; only their turns
+/// and their browsers are gone. Those that had finished are not run again.
+///
+/// `Some` when the user stopped the plan meanwhile, which ends its turn.
+async fn carry_on_browser_test(
+    parent: &PlanId,
+    call: &factory_core::ToolCall,
+    city: &crate::llm::CityBrief,
+    city_name: &str,
+    halt: &mut crate::turns::TurnGuard,
+) -> Result<Option<Plan>, ServerFnError> {
+    use factory_core::{PlanStatus, Speaker, ToolOutcome};
+
+    let (all, unfinished, managed) = {
+        let mut kingdom = lock()?;
+        let subagents: Vec<Plan> = kingdom.subagents_of(parent, &call.id).cloned().collect();
+        let managed = kingdom
+            .plan(parent)
+            .and_then(|p| p.managed_by.clone())
+            .map(|item| (kingdom.root.clone(), item));
+        update(&mut kingdom, parent, |p| {
+            p.reopen_tool_call(&call.id);
+            p.working_on = Some(factory_core::describe_action(&call.tool, &call.input));
+        });
+        let mut unfinished = Vec::new();
+        for subagent in subagents.iter().filter(|s| left_unfinished(s)) {
+            update(&mut kingdom, &subagent.id, |p| {
+                // One that never began has only its task, and needs no more.
+                if p.status == PlanStatus::Failed {
+                    p.say(Speaker::User, crate::factory::runs::carry_on_test_prompt());
+                }
+                p.status = PlanStatus::Drafting;
+                p.working_on = Some("Carrying on after a restart".to_string());
+            });
+            unfinished.push((subagent.id.clone(), rounds_left(subagent)));
+        }
+        let all: Vec<PlanId> = subagents.into_iter().map(|s| s.id).collect();
+        (all, unfinished, managed)
+    };
+
+    let stopped_by_user = tokio::select! {
+        biased;
+        _ = halt.halted() => true,
+        _ = async {
+            if let Some((root, item)) = &managed {
+                let slot = factory_core::work::SlotKind::General;
+                crate::factory::engine::shift(root, item, slot).await;
+            }
+            let patience = crate::tools::browser_test::PATIENCE;
+            run_subagents(&unfinished, city, city_name, patience).await
+        } => false,
+    };
+    if stopped_by_user {
+        for (id, _) in &unfinished {
+            if !crate::turns::halt(id) {
+                // Not started yet, or just finished.
+                let mut kingdom = lock()?;
+                update(&mut kingdom, id, |p| {
+                    if p.status == PlanStatus::Drafting {
+                        halted(p, None);
+                    }
+                });
+            }
+            crate::tools::browser::dismiss(id).await;
+        }
+        return stopped(parent.clone(), Some(&call.id)).map(Some);
     }
 
-    // Every subagent's browser is closed here, and this is the only place that
-    // can do it. `api::finish_plan` is where a plan's Chrome is normally
-    // dismissed -- and a subagent is never finished, by design
-    // (`Plan::is_subagent` guards it), because merging one would land its
-    // parent's half-done work. So without this each browsing subagent leaves
-    // nine processes and most of a gigabyte held by a plan that can never
-    // reach the path that would free them: exactly the orphaned resource this
-    // product exists to prevent.
-    //
-    // After the deadline rather than before, so a subagent that timed out is
-    // still shut down; `dismiss` is deliberately quiet and infallible, and
-    // closing a session that was never opened costs nothing.
-    for (id, _) in &subagents {
-        crate::tools::browser::dismiss(id).await;
-    }
-
-    Ok(report(&subagents, &outcomes))
+    let found: Vec<Plan> = all.iter().filter_map(snapshot).collect();
+    let outcome = ToolOutcome::done(report(&found, false));
+    let mut kingdom = lock()?;
+    update(&mut kingdom, parent, |p| {
+        p.settle_tool_call(&call.id, outcome);
+    });
+    Ok(None)
 }
 
 /// Renders what the subagents found, for the model that sent them.
@@ -1023,43 +1158,37 @@ pub(crate) async fn spawn_subagents(
 /// Each block names the subagent's plan id, which is what lets the parent refer
 /// to one in its own reply -- and what lets the user find the same conversation
 /// the parent read.
-fn report(
-    subagents: &[(PlanId, crate::tools::spawn_agents::SubagentTask)],
-    outcomes: &[Option<Plan>],
-) -> String {
+///
+/// `restarted` when the server's end cut the call off, so that a subagent it
+/// caught unfinished is not said to have run out of rounds.
+pub(crate) fn report(subagents: &[Plan], restarted: bool) -> String {
     use factory_core::Speaker;
 
     let mut out = String::new();
-    for (i, (id, helper_plan)) in subagents.iter().enumerate() {
+    for (i, subagent) in subagents.iter().enumerate() {
         if i > 0 {
             out.push('\n');
         }
         out.push_str(&format!(
-            "--- helper agent {} ({id}) ---\nTask: {}\n\n",
+            "--- helper agent {} ({}) ---\nTask: {}\n\n",
             i + 1,
-            helper_plan.task
+            subagent.id,
+            subagent.prompt
         ));
-
-        // Read from the record rather than from the returned plan: a subagent
-        // that timed out here may still have said something, and its record is
-        // where that would be.
-        let plan = outcomes
-            .get(i)
-            .and_then(|p| p.clone())
-            .or_else(|| snapshot(id));
 
         // The last thing the *model* said is the subagent's answer. Read with a
         // fold rather than `next_back` because `messages()` yields a plain
         // forward iterator; taking the last match is the whole intent.
-        let messages = plan.as_ref().and_then(|p| {
-            p.messages()
-                .filter(|u| u.speaker == Speaker::Assistant)
-                .last()
-                .map(|u| u.body.clone())
-        });
-        match messages {
-            Some(body) => out.push_str(&body),
-            None => out.push_str(&unfinished(plan.as_ref())),
+        let answer = subagent
+            .messages()
+            .filter(|u| u.speaker == Speaker::Assistant)
+            .last();
+        match answer {
+            Some(said) => out.push_str(&said.body),
+            None => out.push_str(&unfinished(
+                subagent,
+                restarted && left_unfinished(subagent),
+            )),
         }
         out.push('\n');
     }
@@ -1072,23 +1201,26 @@ fn report(
 /// something worth knowing -- said what it saw as it went, taken screenshots.
 /// Throwing that away and saying only "did not report back" left the parent
 /// with nothing, so its last remarks and its files are passed on instead.
-fn unfinished(plan: Option<&Plan>) -> String {
-    const LAST_REMARKS: usize = 5;
-    let mut out = String::from(
-        "This helper agent stopped before giving a final report (it ran out of rounds or time). \
-         What it had done so far:",
+fn unfinished(plan: &Plan, restarted: bool) -> String {
+    // A restart can come at any point, so more of what it had checked is worth
+    // passing on than when it had all its rounds.
+    let (why, last_remarks) = if restarted {
+        ("the factory restarted", 20)
+    } else {
+        ("it ran out of rounds or time", 5)
+    };
+    let mut out = format!(
+        "This helper agent stopped before giving a final report ({why}). \
+         What it had done so far:"
     );
     let calls: Vec<&factory_core::ToolCall> = plan
-        .map(|p| {
-            p.transcript
-                .iter()
-                .filter_map(|e| match e {
-                    factory_core::Entry::Tool(t) => Some(t),
-                    _ => None,
-                })
-                .collect()
+        .transcript
+        .iter()
+        .filter_map(|e| match e {
+            factory_core::Entry::Tool(t) => Some(t),
+            _ => None,
         })
-        .unwrap_or_default();
+        .collect();
     if calls.is_empty() {
         out.push_str("\nNothing; carry on without it, or ask something narrower.");
         return out;
@@ -1100,7 +1232,7 @@ fn unfinished(plan: Option<&Plan>) -> String {
         .collect();
     if !remarks.is_empty() {
         out.push_str("\nIts last remarks:");
-        for r in &remarks[remarks.len().saturating_sub(LAST_REMARKS)..] {
+        for r in &remarks[remarks.len().saturating_sub(last_remarks)..] {
             out.push_str(&format!("\n- {}", r.trim()));
         }
     }
@@ -1282,10 +1414,30 @@ mod tests {
         ));
         plan.transcript.push(Entry::Tool(call));
 
-        let said = unfinished(Some(&plan));
+        let said = unfinished(&plan, false);
         assert!(said.contains("Logged in; the Cases page shows"));
         assert!(said.contains(".kingdom/artifacts/shot.png"));
-        assert!(unfinished(None).contains("Nothing"));
+        assert!(said.contains("ran out of rounds or time"));
+        assert!(unfinished(&plan, true).contains("the factory restarted"));
+        assert!(unfinished(&a_plan(), false).contains("Nothing"));
+    }
+
+    /// Rounds are replies, however many calls each one made.
+    #[test]
+    fn a_browser_test_carried_on_gets_only_the_rounds_it_had_left() {
+        use crate::tools::browser_test::BROWSER_TEST_ROUNDS;
+        let mut plan = a_plan();
+        assert_eq!(rounds_left(&plan), BROWSER_TEST_ROUNDS);
+        for (id, batch) in [("1", "a"), ("2", "a"), ("3", "b")] {
+            let call = factory_core::ToolCall::started(id, "browser_eval", serde_json::json!({}));
+            plan.begin_tool_call(call.in_reply(batch, None, None));
+        }
+        assert_eq!(rounds_left(&plan), BROWSER_TEST_ROUNDS - 2);
+        for n in 0..BROWSER_TEST_ROUNDS {
+            let call = factory_core::ToolCall::started("x", "browser_eval", serde_json::json!({}));
+            plan.begin_tool_call(call.in_reply(format!("c{n}"), None, None));
+        }
+        assert_eq!(rounds_left(&plan), 1, "it can still report");
     }
 
     /// Two turns must not be able to claim the same batch id.

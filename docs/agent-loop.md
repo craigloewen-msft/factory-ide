@@ -283,6 +283,9 @@ call is replayed to the model as still running forever. The plan lands in
 `AwaitingReview`, not `Failed`. A halted `bash` keeps its process; the `JOBS`
 handle survives for a later turn.
 
+A `browser_test` that a restart cut off on a factory line is the one closed call
+that is opened again: `converse` finishes it before the model's first round.
+
 `turns.rs` answers a narrower question than `Plan::working_on`, and the gap is
 load-bearing. `working_on` is a *description* that survives a restart and a
 panic; the registry is emptied by a guard on every exit path. `say` branches on

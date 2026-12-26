@@ -226,6 +226,9 @@ impl MockModel {
         if brief.tools.iter().any(|t| t.name == "browser_navigate")
             && !brief.tools.iter().any(|t| t.name == "bash")
         {
+            if tested_already(brief) && Scenario::marker(&prompt).as_deref() == Some(SLOW_TEST) {
+                tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+            }
             return Ok(browse_reply(brief, &prompt));
         }
         if let Some((tool, input)) = named_call(&prompt) {
@@ -615,9 +618,10 @@ impl MockModel {
                     }])
                     .saying("I'll look at what this pull request changed before I judge it."),
                 ),
-                Some(_) if !tried_in_browser(brief) => {
-                    browser_test_act(format!("mock-review-browse-{}", reviews_so_far(brief) + 1))
-                }
+                Some(_) if !tried_in_browser(brief) => browser_test_act(
+                    format!("mock-review-browse-{}", reviews_so_far(brief) + 1),
+                    false,
+                ),
                 Some(_) => {
                     let looked = latest_report_of(brief, "bash").unwrap_or_default();
                     let tried = latest_report_of(brief, "browser_test").unwrap_or_default();
@@ -720,6 +724,8 @@ impl MockModel {
 /// - `[[scenario:loop-once]]` -- the same, until it is told it went in circles.
 /// - `[[scenario:slow-build]]` -- Build runs one command for two minutes after
 ///   its first, so there is something for a restart to cut off.
+/// - `[[scenario:slow-test]]` -- Agent review's browser test takes 30 seconds
+///   over its report, for the same reason.
 /// - `[[scenario:factory-request]]` -- files a request about the factory first,
 ///   where the run is offered the tool.
 /// - `[[scenario:file-request]]` -- the same, about the project it works on.
@@ -916,7 +922,7 @@ fn managed_reply(brief: &Brief, prompt: &str) -> Reply {
     let reviewing = header.contains(" -- Agent review,")
         && brief.tools.iter().any(|t| t.name == "submit_review");
     if reviewing && !cfg!(test) && !since.iter().any(|d| d.tool == "browser_test") {
-        return browser_test_act("mock-line-review-browse".to_string());
+        return browser_test_act("mock-line-review-browse".to_string(), marker == SLOW_TEST);
     }
     if reviewing && !since.iter().any(|d| d.tool == "submit_review") {
         return managed_review(&brief.system_prompt.city.name);
@@ -1296,7 +1302,11 @@ const MOCK_BROWSE_URL: &str = "http://127.0.0.1:3000/";
 
 /// A review trying the change in a browser, as its remit asks, before it
 /// files findings.
-fn browser_test_act(id: String) -> Reply {
+fn browser_test_act(id: String, slow: bool) -> Reply {
+    let marker = match slow {
+        true => format!(" [[scenario:{SLOW_TEST}]]"),
+        false => String::new(),
+    };
     Reply::Acts(
         Acts::plain(vec![Act {
             id,
@@ -1304,12 +1314,26 @@ fn browser_test_act(id: String) -> Reply {
             input: serde_json::json!({
                 "tasks": [{ "task": format!(
                     "Open {MOCK_BROWSE_URL}, take a screenshot, and report PASS if the \
-                     page loads. (Sent by the mock model.)"
+                     page loads. (Sent by the mock model.){marker}"
                 ) }]
             }),
         }])
         .saying("I'll try the change in a browser before I read its code."),
     )
+}
+
+/// The marker that has a browser test take its time. See [`managed_reply`].
+const SLOW_TEST: &str = "slow-test";
+
+/// Whether a browsing subagent has done all it will before it reports. One
+/// carried on after a restart opens the page again, as its browser is new --
+/// but not in unit tests, which launch no browser.
+fn tested_already(brief: &Brief) -> bool {
+    let carried_on = brief.turns.iter().any(|t| {
+        matches!(t, Turn::Message(u)
+            if u.speaker == Speaker::User && crate::factory::runs::is_carry_on(&u.body))
+    });
+    done_since_last_word(brief).is_some() || (cfg!(test) && carried_on)
 }
 
 /// Whether this review has tried the change in a browser since the user
@@ -1334,8 +1358,8 @@ fn latest_report_of(brief: &Brief, tool: &str) -> Option<String> {
 /// A browsing subagent: navigate to the first URL in the brief and take a
 /// screenshot, then report what came back.
 fn browse_reply(brief: &Brief, prompt: &str) -> Reply {
-    match done_since_last_word(brief) {
-        None => {
+    match tested_already(brief) {
+        false => {
             let url = prompt
                 .split_whitespace()
                 .find(|w| w.starts_with("http://") || w.starts_with("https://"))
@@ -1344,12 +1368,12 @@ fn browse_reply(brief: &Brief, prompt: &str) -> Reply {
             Reply::Acts(
                 Acts::plain(vec![
                     Act {
-                        id: "mock-browse-navigate".to_string(),
+                        id: format!("mock-browse-navigate-{}", brief.turns.len()),
                         tool: "browser_navigate".to_string(),
                         input: serde_json::json!({ "url": url }),
                     },
                     Act {
-                        id: "mock-browse-screenshot".to_string(),
+                        id: format!("mock-browse-screenshot-{}", brief.turns.len()),
                         tool: "browser_take_screenshot".to_string(),
                         input: serde_json::json!({}),
                     },
@@ -1357,7 +1381,7 @@ fn browse_reply(brief: &Brief, prompt: &str) -> Reply {
                 .saying("I'll open the page and look at it."),
             )
         }
-        Some(_) => {
+        true => {
             let navigated = latest_report_of(brief, "browser_navigate").unwrap_or_default();
             let shot = latest_report_of(brief, "browser_take_screenshot").unwrap_or_default();
             let verdict = if navigated.starts_with("Navigated") {

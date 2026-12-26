@@ -1399,6 +1399,21 @@ impl Plan {
         self.close_tool_call(id, outcome, None)
     }
 
+    /// Puts a settled call back in flight, because its work is going on after
+    /// all. Returns false if there is no such call to reopen.
+    pub fn reopen_tool_call(&mut self, id: &str) -> bool {
+        for entry in self.transcript.iter_mut().rev() {
+            if let Entry::Tool(tool_call) = entry {
+                if tool_call.id == id && !tool_call.in_flight() {
+                    tool_call.outcome = None;
+                    tool_call.settled_at = None;
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     fn close_tool_call(&mut self, id: &str, outcome: ToolOutcome, at: Option<Timestamp>) -> bool {
         for entry in self.transcript.iter_mut().rev() {
             if let Entry::Tool(tool_call) = entry {

@@ -29,7 +29,7 @@ pub const BROWSER_TEST_ROUNDS: usize = 500;
 
 /// How long the caller waits for its testers: long enough for
 /// [`BROWSER_TEST_ROUNDS`] to be reachable rather than a number on paper.
-const PATIENCE: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+pub(crate) const PATIENCE: std::time::Duration = std::time::Duration::from_secs(60 * 60);
 
 /// What every tester is told on top of its task, so the caller need not repeat
 /// it and the report comes back in a shape it can act on.
