@@ -232,6 +232,9 @@ pub enum RemedyKind {
     AllowOnce,
     /// Give it a network of its own, so it needs no shared port.
     OwnNetwork,
+    /// Make the change to the repro that the agent asked for, and start the
+    /// stage again.
+    ChangeRepro,
     Scrap,
 }
 
@@ -323,6 +326,18 @@ pub fn remedies(item: &WorkItem) -> Vec<RemedyOption> {
 
     let mut out: Vec<RemedyOption> = match kind {
         StopKind::Question => vec![
+            item.repro_change_asked().map(|change| {
+                let does = match change.command() {
+                    Some(cmd) => format!("Replaces the repro with `{cmd}`"),
+                    None => "Drops the repro".to_string(),
+                };
+                option(
+                    RemedyKind::ChangeRepro,
+                    "Approve and start again",
+                    &format!("{does}, and starts {stage} again."),
+                    None,
+                )
+            }),
             Some(answer("Answer it", "Your answer")),
             Some(retry("Ask it to try again")),
         ]

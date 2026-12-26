@@ -11,8 +11,8 @@ use super::order::absorb;
 use super::{project_href, rail_clock, since};
 use crate::app::KingdomState;
 use factory_core::{
-    CityId, Finding, ItemState, ProjectFilter, RemedyKind, Request, RequestState, StopKind,
-    Timestamp, TrailEntry, TrailKind, WorkItem, WorkItemId,
+    CityId, Finding, ItemState, ProjectFilter, RemedyKind, ReproChange, Request, RequestState,
+    StopKind, Timestamp, TrailEntry, TrailKind, WorkItem, WorkItemId,
 };
 use leptos::prelude::*;
 
@@ -268,6 +268,7 @@ fn StopCard(item: WorkItem, now: Memo<Option<Timestamp>>) -> impl IntoView {
             <ul class="trail-tail tiny">{tail}</ul>
             <Investigation item=live/>
             <Restarts item=live/>
+            <ReproControl item=live/>
             <RemedyBar item=live/>
         </div>
     }
@@ -465,6 +466,90 @@ pub(crate) fn Restarts(item: Memo<Option<WorkItem>>) -> impl IntoView {
                 .then(|| restarts_say(i, now.get()))?
         })
         .map(|says| view! { <p class="investigation small">{says}</p> })
+    }
+}
+
+/// The repro an order waiting for the user must pass, and his say over it: he
+/// can drop it or put another command in its place before he answers or sends
+/// the work back. An agent cannot, so what one asks for is shown here too.
+#[component]
+pub(crate) fn ReproControl(item: Memo<Option<WorkItem>>) -> impl IntoView {
+    let state = expect_context::<KingdomState>();
+    let shown = Memo::new(move |_| {
+        item.with(|i| {
+            let i = i.as_ref().filter(|i| i.repro_can_change())?;
+            Some((
+                i.id.to_string(),
+                i.repro.clone()?,
+                i.repro_by_user,
+                i.repro_change_asked().cloned(),
+            ))
+        })
+    });
+    let (command, set_command) = signal(String::new());
+    let change = Action::new(move |(id, change): &(String, ReproChange)| {
+        let (id, change) = (id.clone(), change.clone());
+        async move {
+            match crate::factory_api::change_repro(id, change).await {
+                Ok(item) => {
+                    state.error.set(None);
+                    set_command.set(String::new());
+                    absorb(state, item);
+                }
+                Err(e) => state.error.set(Some(e.to_string())),
+            }
+        }
+    });
+    let busy = change.pending();
+    move || {
+        let (id, repro, by_user, asked) = shown.get()?;
+        let to_replace = id.clone();
+        Some(view! {
+            <div class="repro-control">
+                <div class="small">
+                    <b>{if by_user { "The check you chose: " } else { "Repro that must pass: " }}</b>
+                    <code>{repro}</code>
+                </div>
+                {asked.map(|asked| view! {
+                    <div class="small repro-asked">
+                        {match asked.command() {
+                            Some(cmd) => view! {
+                                <b>"The agent asks to replace it with: "</b><code>{cmd.to_string()}</code>
+                            }.into_any(),
+                            None => view! { <b>"The agent asks to drop it."</b> }.into_any(),
+                        }}
+                    </div>
+                })}
+                <div class="row">
+                    <input
+                        class="grow mono"
+                        aria-label="Command to replace the repro with"
+                        placeholder="Another command that must pass instead"
+                        prop:value=move || command.get()
+                        on:input=move |ev| set_command.set(event_target_value(&ev))
+                    />
+                    <button
+                        class="btn sm"
+                        title="The order must pass this command instead. Kept in its log as your decision."
+                        disabled=move || busy.get() || command.with(|c| c.trim().is_empty())
+                        on:click=move |_| {
+                            let new = command.with_untracked(|c| c.trim().to_string());
+                            change.dispatch((to_replace.clone(), ReproChange::Replace(new)));
+                        }
+                    >
+                        "Replace it"
+                    </button>
+                    <button
+                        class="btn sm"
+                        title="The order no longer has to pass it. Kept in its log as your decision."
+                        disabled=move || busy.get()
+                        on:click=move |_| { change.dispatch((id.clone(), ReproChange::Drop)); }
+                    >
+                        "Drop it"
+                    </button>
+                </div>
+            </div>
+        })
     }
 }
 

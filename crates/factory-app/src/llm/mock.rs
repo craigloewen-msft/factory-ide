@@ -713,6 +713,8 @@ impl MockModel {
 /// - `[[scenario:no-report]]` -- ends the turn in prose, never reporting.
 /// - `[[scenario:no-repro]]` -- Reproduce reports without a repro.
 /// - `[[scenario:repro-green]]` -- Reproduce's repro passes before the fix.
+/// - `[[scenario:repro-change]]` -- in the note a Build is sent back with: asks
+///   for the repro to be replaced, for as long as it is the one Reproduce left.
 /// - `[[scenario:weaken-tests]]` -- Build also adds a test that keeps the others from running.
 /// - `[[scenario:loop]]` -- makes the same call over and over, never reporting.
 /// - `[[scenario:loop-once]]` -- the same, until it is told it went in circles.
@@ -745,7 +747,10 @@ fn managed_reply(brief: &Brief, prompt: &str) -> Reply {
         .to_string();
     let building = header.contains(" -- Build,");
     let reproducing = header.contains(" -- Reproduce,");
-    let investigating = prompt.contains(factory_core::pipeline::INVESTIGATE_BRIEF);
+    // By its opening sentence: the rest is reworded by the project's coverage.
+    let investigating = factory_core::pipeline::INVESTIGATE_BRIEF
+        .split_once(". ")
+        .is_some_and(|(opening, _)| prompt.contains(opening));
     let finding = investigating.then(|| finding_asked(brief));
     let marker = match finding.as_deref() {
         Some("blocked") => "report-blocked".to_string(),
@@ -817,6 +822,18 @@ fn managed_reply(brief: &Brief, prompt: &str) -> Reply {
                     .into(),
                 vec![],
             )
+        }
+        "repro-change" if building && prompt.contains("The problem is shown by `") => {
+            return Reply::Acts(Acts::plain(vec![Act {
+                id: "mock-repro-change".to_string(),
+                tool: "report_stage".to_string(),
+                input: serde_json::json!({
+                    "attempt": attempt,
+                    "status": "blocked",
+                    "summary": "You asked for no added tests, but the repro only passes with them.",
+                    "repro_change": { "action": "replace", "command": "ls .factory-demo" },
+                }),
+            }]))
         }
         "no-report" => {
             return Reply::Spoke(Draft {

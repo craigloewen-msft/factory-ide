@@ -192,11 +192,19 @@ pub fn stage_prompt(
     let mut out = format!(
         "{}\n\n{}",
         stage_header(&item.id, &item.title, s.kind.label(), attempt),
-        item.line.brief(s.kind)
+        item.line.brief_for(s.kind, &item.test_coverage)
     );
     if let Some(extra) = s.instructions.as_deref().filter(|t| !t.trim().is_empty()) {
         out.push_str("\n\n");
         out.push_str(extra.trim());
+    }
+    if let Some(coverage) = item.test_coverage.instructions(s.kind) {
+        out.push_str(&format!("\n\n{coverage}"));
+    } else if item.full_coverage_restored {
+        out.push_str(
+            "\n\nThe user has set this project's test coverage back to full. The minimal or \
+             custom test coverage given earlier in this conversation no longer applies.",
+        );
     }
     // A sent-back attempt leads with what the user said this time; the
     // request itself is already in this run's conversation.
@@ -241,24 +249,68 @@ pub fn stage_prompt(
         out.push_str(&format!("\n\n{note}"));
     }
     out.push_str(&super::dependencies::brief(item));
-    if s.kind == factory_core::StageKind::Reproduce && !item.waives(factory_core::stop::WAIVE_REPRO)
-    {
-        out.push_str(
-            "\n\nLeave a test that fails because of the problem, and pass the one command \
-             that runs it as `repro`. The factory runs it now, where it must fail, and \
-             again after the fix, where it must pass.",
-        );
-    } else if let Some(repro) = &item.repro {
-        out.push_str(&format!(
-            "\n\nThe problem is shown by `{repro}`, which fails now. It must pass when you \
-             are done, and you must not weaken it."
-        ));
-    }
+    out.push_str(&repro_brief(item, s.kind));
     out.push_str(&format!(
         "\n\nWhen this stage's job is done, call report_stage with attempt {attempt}, \
          status \"done\", a short summary and your evidence. If you cannot finish it, \
          call report_stage with status \"blocked\" and say what is in the way."
     ));
+    out
+}
+
+/// What an agent at a `kind` station is told about the item's repro: to leave
+/// one, or to make the one there is pass. It may not change that one, only ask
+/// the user to.
+fn repro_brief(item: &WorkItem, kind: factory_core::StageKind) -> String {
+    let mut out = String::new();
+    if !item.retired_repros.is_empty() {
+        let retired: Vec<String> = item
+            .retired_repros
+            .iter()
+            .map(|r| format!("`{r}`"))
+            .collect();
+        out.push_str(&format!(
+            "\n\nNo longer required to pass, whatever this conversation said before: {}.",
+            retired.join(", ")
+        ));
+    }
+    let reproducing = kind == factory_core::StageKind::Reproduce;
+    if reproducing && item.repro_by_user {
+        out.push_str(
+            "\n\nThe user chose the command that checks the fix, so you do not have to report a \
+             `repro`.",
+        );
+    } else if reproducing && !item.waives(factory_core::stop::WAIVE_REPRO) {
+        out.push_str(if item.test_coverage.is_full() {
+            "\n\nLeave a test that fails because of the problem, and pass the one command \
+             that runs it as `repro`. The factory runs it now, where it must fail, and \
+             again after the fix, where it must pass."
+        } else {
+            "\n\nIf one command shows the problem, pass it as `repro`. The factory runs it now, \
+             where it must fail, and the fix must make it pass. If there is none, leave `repro` \
+             out."
+        });
+    } else if let Some(repro) = &item.repro {
+        out.push_str(&if item.repro_by_user {
+            format!(
+                "\n\nThe user chose `{repro}` as the check for this work order. It must pass \
+                 when you are done, and you must not weaken it."
+            )
+        } else {
+            format!(
+                "\n\nThe problem is shown by `{repro}`, which fails now. It must pass when you \
+                 are done, and you must not weaken it."
+            )
+        });
+        if kind.builds() {
+            out.push_str(
+                " If the user has since asked for something it contradicts, his latest word \
+                 wins, but only he may change the command: do what he asked, then report \
+                 `blocked` with `repro_change`, which asks him to drop it or to put another \
+                 command in its place.",
+            );
+        }
+    }
     out
 }
 
@@ -439,6 +491,21 @@ fn accepted_report(call: &ToolCall) -> bool {
         )
 }
 
+/// Brings `item` up to date with how much testing its project wants now, which
+/// may have changed since its last stage. `None` if it was stopped meanwhile.
+fn cover(item: WorkItem) -> Result<Option<WorkItem>, String> {
+    let root = lock().map_err(|e| e.to_string())?.root.clone();
+    let coverage = crate::profile::test_coverages(std::path::Path::new(&root))
+        .map_err(|e| format!("The project's test coverage could not be read: {e}"))?
+        .remove(&item.project)
+        .unwrap_or_default();
+    if coverage == item.test_coverage {
+        return Ok(Some(item));
+    }
+    let event = factory_core::flow::Event::Covered { coverage };
+    Ok(super::engine::apply(&item.id, event).ok())
+}
+
 /// Runs one attempt at an agent stage, to the end of its turn.
 ///
 /// `Ok` means the turn ran; whether it reported is for the caller to read off
@@ -459,6 +526,16 @@ pub async fn run_stage(id: &WorkItemId, stage: usize, attempt: u32) -> Result<()
         Some(root) => crate::disk::read_optional(root.join(factory_core::charter::CHARTER_FILE))
             .map_err(|e| format!("The project's charter could not be read: {e}"))?,
         None => None,
+    };
+    // An attempt a restart cut off is not told its stage again, so it goes on
+    // under the test coverage it was given.
+    let cut_off = crate::api::snapshot(&run).is_some_and(|plan| {
+        let choice = model_override.clone().unwrap_or_else(|| plan.choice());
+        was_cut_off(&plan, &item, &choice.model)
+    });
+    let item = if cut_off { Some(item) } else { cover(item)? };
+    let Some(item) = item else {
+        return Ok(());
     };
     let may_file = super::intake::factory_project_for(&run).is_some();
     let own_project = super::intake::own_project_for(&run);
@@ -519,7 +596,7 @@ pub async fn run_stage(id: &WorkItemId, stage: usize, attempt: u32) -> Result<()
                  the fix is running.",
             );
         }
-        if was_cut_off(&plan, &item, &choice.model) {
+        if cut_off {
             prompt = carry_on_prompt(attempt);
         }
         update(&mut kingdom, &run, |p| {

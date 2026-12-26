@@ -840,6 +840,7 @@ async fn an_orphaned_effect_is_picked_up_after_a_restart() {
             summary: "Built before the restart.".into(),
             evidence: vec![],
             repro: None,
+            repro_change: None,
             fixes: vec![],
             issue: None,
             finding: None,
@@ -899,6 +900,13 @@ async fn a_stage_a_restart_cut_off_carries_on() {
         // The server starts again, and reads its records.
         k.plans = crate::store::load(floor.project.parent().unwrap());
     }
+    // Chosen meanwhile. The attempt was told to add tests and is not told its
+    // stage again, so the choice waits for the next one.
+    let root = lock().unwrap().root.clone();
+    let minimal = factory_core::TestCoverage::Minimal;
+    crate::factory_api::set_test_coverage(root, "c1".into(), minimal.clone())
+        .await
+        .unwrap();
 
     let done = until(&item.id, "QC", |i| matches!(i.state, ItemState::Waiting(_))).await;
     assert_eq!(done.run.as_ref(), Some(&run));
@@ -928,6 +936,11 @@ async fn a_stage_a_restart_cut_off_carries_on() {
             "the model still sees the call `{id}`"
         );
     }
+    assert!(done.test_coverage.is_full());
+    send_back(&item.id, "Say it louder.");
+    let next = until(&item.id, "QC", |i| matches!(i.state, ItemState::Waiting(_))).await;
+    assert_eq!(next.test_coverage, minimal);
+    assert!(last_prompt(&next).contains("test coverage is minimal"));
     finish(&item.id).await;
 }
 
@@ -950,6 +963,7 @@ async fn a_report_found_after_a_restart_still_meets_the_guards() {
         summary: "done".into(),
         evidence: vec!["x".into()],
         repro: None,
+        repro_change: None,
         fixes: vec![],
         issue: None,
         finding: None,
@@ -1817,6 +1831,212 @@ async fn a_repro_that_passes_before_the_fix_stops_the_line() {
         "Cosmetic; there is nothing to test.",
     );
     finish(&item.id).await;
+}
+
+/// What the item's run was last told to do.
+fn last_prompt(item: &WorkItem) -> String {
+    let k = lock().unwrap();
+    let plan = k.plan(item.run.as_ref().unwrap()).unwrap();
+    let told = plan.transcript.iter().rev().find_map(|e| match e {
+        factory_core::Entry::Message(m) if m.speaker == factory_core::Speaker::User => {
+            Some(m.body.clone())
+        }
+        _ => None,
+    });
+    told.expect("the run was given a stage")
+}
+
+fn send_back(id: &WorkItemId, note: &str) {
+    let note = note.to_string();
+    engine::apply(id, Event::Verdict(factory_core::Verdict::Rework { note })).unwrap();
+}
+
+/// WO-400: the user rejects the tests the repro runs. Build stops and asks for
+/// another command; only once he approves does the line stop demanding it.
+#[tokio::test]
+async fn a_repro_the_user_contradicts_is_replaced_once_he_approves() {
+    let _gate = GLOBAL_KINGDOM.lock().await;
+    let _floor = floor();
+
+    let id = engine::create(&CityId::new("c1"), "CI runs no tests", bug_line())
+        .unwrap()
+        .id;
+    let old = until(&id, "QC", |i| matches!(i.state, ItemState::Waiting(_)))
+        .await
+        .repro
+        .unwrap();
+    send_back(&id, "Do not add tests. [[scenario:repro-change]]");
+    let stopped = until(&id, "a stop", |i| stopped_as(i).is_some()).await;
+    assert_eq!(stopped_as(&stopped), Some(StopKind::Question));
+    assert_eq!(stopped.repro.as_ref(), Some(&old), "asking changes nothing");
+    assert!(last_prompt(&stopped).contains("repro_change"));
+    assert!(requests().is_empty(), "his decision needs no investigation");
+
+    remedy(&id, factory_core::RemedyKind::ChangeRepro, "");
+    let waiting = until(&id, "QC", |i| {
+        matches!(i.state, ItemState::Waiting(_) | ItemState::Stopped { .. })
+    })
+    .await;
+    assert!(
+        matches!(waiting.state, ItemState::Waiting(_)),
+        "{waiting:#?}"
+    );
+    assert_eq!(waiting.repro.as_deref(), Some("ls .factory-demo"));
+    let told = last_prompt(&waiting);
+    assert!(
+        !told.contains(&format!("The problem is shown by `{old}`")),
+        "{told}"
+    );
+    assert!(told.contains(&format!(
+        "No longer required to pass, whatever this conversation said before: `{old}`"
+    )));
+    assert!(told.contains("The user chose `ls .factory-demo`"), "{told}");
+    finish(&id).await;
+}
+
+/// Changing the repro of an order at QC is not a verdict on it: auto run, turned
+/// on since it got there, does not take the change as its cue to approve.
+#[tokio::test]
+async fn changing_a_repro_at_qc_does_not_approve_the_order() {
+    let _gate = GLOBAL_KINGDOM.lock().await;
+    let _floor = floor();
+    let root = lock().unwrap().root.clone();
+    let id = engine::create(&CityId::new("c1"), "The greeting is missing", bug_line())
+        .unwrap()
+        .id;
+    until(&id, "QC", |i| matches!(i.state, ItemState::Waiting(_))).await;
+    crate::factory_api::set_auto_run(root, "c1".into(), true)
+        .await
+        .unwrap();
+    for item in lock().unwrap().items.iter_mut() {
+        item.auto_run = true;
+    }
+    let changed = crate::factory_api::change_repro(id.to_string(), factory_core::ReproChange::Drop)
+        .await
+        .unwrap();
+    assert_eq!(changed.repro, None);
+    assert!(
+        matches!(changed.state, ItemState::Waiting(_)),
+        "{:?}",
+        changed.state
+    );
+    finish(&id).await;
+}
+
+/// The setting is read as each stage starts, so it reaches an order already on
+/// the line, and one that cannot be read stops the order instead of guessing.
+#[tokio::test]
+async fn test_coverage_reaches_an_order_already_on_the_line() {
+    use factory_core::TestCoverage;
+    let _gate = GLOBAL_KINGDOM.lock().await;
+    let _floor = floor();
+    let root = lock().unwrap().root.clone();
+
+    let id = engine::create(&CityId::new("c1"), "The greeting is missing", bug_line())
+        .unwrap()
+        .id;
+    let full = until(&id, "QC", |i| matches!(i.state, ItemState::Waiting(_))).await;
+    assert!(last_prompt(&full).contains("add or update tests"));
+    assert!(!last_prompt(&full).contains("test coverage"));
+    assert!(full.repro.is_some());
+
+    crate::factory_api::set_test_coverage(root.clone(), "c1".into(), TestCoverage::Minimal)
+        .await
+        .unwrap();
+    send_back(&id, "Say it louder.");
+    let minimal = until(&id, "QC", |i| matches!(i.state, ItemState::Waiting(_))).await;
+    let told = last_prompt(&minimal);
+    assert!(!told.contains("add or update tests"), "{told}");
+    assert!(told.contains("test coverage is minimal"), "{told}");
+    assert!(!told.contains("The problem is shown by"), "{told}");
+    assert_eq!(minimal.repro, None);
+
+    // The conversation still holds the minimal rule, so every stage after the
+    // project goes back to full coverage hears that it is over.
+    crate::factory_api::set_test_coverage(root.clone(), "c1".into(), TestCoverage::Full)
+        .await
+        .unwrap();
+    for note in ["Say it twice.", "Say it slowly."] {
+        send_back(&id, note);
+        let full = until(&id, "QC", |i| matches!(i.state, ItemState::Waiting(_))).await;
+        let told = last_prompt(&full);
+        assert!(told.contains(note), "{told}");
+        assert!(told.contains("add or update tests"), "{told}");
+        assert!(told.contains("coverage back to full"), "{told}");
+        assert!(!told.contains("test coverage is minimal"), "{told}");
+    }
+
+    let file = crate::profile::kingdom_dir(Path::new(&root)).join("test-coverage.json");
+    std::fs::write(file, "not json").unwrap();
+    send_back(&id, "Louder still.");
+    let stopped = until(&id, "a stop", |i| stopped_as(i).is_some()).await;
+    assert!(
+        matches!(&stopped.state, ItemState::Stopped { why, .. } if why.contains("test-coverage.json")),
+        "{:?}",
+        stopped.state
+    );
+    remedy(&id, factory_core::RemedyKind::Scrap, "test over");
+}
+
+#[test]
+fn reproduce_is_not_told_to_leave_a_test_unless_coverage_is_full() {
+    use factory_core::TestCoverage;
+    let mut item = WorkItem::new(
+        WorkItemId::numbered(1),
+        CityId::new("c1"),
+        "x",
+        bug_line(),
+        None,
+    );
+    let told = |item: &WorkItem| super::runs::stage_prompt(item, 0, 1, None, true);
+    assert!(told(&item).contains("Leave a test that fails"));
+    item.test_coverage = TestCoverage::Custom("Run make smoke.".into());
+    let custom = told(&item);
+    assert!(!custom.contains("Leave a test") && !custom.contains("Write a failing test"));
+    assert!(custom.contains("Run make smoke.") && custom.contains("leave `repro` out"));
+    item.repro = Some("make smoke".into());
+    item.repro_by_user = true;
+    assert!(told(&item).contains("do not have to report a `repro`"));
+}
+
+/// The agent can ask for the repro to change only by stopping for the answer.
+#[tokio::test]
+async fn a_repro_change_is_only_taken_from_a_blocked_stage() {
+    let _gate = GLOBAL_KINGDOM.lock().await;
+    let _floor = floor();
+    let (id, run) = with_a_run("c1", |_| ());
+    let report = |status| crate::tools::report_stage::Report {
+        attempt: 1,
+        status,
+        summary: "s".into(),
+        evidence: vec![],
+        repro: None,
+        repro_change: Some(factory_core::ReproChange::Drop),
+        fixes: vec![],
+        issue: None,
+        finding: None,
+        feedback: Vec::new(),
+        screenshots: Vec::new(),
+    };
+    let set = |repro: Option<&str>| {
+        let mut k = lock().unwrap();
+        let item = k.items.iter_mut().find(|i| i.id == id).unwrap();
+        item.state = ItemState::Running;
+        item.pending_effect = Some(factory_core::Effect::StartRun {
+            stage: item.stage,
+            attempt: 1,
+        });
+        item.repro = repro.map(str::to_string);
+    };
+    set(None);
+    let why = engine::accept_report(&run, report(ReportStatus::Blocked)).unwrap_err();
+    assert!(why.contains("no repro to change"), "{why}");
+    set(Some("cargo test x"));
+    let why = engine::accept_report(&run, report(ReportStatus::Done)).unwrap_err();
+    assert!(why.contains("Only the user"), "{why}");
+    engine::accept_report(&run, report(ReportStatus::Blocked)).unwrap();
+    let kept = engine::item(&id).unwrap();
+    assert_eq!(kept.repro.as_deref(), Some("cargo test x"));
 }
 
 /// Work that skips a test is caught by the guard before QC, whatever the
@@ -2809,6 +3029,7 @@ async fn a_pull_request_review_cannot_report_done_without_findings() {
         summary: "Looks fine".into(),
         evidence: vec![],
         repro: None,
+        repro_change: None,
         fixes: vec![],
         issue: None,
         finding: None,
@@ -3305,6 +3526,7 @@ async fn designs_report_on_an_issue_needs_a_recommendation() {
         summary: "Point them at the docs".into(),
         evidence: vec![],
         repro: None,
+        repro_change: None,
         fixes: vec![],
         issue: None,
         finding: None,
@@ -4143,6 +4365,52 @@ async fn sealed_windows_work_goes_on_once_the_user_allows_it() {
     assert_eq!(stopped_as(&rebuilt), None, "{:#?}", rebuilt.trail);
     assert_eq!(isolation(), Shared);
     finish(&id).await;
+}
+
+/// Coverage rewords the brief an investigation is given; it still has to report
+/// what it found.
+#[tokio::test]
+async fn an_investigation_reports_its_finding_whatever_the_coverage() {
+    use factory_core::TestCoverage;
+    let _gate = GLOBAL_KINGDOM.lock().await;
+    let _floor = floor_that_investigates();
+    let root = lock().unwrap().root.clone();
+    for coverage in [
+        TestCoverage::Minimal,
+        TestCoverage::Custom("Run make smoke.".into()),
+    ] {
+        crate::factory_api::set_test_coverage(root.clone(), "c1".into(), coverage.clone())
+            .await
+            .unwrap();
+        let id = engine::create(
+            &CityId::new("c1"),
+            "Add a page [[scenario:report-blocked]] [[finding:fix]]",
+            line(),
+        )
+        .unwrap()
+        .id;
+        until(&id, "a stop", |i| stopped_as(i).is_some()).await;
+        let filed = requests()
+            .into_iter()
+            .find(|r| r.investigates.as_ref().is_some_and(|s| s.item == id))
+            .expect("the stop is looked into");
+        let RequestState::Dispatched { item: looking } = settled(&filed.id).await.state else {
+            panic!("an investigation starts by itself: {filed:#?}");
+        };
+        let ended = until(&looking, "a finding", |i| {
+            matches!(i.state, ItemState::Waiting(_)) || stopped_as(i).is_some()
+        })
+        .await;
+        assert_eq!(ended.test_coverage, coverage);
+        assert_eq!(
+            ended.finding,
+            Some(factory_core::Finding::Fix),
+            "{:?}",
+            ended.state
+        );
+        finish(&looking).await;
+        stop(&id, StopKind::Pulled, "test over");
+    }
 }
 
 /// "The same call 5 times" says how an order stopped, not why, so the second

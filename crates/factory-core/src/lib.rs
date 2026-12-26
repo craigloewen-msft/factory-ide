@@ -57,7 +57,7 @@ pub use lease::{Grant, Held, LeaseBook, LeaseMode, Leased};
 pub use model::*;
 pub use permissions::*;
 pub use pipeline::{
-    Budget, Executor, GatePolicy, LineError, LineOrigin, Pipeline, Stage, StageKind,
+    Budget, Executor, GatePolicy, LineError, LineOrigin, Pipeline, Stage, StageKind, TestCoverage,
 };
 pub use plant::{LineIsolation, Machine, PlantStatus, ProjectIsolation, RunIsolation};
 pub use pull_request::{

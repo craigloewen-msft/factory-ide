@@ -866,6 +866,7 @@ he opened:
     kingdom.json                 which root this folder is for
     isolation.json               project isolation overrides keyed by project ID
     auto-run.json                IDs of the projects whose new requests pass triage and QC on their own
+    test-coverage.json           how much testing each project wants, where that is not all of it
     plans/<plan-id>.json         one document per plan
     plans/<id>--<slug>.md        the plan itself, filed when its worktree goes
     items/WO-n.json              one document per work item

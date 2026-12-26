@@ -84,6 +84,8 @@ the factory adds):
 | a lease, waiting behind someone | `LeaseBook`, `Leased`, `factory/leases.rs` |
 | a QC gate that stops every item, or none | `GatePolicy::Always` / `Never` |
 | auto run | `WorkItem::auto_run`, `flow::auto_approvable`, `Event::AutoApproved`, `intake::decide_on_auto_run` |
+| test coverage: full, minimal, custom | `TestCoverage`, `Pipeline::brief_for`, `Event::Covered` |
+| a repro dropped or replaced, by the user only | `ReproChange`, `Event::ReproChanged`, `RemedyKind::ChangeRepro` |
 | why this needs you | `gate::review_reasons`, `ReviewReason` |
 | an escape, the shipped ledger | `WatchOutcome::Escaped`, `factory/watch.rs`, `LedgerPage` |
 | the metrics screen | `insights::compute`, `MetricsPage` |
@@ -160,6 +162,7 @@ setting still reads its older `KINGDOM_*` name (`profile::env`):
     kingdom.json               which root this folder is for
     isolation.json             project defaults edited on Plant & resources
     auto-run.json              projects on auto run, edited on Lines
+    test-coverage.json         how much testing a project wants, edited on Lines
     plans/<plan-id>.json       one document per plan
     items/WO-n.json            one document per work item
     requests/RQ-n.json         one document per request intake took in

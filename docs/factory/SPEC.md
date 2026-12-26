@@ -24,6 +24,17 @@
 > it also starts a stuck stage again (§7). Since WO-397 an order that waits at QC
 > in a project on auto run says which of these holds it, or that it was created
 > before auto run was turned on.
+>
+> **Test coverage (WO-405):** the user chooses how much testing each project wants
+> on the Lines screen: full (as written below), minimal (no added tests) or custom
+> (his own words). Every stage is told as it starts. When it is not full, Reproduce
+> need not leave a repro, and one recorded under full coverage is dropped. The guard
+> against weakened tests (§8) stays on.
+>
+> **Changing a repro (WO-405):** only the user can drop or replace an order's repro,
+> while it waits at QC or is stopped. An agent whose instructions contradict it
+> reports `blocked` and asks for the change (`repro_change`); auto run never approves
+> that.
 
 ## 1. The pivot in one paragraph
 

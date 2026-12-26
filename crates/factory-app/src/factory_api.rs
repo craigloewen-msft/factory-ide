@@ -389,6 +389,20 @@ pub async fn apply_remedy(
     Ok(item)
 }
 
+/// The user drops or replaces an order's repro. Only this call and the remedy
+/// that approves an agent's request change one.
+#[server(ChangeRepro, "/api")]
+pub async fn change_repro(
+    id: String,
+    change: factory_core::ReproChange,
+) -> Result<WorkItem, ServerFnError> {
+    crate::factory::engine::apply(
+        &factory_core::WorkItemId::new(id),
+        factory_core::flow::Event::ReproChanged { change },
+    )
+    .map_err(fail)
+}
+
 /// The project default for a direct launch, without a line.
 #[cfg(feature = "ssr")]
 pub(crate) fn direct_isolation(
@@ -429,6 +443,58 @@ pub async fn set_project_isolation(
         return Err(fail(factory_core::Isolation::WINDOWS_WHY));
     }
     crate::profile::save_project_isolation(std::path::Path::new(&k.root), project, mode)
+        .map_err(fail)
+}
+
+/// How much testing each project wants, for the lines screen.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct TestCoverages {
+    /// The folder these projects are in, handed back with a change.
+    pub root: String,
+    pub projects: Vec<ProjectCoverage>,
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ProjectCoverage {
+    pub id: factory_core::CityId,
+    pub name: String,
+    pub coverage: factory_core::TestCoverage,
+}
+
+#[server(ProjectTestCoverages, "/api")]
+pub async fn test_coverages() -> Result<TestCoverages, ServerFnError> {
+    let k = crate::api::lock()?;
+    let mut choices =
+        crate::profile::test_coverages(std::path::Path::new(&k.root)).map_err(fail)?;
+    Ok(TestCoverages {
+        root: k.root.clone(),
+        projects: k
+            .cities
+            .iter()
+            .map(|c| ProjectCoverage {
+                id: c.id.clone(),
+                name: k.project_label(c),
+                coverage: choices.remove(&c.id).unwrap_or_default(),
+            })
+            .collect(),
+    })
+}
+
+/// Read by each stage as it starts, so it reaches orders already on the line.
+#[server(SetTestCoverage, "/api")]
+pub async fn set_test_coverage(
+    root: String,
+    project: String,
+    coverage: factory_core::TestCoverage,
+) -> Result<(), ServerFnError> {
+    let k = crate::api::lock()?;
+    let project = factory_core::CityId::new(project);
+    if k.root != root || k.city(&project).is_none() {
+        return Err(fail(
+            "This project is no longer open. Refresh Lines and try again.",
+        ));
+    }
+    crate::profile::save_test_coverage(std::path::Path::new(&k.root), project, coverage)
         .map_err(fail)
 }
 

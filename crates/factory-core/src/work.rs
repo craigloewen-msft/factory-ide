@@ -299,6 +299,10 @@ pub struct StageReport {
     /// From Reproduce: the command that shows the problem, and must fail now.
     #[serde(default)]
     pub repro: Option<String>,
+    /// From a blocked stage: what it asks the user to do with the repro, which
+    /// it may not change itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repro_change: Option<ReproChange>,
     /// From Review: the blocking and should-fix findings, one per entry. On a
     /// line that builds, they are sent back to be fixed before QC.
     #[serde(default)]
@@ -318,6 +322,26 @@ pub struct StageReport {
     /// user sees them at the end of the report without opening the log.
     #[serde(default)]
     pub screenshots: Vec<Screenshot>,
+}
+
+/// What becomes of an item's repro when a later decision contradicts it. Only
+/// the user makes the change; an agent can ask for it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReproChange {
+    Drop,
+    /// This command takes its place.
+    Replace(String),
+}
+
+impl ReproChange {
+    /// The command it leaves, if it leaves one.
+    pub fn command(&self) -> Option<&str> {
+        match self {
+            ReproChange::Drop => None,
+            ReproChange::Replace(cmd) => Some(cmd.trim()),
+        }
+    }
 }
 
 /// One screenshot a stage report points at: a workspace-relative image path
@@ -764,10 +788,26 @@ pub struct WorkItem {
     /// Why its risk is what it is, in the user's words.
     #[serde(default)]
     pub risk_reasons: Vec<String>,
-    /// The command Reproduce left that shows the problem. Run at Reproduce,
-    /// where it must fail, and at every check after, where it must pass.
+    /// How much testing its project wanted when its current stage started.
+    #[serde(default, skip_serializing_if = "crate::TestCoverage::is_full")]
+    pub test_coverage: crate::TestCoverage,
+    /// Its project went back to full coverage after an earlier stage was told
+    /// otherwise. The run's conversation still says so, so later stages are
+    /// told that it no longer applies.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub full_coverage_restored: bool,
+    /// The command Reproduce left that shows the problem, which must fail
+    /// before the fix and pass after it, or the check the user put in its place.
     #[serde(default)]
     pub repro: Option<String>,
+    /// The user chose [`Self::repro`] himself, so it need not have failed
+    /// first, and no agent's report replaces it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub repro_by_user: bool,
+    /// Commands that were its repro and are not any more. The run's
+    /// conversation still demands them, so later stages are told otherwise.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub retired_repros: Vec<String>,
     /// The repro's run before the fix: the "red" of red → green.
     #[serde(default)]
     pub repro_red: Option<CheckResult>,
@@ -921,7 +961,11 @@ impl WorkItem {
             since: None,
             reviewed: None,
             risk_reasons: Vec::new(),
+            test_coverage: crate::TestCoverage::default(),
+            full_coverage_restored: false,
             repro: None,
+            repro_by_user: false,
+            retired_repros: Vec::new(),
             repro_red: None,
             waived: Vec::new(),
             project_isolation: None,
@@ -1048,6 +1092,27 @@ impl WorkItem {
         } else {
             wanted
         }
+    }
+
+    /// Whether the user can change its repro now: it has one, and no agent is
+    /// at work on it.
+    pub fn repro_can_change(&self) -> bool {
+        self.repro.is_some()
+            && matches!(
+                self.state,
+                ItemState::Waiting(_) | ItemState::Stopped { .. }
+            )
+    }
+
+    /// The change to its repro that the agent it is stopped by asks for.
+    pub fn repro_change_asked(&self) -> Option<&ReproChange> {
+        self.report
+            .as_ref()
+            .filter(|r| r.status == ReportStatus::Blocked)
+            .filter(|_| self.stop_kind() == Some(crate::StopKind::Question))
+            .filter(|_| self.repro.is_some())?
+            .repro_change
+            .as_ref()
     }
 
     pub fn waives(&self, rule: &str) -> bool {
@@ -1353,6 +1418,7 @@ mod tests {
             summary: "Fixed the off-by-one".into(),
             evidence: vec!["test output".into()],
             repro: None,
+            repro_change: None,
             fixes: vec![],
             issue: None,
             finding: None,

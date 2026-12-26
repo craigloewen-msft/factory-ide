@@ -4,7 +4,7 @@
 //! plan. A plan still opens its conversation; an item opens this page, which
 //! embeds its run's conversation as the logbook.
 
-use super::andon::RemedyBar;
+use super::andon::{RemedyBar, ReproControl};
 use super::intake::{risk_class, RestartFromIntake};
 use super::items::{
     check_tally, history, now_doing, outcome_of, pill_of, short_duration, ticking_clock,
@@ -334,6 +334,7 @@ fn ItemActions(item: Memo<Option<WorkItem>>) -> impl IntoView {
     let controls = move || {
         offers.get().map(|o| {
             view! {
+                <ReproControl item=item/>
                 {o.remedies.then(|| view! {
                     <super::andon::Investigation item=item/>
                     <super::andon::Restarts item=item/>

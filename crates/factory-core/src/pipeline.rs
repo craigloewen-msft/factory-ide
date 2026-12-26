@@ -156,6 +156,84 @@ impl StageKind {
     }
 }
 
+/// How much testing the user wants in a project. Chosen per project on the
+/// lines screen, and read again as each stage attempt starts.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TestCoverage {
+    /// Changes come with tests, and a bug with a test that fails first.
+    #[default]
+    Full,
+    /// No new tests: it compiles, and the checks the project has still pass.
+    Minimal,
+    /// The user's own words, which may name commands.
+    Custom(String),
+}
+
+impl TestCoverage {
+    pub fn is_full(&self) -> bool {
+        *self == TestCoverage::Full
+    }
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            TestCoverage::Full => "Full",
+            TestCoverage::Minimal => "Minimal",
+            TestCoverage::Custom(_) => "Custom",
+        }
+    }
+
+    /// What the agent at a `kind` station is told besides its brief. `None`
+    /// for full coverage, which the briefs already describe.
+    pub fn instructions(&self, kind: StageKind) -> Option<String> {
+        let (mut out, review) = match self {
+            TestCoverage::Full => return None,
+            TestCoverage::Minimal => (
+                "This project's test coverage is minimal, by the user's choice, which goes over \
+                 any other instruction to add tests. Do not add or propose tests unless he asks \
+                 for them in this work order. Check that the change compiles and run the checks \
+                 the project already has. Do not delete or weaken the tests that are there."
+                    .to_string(),
+                " A missing test is not a finding.",
+            ),
+            TestCoverage::Custom(words) => (
+                format!(
+                    "The user chose this project's test coverage in his own words, which go over \
+                     any other instruction about tests:\n{}\n\nDo not add or propose tests \
+                     beyond that unless he asks for them in this work order.",
+                    words.trim()
+                ),
+                " A missing test is a finding only if those words ask for it.",
+            ),
+        };
+        if kind == StageKind::Review {
+            out.push_str(review);
+        }
+        Some(out)
+    }
+}
+
+/// What the briefs say about tests, and what they say instead in a project
+/// whose coverage is not full. [`TestCoverage::instructions`] says the rest.
+const UNLESS_FULL: [(&str, &str); 5] = [
+    (
+        "Write a failing test (or a recorded browser reproduction) that shows it, and run it to \
+         prove it fails.",
+        "Make it happen, and put what you ran and what it showed in your evidence. You do not \
+         have to write a test.",
+    ),
+    (
+        "add or update tests for it, and run the project's tests before you report",
+        "and check it the way this project's test coverage says before you report",
+    ),
+    (
+        "make sure the tests pass",
+        "check it the way this project's test coverage says",
+    ),
+    ("how it will be tested", "how it will be checked"),
+    ("bugs, risks and missing tests", "bugs and risks"),
+];
+
 impl fmt::Display for StageKind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.label())
@@ -418,6 +496,17 @@ impl Pipeline {
     /// Whether the line answers feedback on the user's own pull request.
     pub fn answers_feedback(&self) -> bool {
         self.accepts.iter().any(|a| a == "own-pr")
+    }
+
+    /// The brief for `kind` on this line in a project that wants `coverage`.
+    pub fn brief_for(&self, kind: StageKind, coverage: &TestCoverage) -> String {
+        let brief = self.brief(kind).to_string();
+        if coverage.is_full() {
+            return brief;
+        }
+        UNLESS_FULL
+            .iter()
+            .fold(brief, |b, (full, instead)| b.replace(full, instead))
     }
 
     /// The brief for `kind` on this line. A pull request's review differs
@@ -944,6 +1033,43 @@ pub const PR_REVIEW_BRIEF: &str =
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_full_coverage_asks_for_tests() {
+        let briefs = |coverage: &TestCoverage| -> String {
+            Pipeline::built_ins()
+                .iter()
+                .flat_map(|l| StageKind::ALL.map(|k| l.brief_for(k, coverage)))
+                .collect()
+        };
+        let full = briefs(&TestCoverage::Full);
+        assert!(full.contains(StageKind::Build.brief()));
+        for coverage in [
+            TestCoverage::Minimal,
+            TestCoverage::Custom("Run make smoke.".into()),
+        ] {
+            let other = briefs(&coverage);
+            for (asks, instead) in UNLESS_FULL {
+                assert!(full.contains(asks), "no brief says \"{asks}\"");
+                assert!(!other.contains(asks), "{coverage:?} still says \"{asks}\"");
+                assert!(other.contains(instead));
+            }
+        }
+    }
+
+    #[test]
+    fn the_projects_coverage_is_told_in_its_own_words() {
+        assert_eq!(TestCoverage::Full.instructions(StageKind::Build), None);
+        let minimal = |k| TestCoverage::Minimal.instructions(k).unwrap();
+        assert!(minimal(StageKind::Build).contains("Do not add or propose tests"));
+        assert!(!minimal(StageKind::Build).contains("finding"));
+        assert!(minimal(StageKind::Review).contains("missing test is not a finding"));
+        let custom = TestCoverage::Custom(" Run make smoke. ".into());
+        assert!(custom
+            .instructions(StageKind::Spec)
+            .unwrap()
+            .contains("\nRun make smoke.\n"));
+    }
 
     /// A station can ask for high reasoning effort, and the line keeps it.
     #[test]

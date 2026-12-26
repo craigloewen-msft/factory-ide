@@ -313,6 +313,34 @@ pub fn save_auto_run(root: &Path, project: factory_core::CityId, on: bool) -> Re
     save_project_choices(root, "auto-run.json", &choices)
 }
 
+type Coverages = std::collections::BTreeMap<factory_core::CityId, factory_core::TestCoverage>;
+
+/// How much testing each project wants, for those that do not want all of it.
+/// A broken file is an error, never "all of it", and is not overwritten on the
+/// next edit.
+pub fn test_coverages(root: &Path) -> Result<Coverages, String> {
+    project_choices(root, "test-coverage.json")
+}
+
+/// Call with the factory locked, as with [`save_project_isolation`].
+pub fn save_test_coverage(
+    root: &Path,
+    project: factory_core::CityId,
+    coverage: factory_core::TestCoverage,
+) -> Result<(), String> {
+    use factory_core::TestCoverage::*;
+    let mut choices = test_coverages(root)?;
+    match coverage {
+        Full => choices.remove(&project),
+        Minimal => choices.insert(project, Minimal),
+        Custom(words) if words.trim().is_empty() => {
+            return Err("Say what testing this project wants.".into())
+        }
+        Custom(words) => choices.insert(project, Custom(words.trim().to_string())),
+    };
+    save_project_choices(root, "test-coverage.json", &choices)
+}
+
 fn project_choices<T: Default + serde::de::DeserializeOwned>(
     root: &Path,
     file: &str,
@@ -778,6 +806,38 @@ mod tests {
         assert!(auto_run_projects(&first).is_err());
         assert!(save_auto_run(&first, project, true).is_err());
         assert_eq!(std::fs::read_to_string(path).unwrap(), "not json");
+    }
+
+    #[test]
+    fn test_coverage_is_folder_scoped_and_a_broken_file_is_an_error() {
+        use factory_core::{CityId, TestCoverage};
+        let dir = tempfile::tempdir().unwrap();
+        let _p = Profile::at(dir.path().join("profile").as_path());
+        let (first, second) = (dir.path().join("a/dev"), dir.path().join("b/dev"));
+        let project = CityId::new("shop");
+        let save = |coverage| save_test_coverage(&first, project.clone(), coverage);
+
+        save(TestCoverage::Minimal).unwrap();
+        assert!(test_coverages(&second).unwrap().is_empty());
+        assert!(save(TestCoverage::Custom("  ".into())).is_err());
+        assert_eq!(
+            test_coverages(&first).unwrap()[&project],
+            TestCoverage::Minimal
+        );
+        save(TestCoverage::Custom(" Run make smoke. ".into())).unwrap();
+        assert_eq!(
+            test_coverages(&first).unwrap()[&project],
+            TestCoverage::Custom("Run make smoke.".into())
+        );
+        save(TestCoverage::Full).unwrap();
+        assert!(test_coverages(&first).unwrap().is_empty());
+
+        let path = kingdom_dir(&first).join("test-coverage.json");
+        std::fs::write(&path, r#"{"shop":"some"}"#).unwrap();
+        let why = test_coverages(&first).unwrap_err();
+        assert!(why.contains("test-coverage.json"), "{why}");
+        assert!(save(TestCoverage::Minimal).is_err());
+        assert_eq!(std::fs::read_to_string(path).unwrap(), r#"{"shop":"some"}"#);
     }
 
     #[test]

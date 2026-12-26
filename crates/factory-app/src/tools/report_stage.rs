@@ -37,7 +37,9 @@ impl Tool for ReportStage {
          At a Design stage for feedback on the user's own pull request, also pass \
          `feedback`: one entry per open comment, with its `id`, an `action` (`reply`, \
          `resolve` or `fix`), the `reply` to post, the `fix` to make, and whether to \
-         `resolve` the thread. At a Design stage that investigates a stopped work order, \
+         `resolve` the thread. If the user asked for something the repro you were given \
+         contradicts, report `blocked` and pass `repro_change`, which asks him to drop or \
+         replace that command; you may not change it yourself. At a Design stage that investigates a stopped work order, \
          also pass `finding`: `fix`, `outside` or `none`. \
          If you tested in a browser, also pass `screenshots`: the two to five that best show \
          what changed, each a `.kingdom/artifacts/` path from a screenshot or `browser_test` \
@@ -78,6 +80,15 @@ impl Tool for ReportStage {
                 "repro": {
                     "type": "string",
                     "description": "Reproduce only: the command that runs your failing test, from the workspace root."
+                },
+                "repro_change": {
+                    "type": "object",
+                    "description": "With `blocked` only: what to ask the user to do with the repro that his latest decision contradicts.",
+                    "properties": {
+                        "action": { "type": "string", "enum": ["drop", "replace"] },
+                        "command": { "type": "string", "description": "For a replace: the command that must pass instead, run from the workspace root." }
+                    },
+                    "required": ["action"]
                 },
                 "feedback": {
                     "type": "array",
@@ -135,6 +146,7 @@ pub struct Report {
     pub summary: String,
     pub evidence: Vec<String>,
     pub repro: Option<String>,
+    pub repro_change: Option<factory_core::ReproChange>,
     pub fixes: Vec<String>,
     pub issue: Option<factory_core::IssueVerdict>,
     pub feedback: Vec<factory_core::CommentPlan>,
@@ -225,6 +237,21 @@ fn read(input: &Value) -> Result<Report, Refusal> {
         Some(Value::String(s)) => Some(s.trim().to_string()).filter(|s| !s.is_empty()),
         Some(_) => return Err(bad("`repro` must be a command, as a string")),
     };
+    let repro_change =
+        match input.get("repro_change") {
+            None | Some(Value::Null) => None,
+            Some(v) => {
+                let text = |key| v.get(key).and_then(Value::as_str).unwrap_or("").trim();
+                Some(match (text("action"), text("command")) {
+                    ("drop", _) => factory_core::ReproChange::Drop,
+                    ("replace", "") => return Err(bad(
+                        "`repro_change.command` must be the command that takes the repro's place",
+                    )),
+                    ("replace", cmd) => factory_core::ReproChange::Replace(cmd.to_string()),
+                    _ => return Err(bad("`repro_change.action` must be `drop` or `replace`")),
+                })
+            }
+        };
     let issue = match input.get("issue") {
         None | Some(Value::Null) => None,
         Some(v) => {
@@ -273,6 +300,7 @@ fn read(input: &Value) -> Result<Report, Refusal> {
         summary,
         evidence,
         repro,
+        repro_change,
         fixes,
         issue,
         finding,
@@ -325,6 +353,33 @@ fn screenshots(value: Option<&Value>) -> Result<Vec<Screenshot>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_repro_change_is_a_drop_or_a_replacement_command() {
+        use factory_core::ReproChange;
+        let asked = |change: Value| {
+            read(&json!({
+                "attempt": 1, "status": "blocked", "summary": "s", "repro_change": change,
+            }))
+            .map(|r| r.repro_change)
+        };
+        assert_eq!(asked(Value::Null).unwrap(), None);
+        assert_eq!(
+            asked(json!({ "action": "drop" })).unwrap(),
+            Some(ReproChange::Drop)
+        );
+        assert_eq!(
+            asked(json!({ "action": "replace", "command": " cargo build " })).unwrap(),
+            Some(ReproChange::Replace("cargo build".into()))
+        );
+        for bad in [
+            json!({ "action": "replace", "command": " " }),
+            json!({ "action": "weaken" }),
+            json!("drop"),
+        ] {
+            assert!(asked(bad).is_err());
+        }
+    }
 
     #[test]
     fn review_fixes_are_read_as_a_list() {

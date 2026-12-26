@@ -752,10 +752,11 @@ pub fn apply(id: &WorkItemId, mut event: Event) -> Result<WorkItem, String> {
         }
         let mut next = flow::advance(&before, event.clone(), Timestamp::now()).map_err(|r| r.0)?;
         let mut steps = vec![(before.stage, event, next.clone())];
-        // An event that leaves an item at a gate has just brought it there.
+        // An event that brings an item to a gate, not one it takes while there.
         // Auto run passes it in the same step, so it is never saved, or
         // shown, as waiting on the user.
-        while auto_run_now(&root, &next) {
+        let arrived = before.stage != next.stage || before.state != next.state;
+        while arrived && auto_run_now(&root, &next) {
             let stage = next.stage;
             next = flow::advance(&next, Event::AutoApproved, Timestamp::now()).map_err(|r| r.0)?;
             steps.push((stage, Event::AutoApproved, next.clone()));
@@ -1074,6 +1075,24 @@ pub fn accept_report(
         // would only keep the turn going.
         return Ok(());
     }
+    // A change to the repro is a question for the user, and the stage waits for
+    // his answer. Reported with work that is done, it would never be asked.
+    if report.repro_change.is_some() {
+        if item.repro.is_none() {
+            return Err(
+                "This work order has no repro to change. Leave `repro_change` out and report \
+                 again."
+                    .into(),
+            );
+        }
+        if report.status != factory_core::ReportStatus::Blocked {
+            return Err(
+                "Only the user can change the repro. Report `blocked` with `repro_change` to ask \
+                 him, or leave it out."
+                    .into(),
+            );
+        }
+    }
     // A pull request's review is judged at QC from its findings; without them
     // the user would be handed nothing to act on.
     if item.line.stages.get(stage).map(|s| s.kind) == Some(StageKind::Review)
@@ -1136,6 +1155,7 @@ pub fn accept_report(
         summary: report.summary,
         evidence: report.evidence,
         repro: report.repro,
+        repro_change: report.repro_change,
         fixes: report.fixes,
         issue: report.issue,
         finding: report.finding,

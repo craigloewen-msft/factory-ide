@@ -839,7 +839,8 @@ const REVIEW: &str = "You are in Review mode. You are reviewing someone else's p
         the way it can be.\n\
      3. Run the project's tests and checks.\n\
      4. Read the code: correctness, edge cases, error handling, security, performance, \
-        readability, tests that are missing, and whether it fits how the project already does \
+        readability, tests that are missing (unless you are told what this project wants \
+        instead), and whether it fits how the project already does \
         things.\n\
      5. Stop anything you started.\n\n\
      Write your findings as markdown at `.kingdom/draft.md` with `patch` (operation \

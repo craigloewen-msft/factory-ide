@@ -7,13 +7,15 @@
 //! built-in line first if need be. The exception is auto run, chosen per
 //! project: new requests there pass triage's doubts, and their orders the QC
 //! gates a line would stop them at and the guard against weakened tests. A
-//! stage that gets stuck is started again.
+//! stage that gets stuck is started again. So is how much testing each
+//! project wants, which every stage is told as it starts.
 
 use crate::app::KingdomState;
 use crate::factory_api::LineCard;
 use factory_core::flow::Station;
 use factory_core::{
     CityId, Executor, GatePolicy, Isolation, ModelEffort, ModelOption, Risk, StageKind,
+    TestCoverage,
 };
 use leptos::prelude::*;
 use std::collections::BTreeSet;
@@ -90,6 +92,7 @@ pub fn LinesPage() -> impl IntoView {
             <FactoryDefaults reload=reload_models/>
             <DefaultModels reload=reload_models/>
             <AutoRun on=auto_run/>
+            <Coverage/>
             <section class="lines-overview">
                 <h2>"Lines in use"</h2>
                 <p class="sub">"Each line's stations, in the order work walks them. Hover a station for what it does."</p>
@@ -238,6 +241,136 @@ fn AutoRunBox(
                 }
             />
         </label>
+    }
+}
+
+/// How much testing each project wants.
+#[component]
+fn Coverage() -> impl IntoView {
+    let choices = LocalResource::new(crate::factory_api::test_coverages);
+    view! {
+        <section class="default-models test-coverage">
+            <h2>"Test coverage"</h2>
+            <p class="sub">
+                "How much testing agents do in each project. "<b>"Full"</b>
+                " adds tests with every change, and shows a bug with a failing test before it is \
+                 fixed. "<b>"Minimal"</b>
+                " adds none: it checks that the project compiles and runs the checks it already \
+                 has. "<b>"Custom"</b>
+                " follows your own words. A change reaches running work orders at their next stage. \
+                 Leaving Full drops the repro commands recorded under it. Weakening tests that \
+                 already exist is still caught."
+            </p>
+            {move || match choices.get() {
+                None => view! { <p class="sub">"Reading the projects\u{2026}"</p> }.into_any(),
+                Some(Err(e)) => view! { <div class="callout red small" role="alert">{e.to_string()}</div> }.into_any(),
+                Some(Ok(c)) if c.projects.is_empty() => view! { <p class="sub">"No projects in this folder."</p> }.into_any(),
+                Some(Ok(c)) => c.projects
+                    .into_iter()
+                    .map(|p| view! { <CoverageRow root=c.root.clone() project=p/> })
+                    .collect_view()
+                    .into_any(),
+            }}
+        </section>
+    }
+}
+
+/// One project's choice. Full and Minimal are saved as they are picked, and
+/// Custom once its words are. The picker goes back if that fails.
+#[component]
+fn CoverageRow(root: String, project: crate::factory_api::ProjectCoverage) -> impl IntoView {
+    let kinds = || {
+        [
+            TestCoverage::Full,
+            TestCoverage::Minimal,
+            TestCoverage::Custom(String::new()),
+        ]
+    };
+    let words = RwSignal::new(match &project.coverage {
+        TestCoverage::Custom(w) => w.clone(),
+        _ => String::new(),
+    });
+    let picked = RwSignal::new(project.coverage.label());
+    let saved = RwSignal::new(project.coverage);
+    let error = RwSignal::new(None::<String>);
+    let id = project.id.to_string();
+    let save = Action::new(move |coverage: &TestCoverage| {
+        let coverage = coverage.clone();
+        let request =
+            crate::factory_api::set_test_coverage(root.clone(), id.clone(), coverage.clone());
+        async move {
+            match request.await {
+                Ok(()) => {
+                    saved.try_set(coverage);
+                    error.try_set(None);
+                }
+                Err(e) => {
+                    picked.try_set(saved.get_untracked().label());
+                    error.try_set(Some(e.to_string()));
+                }
+            }
+        }
+    });
+    let pending = save.pending();
+    let custom = move || picked.get() == TestCoverage::Custom(String::new()).label();
+    let typed = move || TestCoverage::Custom(words.with(|w| w.trim().to_string()));
+    let label = format!("Test coverage for {}", project.name);
+    let words_label = format!("What testing {} wants", project.name);
+    view! {
+        <div class="coverage-row">
+            <span class="kind">{project.name}</span>
+            <select
+                class="stage-model"
+                aria-label=label
+                prop:value=move || picked.get()
+                disabled=move || pending.get()
+                on:change=move |ev| {
+                    let value = event_target_value(&ev);
+                    let Some(kind) = kinds().into_iter().find(|k| k.label() == value) else {
+                        return;
+                    };
+                    picked.set(kind.label());
+                    if !matches!(kind, TestCoverage::Custom(_)) {
+                        save.dispatch(kind);
+                    }
+                }
+            >
+                {kinds().map(|k| {
+                    let l = k.label();
+                    view! { <option value=l selected=l == picked.get_untracked()>{l}</option> }
+                }).collect_view()}
+            </select>
+            <Show when=custom>
+                <div class="coverage-words">
+                    <textarea
+                        rows="3"
+                        aria-label=words_label.clone()
+                        placeholder="For example: only check that it compiles, with cargo build --workspace --locked"
+                        prop:value=move || words.get()
+                        on:input=move |ev| words.set(event_target_value(&ev))
+                    ></textarea>
+                    <div class="row">
+                        <button
+                            class="btn sm primary"
+                            disabled=move || {
+                                pending.get() || words.with(|w| w.trim().is_empty()) || typed() == saved.get()
+                            }
+                            on:click=move |_| { save.dispatch(typed()); }
+                        >
+                            "Save"
+                        </button>
+                        <span class="faint small">
+                            {move || if typed() == saved.get() {
+                                "Saved.".to_string()
+                            } else {
+                                format!("Not saved yet; {} still applies.", saved.with(|s| s.label()))
+                            }}
+                        </span>
+                    </div>
+                </div>
+            </Show>
+            {move || error.get().map(|e| view! { <div class="callout red small" role="alert">{e}</div> })}
+        </div>
     }
 }
 
