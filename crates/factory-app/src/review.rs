@@ -27,6 +27,9 @@
 //! false attribution the merge base is here to prevent. See the reasoning on
 //! that function.
 //!
+//! Work that contains upstream commits local `main` lacks is measured from the
+//! newest of those instead ([`crate::worktree::absorbed_upstream`]).
+//!
 //! # What counts as changed
 //!
 //! Committed work, uncommitted work and files never added to the repository at
@@ -571,10 +574,28 @@ async fn default_branch(root: &Path, workspace: &Workspace) -> Option<Against> {
 
         // The point the histories parted. Unrelated histories have no merge
         // base at all, and there the ref itself is the honest comparison.
-        let commit = match git(root, &["merge-base", &resolved, "HEAD"]).await {
+        let mut commit = match git(root, &["merge-base", &resolved, "HEAD"]).await {
             Ok(base) if !base.trim().is_empty() => base.trim().to_string(),
             _ => resolved,
         };
+
+        // Upstream commits the work contains and the local branch lacks are not
+        // the plan's either. Measuring from the newest of them leaves them out,
+        // unless the work also holds local commits that one does not.
+        let mut note = None;
+        if workspace.mode.pull_request().is_none() && workspace.mode.fixing().is_none() {
+            let upstream = crate::worktree::absorbed_upstream(root, workspace, &name, "HEAD").await;
+            if let Some(upstream) = upstream {
+                if is_ancestor(root, &commit, &upstream).await {
+                    commit = upstream;
+                } else {
+                    note = Some(format!(
+                        "This work also contains commits from the upstream of {name} that \
+                         {name} does not have yet, so their changes are included here."
+                    ));
+                }
+            }
+        }
 
         // A fix is measured from a commit, and a bare forty-character sha is
         // not a name anyone reads; the pull request's number is.
@@ -585,7 +606,7 @@ async fn default_branch(root: &Path, workspace: &Workspace) -> Option<Against> {
         return Some(Against {
             commit,
             label,
-            note: None,
+            note,
         });
     }
 

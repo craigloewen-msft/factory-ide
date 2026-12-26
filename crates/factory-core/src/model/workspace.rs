@@ -9,7 +9,8 @@ use serde::{Deserialize, Serialize};
 /// survey wants the folder as it stands, a change wants somewhere of its own.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum WorkspaceMode {
-    /// A throwaway worktree cut from the city's current HEAD.
+    /// A throwaway worktree cut from the city's current HEAD, or from its
+    /// upstream when HEAD is only behind it.
     Fresh,
     /// A named branch, checked out into its own worktree.
     Branch(String),
@@ -287,6 +288,66 @@ pub struct Workspace {
     /// product exists to prevent, committed by the product itself.
     #[serde(default)]
     pub base: Option<String>,
+    /// How `base` compared with its upstream when a fresh branch was cut.
+    /// `None` when it has no upstream, and for every other mode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream: Option<UpstreamStart>,
+}
+
+/// What a fresh branch found upstream of the branch it was cut from.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpstreamStart {
+    /// The upstream's name, e.g. `origin/main`.
+    pub name: String,
+    /// The upstream commit the branch was cut from. `None` when it was cut from
+    /// the local branch.
+    pub started_from: Option<String>,
+    /// Commits the local branch had that its upstream did not.
+    pub ahead: u64,
+    /// Commits the upstream had that the local branch did not.
+    pub behind: u64,
+    /// Why the upstream could not be fetched, in git's words. The counts are
+    /// then against whatever was last fetched.
+    pub fetch_error: Option<String>,
+}
+
+impl UpstreamStart {
+    /// What to say about it, to the user and to the model. `None` when the
+    /// upstream was read and had nothing new.
+    pub fn tell(&self, base: &str) -> Option<String> {
+        let name = &self.name;
+        let commits = |n: u64| match n {
+            1 => "1 commit".to_string(),
+            n => format!("{n} commits"),
+        };
+        let behind = commits(self.behind);
+        let mut said = Vec::new();
+        if let Some(why) = &self.fetch_error {
+            said.push(format!(
+                "{name} could not be fetched, so this goes by what was last fetched and newer \
+                 commits may be missing. Git said: {}.",
+                why.trim_end_matches('.')
+            ));
+        }
+        if let Some(commit) = &self.started_from {
+            let short = commit.get(..7).unwrap_or(commit);
+            said.push(format!(
+                "Started from {name} at {short}, because local {base} was {behind} behind it. \
+                 Local {base} was not moved; landing this work brings {} into it.",
+                if self.behind == 1 {
+                    "that commit"
+                } else {
+                    "those commits"
+                }
+            ));
+        } else if self.behind > 0 {
+            said.push(format!(
+                "Started from local {base}, which was {behind} behind {name} and had {} of its own.",
+                commits(self.ahead)
+            ));
+        }
+        (!said.is_empty()).then(|| said.join(" "))
+    }
 }
 
 impl Workspace {
@@ -298,6 +359,7 @@ impl Workspace {
             branch: None,
             id: None,
             base: None,
+            upstream: None,
         }
     }
 
@@ -305,5 +367,63 @@ impl Workspace {
     /// with a plan working elsewhere in the same repository.
     pub fn is_isolated(&self) -> bool {
         self.id.is_some()
+    }
+
+    /// Where a fresh branch was started from, when that is worth saying: see
+    /// [`UpstreamStart::tell`].
+    pub fn started(&self) -> Option<String> {
+        self.upstream.as_ref()?.tell(self.base.as_deref()?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn start(ahead: u64, behind: u64) -> UpstreamStart {
+        UpstreamStart {
+            name: "origin/main".into(),
+            started_from: (ahead == 0 && behind > 0).then(|| "83fa548aaaa".into()),
+            ahead,
+            behind,
+            fetch_error: None,
+        }
+    }
+
+    #[test]
+    fn an_upstream_is_mentioned_only_when_it_matters() {
+        assert_eq!(start(0, 0).tell("main"), None);
+        assert_eq!(start(3, 0).tell("main"), None);
+
+        let behind = start(0, 2).tell("main").unwrap();
+        assert!(
+            behind.contains("origin/main at 83fa548") && behind.contains("2 commits behind"),
+            "{behind}"
+        );
+        let diverged = start(1, 2).tell("main").unwrap();
+        assert!(
+            diverged.contains("local main, which was 2 commits behind origin/main")
+                && diverged.contains("1 commit of its own"),
+            "{diverged}"
+        );
+        let offline = UpstreamStart {
+            fetch_error: Some("fatal: no route to host.".into()),
+            ..start(0, 0)
+        };
+        let offline = offline.tell("main").unwrap();
+        assert!(
+            offline.ends_with("Git said: fatal: no route to host."),
+            "{offline}"
+        );
+    }
+
+    #[test]
+    fn a_workspace_recorded_before_upstreams_still_loads() {
+        let old = r#"{"mode":"Fresh","path":"/p","branch":"b","id":"i","base":"main"}"#;
+        let workspace: Workspace = serde_json::from_str(old).unwrap();
+        assert_eq!(workspace.upstream, None);
+        assert!(!serde_json::to_string(&workspace)
+            .unwrap()
+            .contains("upstream"));
     }
 }

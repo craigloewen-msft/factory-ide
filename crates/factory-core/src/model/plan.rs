@@ -1931,6 +1931,7 @@ mod pull_request_review_tests {
             branch: Some("kingdom/pr-42-review".into()),
             id: Some("abc".into()),
             base: Some("main".into()),
+            upstream: None,
         };
         Plan::opened_for_review(
             PlanId::new("plan-7"),

@@ -147,7 +147,13 @@ pub(crate) fn open_plan(
                     pr.head
                 )
             }
-            (Some(branch), None) => format!("Working in {} on {branch}.", workspace.path),
+            (Some(branch), None) => {
+                let mut said = format!("Working in {} on {branch}.", workspace.path);
+                if let Some(start) = workspace.started() {
+                    said.push_str(&format!(" {start}"));
+                }
+                said
+            }
             (None, _) => format!("Working directly in {}, with no isolation.", workspace.path),
         },
     );

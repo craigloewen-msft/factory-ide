@@ -163,7 +163,9 @@ crates/
     worktree.rs     Preparing and disposing of a plan's workspace. A plan
                     lands as ONE commit named for the plan, squashed and
                     rebased in its own worktree, then fast-forwarded into the
-                    user's branch -- no merge commit, nothing naming the factory.
+                    user's branch -- nothing naming the factory, and no merge
+                    commit unless that branch and its upstream have parted
+                    (see "Where new work starts").
                     A fix plan pushes that commit to its pull request  (ssr)
     llm/            Drafting plans with a model              (ssr)
                     mod.rs (Model/Provider traits, Brief, Reply/Answer),
@@ -907,6 +909,22 @@ that is what lets the server come up on the floor instead of the folder picker.
 The rest followed it: a plan record is Kingdom's bookkeeping, not the user's
 repository's, and `realms/` used to default to a *relative* path, so which
 proving grounds existed depended on where the server was launched from.
+
+**Where new work starts.** A fresh branch is cut after fetching the upstream of
+the branch the project has checked out (30 seconds at most, never prompting).
+If the local branch is only behind, the work starts from the upstream commit;
+if it has commits of its own, from the local branch. A failed fetch is not a
+refusal: the last fetched state is used. `Workspace::upstream` records which it
+was, and the log and the agent's prompt both say so. Starting work never moves
+the user's branch or checkout.
+
+Such work contains commits the local branch lacks, so landing, archiving, the
+changes drawer and the guards all measure from the newest of them
+(`worktree::absorbed_upstream`); measured from the local branch, upstream's
+commits would be squashed into the plan's own. Landing then fast-forwards the
+local branch over upstream's commits to the plan's one commit. If the local
+branch has meanwhile gained commits of its own, that one commit has two parents,
+the local branch and the upstream commit (`worktree::join`).
 
 **Rust build output stays in the project.** Each plan builds in a target
 directory of its own, `<city>/target/plans/<id>`, which goes when the plan ends.

@@ -436,10 +436,15 @@ fn workspace_block(
                 pr.head,
             );
         }
-        (Some(branch), true) => out.push_str(&format!(
-            "This is an isolated worktree on branch {branch}. It is yours: the user's own \
-             checkout is elsewhere and is not affected by what you do here."
-        )),
+        (Some(branch), true) => {
+            out.push_str(&format!(
+                "This is an isolated worktree on branch {branch}. It is yours: the user's own \
+                 checkout is elsewhere and is not affected by what you do here."
+            ));
+            if let Some(start) = workspace.started() {
+                out.push_str(&format!(" {start}"));
+            }
+        }
         _ => out.push_str(
             "This is the project directory itself, with no isolation. Anything you change \
              here changes the user's own checkout.",
@@ -1411,6 +1416,31 @@ mod tests {
                  it -- that gap is what buys a `cd` on every command: {block}"
             );
         }
+    }
+
+    /// Log notes are not shown to the model, so this is where it learns that its
+    /// branch is behind, or that it could not be checked.
+    #[test]
+    fn the_workspace_block_says_where_a_fresh_branch_started() {
+        let mut workspace = factory_core::Workspace {
+            branch: Some("kingdom/a-plan".to_string()),
+            id: Some("abc".to_string()),
+            base: Some("main".to_string()),
+            upstream: Some(factory_core::UpstreamStart {
+                name: "origin/main".into(),
+                started_from: None,
+                ahead: 1,
+                behind: 2,
+                fetch_error: None,
+            }),
+            ..factory_core::Workspace::in_place("/dev/city/.kingdom/abc")
+        };
+        let block = workspace_block(&workspace, factory_core::Isolation::Shared, &[]);
+        assert!(block.contains("2 commits behind origin/main"), "{block}");
+
+        workspace.upstream = None;
+        let block = workspace_block(&workspace, factory_core::Isolation::Shared, &[]);
+        assert!(!block.contains("origin/main"), "{block}");
     }
 
     /// A sealed plan is told its filesystem is not the user's.

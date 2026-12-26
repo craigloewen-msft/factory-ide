@@ -10,8 +10,11 @@
 //! from. Until then it persists under `.kingdom/`, because guessing at that
 //! would throw away real work. [`merge`] and [`archive`] are the two answers.
 
-use factory_core::{Outcome, Workspace, WorkspaceMode};
+use factory_core::{Outcome, UpstreamStart, Workspace, WorkspaceMode};
+use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 pub use native_ops::WORKTREE_DIR;
 
@@ -100,10 +103,20 @@ pub async fn prepare(
     let dir: PathBuf = city_root.join(WORKTREE_DIR).join(&id);
     let dir_arg = dir.to_string_lossy().to_string();
 
+    let mut upstream = None;
     let branch = match mode {
         // A fresh worktree gets a branch of its own, so committing in it cannot
         // move a branch the user is using elsewhere.
-        WorkspaceMode::Fresh => fresh_branch(city_root, slug, &id, &dir_arg).await?,
+        WorkspaceMode::Fresh => {
+            if let Some(base) = &base {
+                upstream = compare_with_upstream(city_root, base, FETCH_PATIENCE).await;
+            }
+            let from = upstream
+                .as_ref()
+                .and_then(|u| u.started_from.as_deref())
+                .unwrap_or("HEAD");
+            fresh_branch_at(city_root, slug, &id, &dir_arg, from).await?
+        }
         // An existing branch is checked out as-is. git refuses if it is already
         // checked out in another worktree, and that refusal is the right answer:
         // two agents on one branch is the collision this feature exists to stop.
@@ -150,6 +163,7 @@ pub async fn prepare(
                 branch: Some(branch),
                 id: Some(id),
                 base: Some(base),
+                upstream: None,
             });
         }
         WorkspaceMode::InPlace => unreachable!("handled above"),
@@ -162,7 +176,151 @@ pub async fn prepare(
         branch: Some(branch),
         id: Some(id),
         base,
+        upstream,
     })
+}
+
+/// How long new work waits to hear from its base's upstream.
+const FETCH_PATIENCE: Duration = Duration::from_secs(30);
+
+/// Held while a repository is being fetched into. Git does not wait its turn:
+/// of several fetches of one branch at once, most fail to update the ref.
+fn fetch_turn(repo: &Path) -> Arc<tokio::sync::Mutex<()>> {
+    static ALL: Mutex<BTreeMap<PathBuf, Arc<tokio::sync::Mutex<()>>>> = Mutex::new(BTreeMap::new());
+    let mut all = ALL.lock().unwrap_or_else(|e| e.into_inner());
+    all.retain(|_, turn| Arc::strong_count(turn) > 1);
+    all.entry(repo.to_path_buf()).or_default().clone()
+}
+
+/// Fetches the upstream of the local branch `base` and compares the two.
+///
+/// New work starts from the upstream only when `base` has nothing of its own:
+/// otherwise the user's commits are what he expects it to build on. `base` and
+/// the checkout are never moved. A fetch that fails, or takes longer than
+/// `patience`, is recorded and the comparison goes by what was last fetched.
+async fn compare_with_upstream(
+    city_root: &Path,
+    base: &str,
+    patience: Duration,
+) -> Option<UpstreamStart> {
+    let local = format!("refs/heads/{base}");
+    let format =
+        "--format=%(upstream:remotename)%09%(upstream:remoteref)%09%(upstream)%09%(upstream:short)";
+    let found = git(city_root, &["for-each-ref", format, &local])
+        .await
+        .ok()?;
+    let mut fields = found.trim().split('\t');
+    let (remote, branch, tracking, name) = (
+        fields.next()?,
+        fields.next()?,
+        fields.next()?,
+        fields.next()?,
+    );
+    // `.` is git's name for "this repository": there is nothing to fetch.
+    if remote.is_empty() || remote == "." {
+        return None;
+    }
+
+    let fetch_error = fetch_quietly(city_root, remote, branch, patience)
+        .await
+        .err();
+    let mut start = UpstreamStart {
+        name: name.to_string(),
+        started_from: None,
+        ahead: 0,
+        behind: 0,
+        fetch_error,
+    };
+    // A commit rather than the ref: a branch cut from the ref would track it,
+    // and the ref can move between the count and the cut.
+    let tip = git(city_root, &["rev-parse", "--verify", "--quiet", tracking]).await;
+    let Ok(tip) = tip.map(|t| t.trim().to_string()) else {
+        return start.fetch_error.is_some().then_some(start);
+    };
+    let range = format!("{local}...{tip}");
+    let counts = git(city_root, &["rev-list", "--left-right", "--count", &range])
+        .await
+        .ok()?;
+    let mut counts = counts.split_whitespace().map(|n| n.parse::<u64>().ok());
+    (start.ahead, start.behind) = (counts.next()??, counts.next()??);
+    if start.ahead == 0 && start.behind > 0 {
+        start.started_from = Some(tip);
+    }
+    Some(start)
+}
+
+/// Fetches one branch, never prompting, within `patience`, which includes
+/// waiting for another fetch to finish. `Err` is why not, in one line.
+async fn fetch_quietly(
+    repo: &Path,
+    remote: &str,
+    branch: &str,
+    patience: Duration,
+) -> Result<(), String> {
+    let late = || {
+        format!(
+            "no answer from {remote} within {} seconds",
+            patience.as_secs()
+        )
+    };
+    let fetch = async {
+        let _turn = fetch_turn(repo).lock_owned().await;
+        let args = ["fetch", "--no-tags", remote, branch];
+        crate::disk::git_with(repo, &args, &NEVER_ASK, Some(patience)).await
+    };
+    let output = match tokio::time::timeout(patience, fetch).await {
+        Err(_) => return Err(late()),
+        Ok(Err(e)) if e.kind() == std::io::ErrorKind::TimedOut => return Err(late()),
+        Ok(Err(e)) => return Err(format!("git could not be run: {e}")),
+        Ok(Ok(output)) => output,
+    };
+    if output.success {
+        return Ok(());
+    }
+    let said = String::from_utf8_lossy(&output.stderr);
+    let lines = || said.lines().map(str::trim).filter(|l| !l.is_empty());
+    Err(lines()
+        .find(|l| l.starts_with("fatal:") || l.starts_with("error:"))
+        .or_else(|| lines().next())
+        .unwrap_or("the fetch failed")
+        .to_string())
+}
+
+/// The newest commit of `base`'s upstream that `work` contains and local
+/// `base` does not. Work started from the upstream has one, and so has work
+/// that merged it in. What such work did is measured from there: from `base`,
+/// upstream's own commits would count as the work's.
+pub(crate) async fn absorbed_upstream(
+    repo: &Path,
+    workspace: &Workspace,
+    base: &str,
+    work: &str,
+) -> Option<String> {
+    let shared = git(repo, &["merge-base", work, &format!("{base}@{{upstream}}")])
+        .await
+        .ok()
+        .map(|c| c.trim().to_string());
+    // Where it was cut from still counts after the upstream is rewritten.
+    let cut_from = workspace
+        .upstream
+        .as_ref()
+        .filter(|_| workspace.base.as_deref() == Some(base))
+        .and_then(|u| u.started_from.clone());
+
+    let mut newest: Option<String> = None;
+    for commit in [cut_from, shared].into_iter().flatten() {
+        if is_ancestor(repo, &commit, base).await || !is_ancestor(repo, &commit, work).await {
+            continue;
+        }
+        let newer = match &newest {
+            Some(known) => is_ancestor(repo, known, &commit).await,
+            None => true,
+        };
+        if newer {
+            newest = Some(commit);
+        }
+    }
+    newest
 }
 
 /// The build directory assigned to a plan, if its stored id is a single path
@@ -302,7 +460,7 @@ fn remove_plan_target_sync(path: PathBuf) -> std::io::Result<()> {
 /// prompt can never be refused merely for resembling an earlier one.
 const MAX_ATTEMPTS: u32 = 20;
 
-/// Cuts a fresh worktree on a branch named after the plan.
+/// Cuts a fresh worktree at `from`, on a branch named after the plan.
 ///
 /// Names collide routinely -- "fix the tests" twice in one afternoon is the
 /// ordinary case, not the exotic one -- so a taken name is walked past rather
@@ -310,16 +468,6 @@ const MAX_ATTEMPTS: u32 = 20;
 /// far better outcome than a refused prompt, and it is also what happens for a
 /// prompt with no ASCII in it at all, where every plan would otherwise be
 /// fighting over `kingdom/plan`.
-async fn fresh_branch(
-    city_root: &Path,
-    slug: &str,
-    id: &str,
-    dir_arg: &str,
-) -> Result<String, WorktreeError> {
-    fresh_branch_at(city_root, slug, id, dir_arg, "HEAD").await
-}
-
-/// [`fresh_branch`], cut from any commit rather than only `HEAD`.
 async fn fresh_branch_at(
     city_root: &Path,
     slug: &str,
@@ -465,7 +613,8 @@ pub enum Finish {
 ///
 /// `message` is the one commit the work lands as -- the plan's title. It is the
 /// user's commit in the user's history, so it reads like one he wrote: no
-/// merge commit, no branch name and nothing saying which tool made it.
+/// branch name, nothing saying which tool made it, and no merge commit unless
+/// the base and its upstream have parted (see [`join`]).
 ///
 /// Every failure stops the whole thing and leaves the city exactly as it was:
 /// the work is squashed and rebased inside the plan's own worktree, and the
@@ -587,7 +736,15 @@ pub async fn ready_to_land(
     }
 
     let worktree = checked_worktree(workspace).await?;
-    match squash_onto(worktree, base, message).await? {
+    let squashed = match absorbed_upstream(worktree, workspace, base, "HEAD").await {
+        // `base` is only behind, so it moves forward over upstream's commits.
+        Some(upstream) if is_ancestor(worktree, base, &upstream).await => {
+            squash_onto(worktree, &upstream, message).await?
+        }
+        Some(upstream) => join(worktree, base, &upstream, message).await?,
+        None => squash_onto(worktree, base, message).await?,
+    };
+    match squashed {
         Squash::Diverged(why) => Ok(Ready::Diverged(why)),
         Squash::Ready { rebased } => Ok(Ready::Land {
             rebased,
@@ -633,8 +790,8 @@ pub async fn land(
         )));
     }
 
-    // Only ever a fast-forward: the plan's branch is now one commit on top of
-    // `base`. `--autostash` sets the user's own uncommitted edits aside and
+    // Only ever a fast-forward: `ready_to_land` put the plan's one commit on
+    // top of `base`. `--autostash` sets the user's own uncommitted edits aside and
     // puts them back, so an edit elsewhere in a file the plan touched does not
     // stop the landing. If they truly collide, git refuses (or keeps them in
     // the stash) and that is a plain refusal in git's words.
@@ -740,26 +897,72 @@ async fn squash_onto(
     }
 
     if let Err(e) = git(worktree, &["rebase", "--quiet", upstream]).await {
-        let conflicts = git(worktree, &["diff", "--name-only", "--diff-filter=U"])
-            .await
-            .unwrap_or_default();
-        let _ = git(worktree, &["rebase", "--abort"]).await;
-
-        let mut refusal = e.to_string();
-        let paths: Vec<&str> = conflicts
-            .lines()
-            .map(str::trim)
-            .filter(|l| !l.is_empty())
-            .collect();
-        if !paths.is_empty() {
-            refusal.push_str("\n\nConflicting files:\n");
-            for path in paths {
-                refusal.push_str(&format!("  {path}\n"));
-            }
-        }
-        return Ok(Squash::Diverged(refusal));
+        return Ok(conflicted(worktree, "rebase", e).await);
     }
     Ok(Squash::Ready { rebased: true })
+}
+
+/// Makes a plan's work one commit on both `base` and `upstream`, each of which
+/// has commits the other lacks, where the work already contains `upstream`.
+///
+/// The one landing that is a merge commit. On `base` alone, a single commit
+/// would claim upstream's changes as the plan's and leave `base` still behind
+/// the commits they came from.
+async fn join(
+    worktree: &Path,
+    base: &str,
+    upstream: &str,
+    message: &str,
+) -> Result<Squash, WorktreeError> {
+    commit_pending(worktree, message).await?;
+    // One commit throughout. If `base` moved after the merge, naming it as a
+    // parent would claim changes this tree lacks, and so undo them.
+    let base = git(worktree, &["rev-parse", "--verify", base]).await?;
+    let base = base.trim();
+    let moved = !is_ancestor(worktree, base, "HEAD").await;
+    if moved {
+        if let Err(e) = git(worktree, &["merge", "--no-edit", "--quiet", base]).await {
+            return Ok(conflicted(worktree, "merge", e).await);
+        }
+    }
+    let args = [
+        "commit-tree",
+        "HEAD^{tree}",
+        "-p",
+        base,
+        "-p",
+        upstream,
+        "-m",
+        message,
+    ];
+    let joined = git(worktree, &args).await?;
+    git(worktree, &["reset", "--soft", joined.trim()]).await?;
+    // `commit-tree` neither signs nor runs the project's hooks; every other
+    // landing does.
+    git(worktree, &["commit", "--amend", "--quiet", "-m", message]).await?;
+    Ok(Squash::Ready { rebased: moved })
+}
+
+/// Abandons a `rebase` or `merge` that failed with `e`, naming what conflicted.
+async fn conflicted(worktree: &Path, doing: &str, e: WorktreeError) -> Squash {
+    let conflicts = git(worktree, &["diff", "--name-only", "--diff-filter=U"])
+        .await
+        .unwrap_or_default();
+    let _ = git(worktree, &[doing, "--abort"]).await;
+
+    let mut refusal = e.to_string();
+    let paths: Vec<&str> = conflicts
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    if !paths.is_empty() {
+        refusal.push_str("\n\nConflicting files:\n");
+        for path in paths {
+            refusal.push_str(&format!("  {path}\n"));
+        }
+    }
+    Squash::Diverged(refusal)
 }
 
 /// Brings a fix up to date with its pull request before it is pushed.
@@ -792,23 +995,7 @@ async fn onto_pull_request(
         return Ok(Squash::Ready { rebased: false });
     }
     if let Err(e) = git(worktree, &["merge", "--no-edit", "--quiet", upstream]).await {
-        let conflicts = git(worktree, &["diff", "--name-only", "--diff-filter=U"])
-            .await
-            .unwrap_or_default();
-        let _ = git(worktree, &["merge", "--abort"]).await;
-        let mut refusal = e.to_string();
-        let paths: Vec<&str> = conflicts
-            .lines()
-            .map(str::trim)
-            .filter(|l| !l.is_empty())
-            .collect();
-        if !paths.is_empty() {
-            refusal.push_str("\n\nConflicting files:\n");
-            for path in paths {
-                refusal.push_str(&format!("  {path}\n"));
-            }
-        }
-        return Ok(Squash::Diverged(refusal));
+        return Ok(conflicted(worktree, "merge", e).await);
     }
     Ok(Squash::Ready { rebased: true })
 }
@@ -821,7 +1008,7 @@ async fn is_ancestor(repo: &Path, ancestor: &str, of: &str) -> bool {
 }
 
 /// How long a push may take before the user is told GitHub did not answer.
-const PUSH_PATIENCE: std::time::Duration = std::time::Duration::from_secs(120);
+const PUSH_PATIENCE: Duration = Duration::from_secs(120);
 
 /// Commits a fix plan's work and pushes it to its pull request's branch.
 ///
@@ -1138,7 +1325,9 @@ async fn rebase_one(city_root: &Path, commit: &str, onto: &str) -> Result<String
     )
     .await
     .map_err(|e| e.to_string())?;
-    let picked = git(&tree, &["cherry-pick", "--allow-empty", commit]).await;
+    // Against its first parent, the project's own branch, when it has two (see
+    // `join`): what came from upstream is in origin already.
+    let picked = git(&tree, &["cherry-pick", "--allow-empty", "-m", "1", commit]).await;
     let head = match picked {
         Ok(_) => git(&tree, &["rev-parse", "HEAD"])
             .await
@@ -1149,14 +1338,16 @@ async fn rebase_one(city_root: &Path, commit: &str, onto: &str) -> Result<String
     head.map(|h| h.trim().to_string())
 }
 
+/// There is no terminal to type a password into. Without this a missing
+/// credential hangs until the timeout instead of saying so.
+const NEVER_ASK: [(&str, &str); 2] = [("GIT_TERMINAL_PROMPT", "0"), ("GCM_INTERACTIVE", "never")];
+
 /// Runs `git push`, never prompting, within [`PUSH_PATIENCE`]. `Err` carries
 /// what git said.
 async fn push(worktree: &Path, target: &str, refspec: &str) -> Result<(), String> {
     let args = ["push", "--porcelain", target, refspec];
-    // There is no terminal to type a password into. Without this a missing
-    // credential hangs until the timeout instead of saying so.
-    let quiet = [("GIT_TERMINAL_PROMPT", "0"), ("GCM_INTERACTIVE", "never")];
-    let output = match crate::disk::git_with(worktree, &args, &quiet, Some(PUSH_PATIENCE)).await {
+    let output = match crate::disk::git_with(worktree, &args, &NEVER_ASK, Some(PUSH_PATIENCE)).await
+    {
         Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
             return Err(format!(
                 "GitHub did not answer within {} seconds.",
@@ -1261,17 +1452,28 @@ pub async fn archive(
     // The branch `base` names will have moved by the time anyone restores, so
     // the sha is recorded now -- it is what the patch was cut from, and what a
     // `git am` would have to sit on top of.
-    let base_commit = git(city_root, &["rev-parse", base])
+    let mut base_commit = git(city_root, &["rev-parse", base])
         .await
         .map(|s| s.trim().to_string())
         .unwrap_or_default();
+    let upstream = absorbed_upstream(city_root, workspace, base, branch).await;
+    if let Some(upstream) = &upstream {
+        if is_ancestor(city_root, base, upstream).await
+            || !is_ancestor(city_root, base, branch).await
+        {
+            base_commit = upstream.clone();
+        }
+    }
 
     // `format-patch` rather than `diff`: it keeps each commit's message and
     // author and replays with `git am`. That is the difference between
     // recovering a change and recovering the work. `--binary` because without
     // it git writes "Binary files differ", which restores nothing.
     let range = format!("{base}..{branch}");
-    let patch = match git(city_root, &["format-patch", "--binary", "--stdout", &range]).await {
+    let mut args = vec!["format-patch", "--binary", "--stdout", &range];
+    let not_ours = upstream.map(|u| format!("^{u}"));
+    args.extend(not_ours.as_deref());
+    let patch = match git(city_root, &args).await {
         Ok(body) if !body.trim().is_empty() => {
             let written = patch_path
                 .parent()
@@ -1577,6 +1779,10 @@ pub async fn catch_up_after_merge(city_root: &Path, remote: &str, base: &str) ->
 }
 
 async fn git(cwd: &Path, args: &[&str]) -> Result<String, WorktreeError> {
+    let _turn = match args.first() {
+        Some(&"fetch") => Some(fetch_turn(cwd).lock_owned().await),
+        _ => None,
+    };
     let output = crate::disk::git(cwd, args)
         .await
         .map_err(|e| WorktreeError::Spawn(e.to_string()))?;
@@ -1611,6 +1817,333 @@ mod tests {
         git(root, &["add", "."]).await.unwrap();
         git(root, &["commit", "-m", "first"]).await.unwrap();
         dir
+    }
+
+    /// A project whose `main` is two commits behind `origin/main` and has none
+    /// of its own. `fetched` says whether the project has already heard of the
+    /// two. Returns the project, its remote, and upstream's tip.
+    async fn repo_behind_its_upstream(
+        fetched: bool,
+    ) -> (tempfile::TempDir, tempfile::TempDir, String) {
+        let (dir, remote) = (repo().await, tempfile::tempdir().expect("tempdir"));
+        let root = dir.path();
+        let url = remote.path().to_string_lossy().to_string();
+        git(remote.path(), &["init", "--bare", "-b", "main"])
+            .await
+            .unwrap();
+        git(root, &["remote", "add", "origin", &url]).await.unwrap();
+        git(root, &["push", "-u", "origin", "main"]).await.unwrap();
+        let old = head_of(root).await.unwrap();
+
+        for name in ["fix-one", "fix-two"] {
+            std::fs::write(root.join(name), name).unwrap();
+            git(root, &["add", name]).await.unwrap();
+            git(root, &["commit", "-m", name]).await.unwrap();
+        }
+        let upstream = head_of(root).await.unwrap();
+        git(root, &["push", "origin", "main"]).await.unwrap();
+        git(root, &["reset", "--hard", &old]).await.unwrap();
+        if !fetched {
+            git(root, &["update-ref", "refs/remotes/origin/main", &old])
+                .await
+                .unwrap();
+        }
+        (dir, remote, upstream)
+    }
+
+    /// Fresh work starts at upstream's tip, and the user's own checkout, branch
+    /// and unsaved edit stay where they were.
+    async fn assert_fresh_work_starts_from_upstream(fetched: bool) {
+        let (dir, _remote, upstream) = repo_behind_its_upstream(fetched).await;
+        let root = dir.path();
+        let local = head_of(root).await.unwrap();
+        std::fs::write(root.join("README.md"), "the user's unsaved edit").unwrap();
+
+        let workspace = prepare(root, &WorkspaceMode::Fresh, "new-work")
+            .await
+            .unwrap();
+
+        assert_eq!(head_of(root).await.unwrap(), local, "local main moved");
+        assert_eq!(
+            std::fs::read_to_string(root.join("README.md")).unwrap(),
+            "the user's unsaved edit"
+        );
+        assert!(!root.join("fix-one").exists(), "the user's checkout moved");
+        assert_eq!(
+            head_of(Path::new(&workspace.path)).await.unwrap(),
+            upstream,
+            "new work must start from upstream's tip, not the stale local main ({local})"
+        );
+    }
+
+    #[tokio::test]
+    async fn fresh_work_starts_from_an_upstream_already_fetched() {
+        assert_fresh_work_starts_from_upstream(true).await;
+    }
+
+    #[tokio::test]
+    async fn fresh_work_starts_from_an_upstream_not_yet_fetched() {
+        assert_fresh_work_starts_from_upstream(false).await;
+    }
+
+    async fn save(dir: &Path, name: &str, text: &str) -> String {
+        std::fs::write(dir.join(name), text).unwrap();
+        git(dir, &["add", name]).await.unwrap();
+        git(dir, &["commit", "-m", name]).await.unwrap();
+        head_of(dir).await.unwrap()
+    }
+
+    /// The files one commit changed against its first parent.
+    async fn files_in(root: &Path, commit: &str) -> Vec<String> {
+        let range = [&format!("{commit}^1"), commit];
+        let out = git(root, &["diff", "--name-only", range[0], range[1]]).await;
+        out.unwrap().lines().map(str::to_string).collect()
+    }
+
+    async fn parents(root: &Path, commit: &str) -> Vec<String> {
+        let out = git(root, &["rev-parse", &format!("{commit}^@")]).await;
+        out.unwrap().lines().map(str::to_string).collect()
+    }
+
+    async fn drawer(workspace: &Workspace) -> (Vec<String>, Option<String>) {
+        let changes = crate::review::changes(workspace).await;
+        let files = changes.files.into_iter().map(|f| f.path).collect();
+        (files, changes.note)
+    }
+
+    fn landed(finish: Finish) -> String {
+        match finish {
+            Finish::Settled(Outcome::Merged { commit, .. }) => commit,
+            Finish::Refused(why) | Finish::Diverged(why) => panic!("did not land: {why}"),
+            _ => panic!("did not land"),
+        }
+    }
+
+    #[tokio::test]
+    async fn work_from_upstream_does_not_track_it() {
+        let (dir, _remote, upstream) = repo_behind_its_upstream(false).await;
+        let ws = fresh(dir.path()).await;
+        let start = ws.upstream.unwrap();
+        assert_eq!(start.started_from, Some(upstream));
+        assert_eq!((start.ahead, start.behind), (0, 2));
+        assert_eq!(start.fetch_error, None);
+        let tracking = git(Path::new(&ws.path), &["rev-parse", "@{upstream}"]).await;
+        assert!(tracking.is_err(), "a plain push there must not reach main");
+    }
+
+    #[tokio::test]
+    async fn fresh_work_keeps_a_local_branch_with_commits_of_its_own() {
+        // Diverged, then the same project once it is only ahead.
+        let (dir, _remote, upstream) = repo_behind_its_upstream(false).await;
+        let root = dir.path();
+        let own = save(root, "own", "own").await;
+        let ws = fresh(root).await;
+        assert_eq!(head_of(Path::new(&ws.path)).await.unwrap(), own);
+        let start = ws.upstream.unwrap();
+        assert_eq!((start.ahead, start.behind), (1, 2));
+        assert_eq!((start.started_from, start.fetch_error), (None, None));
+
+        git(root, &["reset", "--hard", &upstream]).await.unwrap();
+        let own = save(root, "own", "own").await;
+        let ws = fresh(root).await;
+        assert_eq!(head_of(Path::new(&ws.path)).await.unwrap(), own);
+        assert_eq!(ws.started(), None, "nothing worth saying");
+    }
+
+    #[tokio::test]
+    async fn fresh_work_with_nothing_upstream_starts_from_head() {
+        let dir = repo().await;
+        let root = dir.path();
+        assert_eq!(fresh(root).await.upstream, None);
+
+        let (dir, _remote, _) = repo_behind_its_upstream(true).await;
+        let root = dir.path();
+        git(root, &["checkout", "--detach"]).await.unwrap();
+        let ws = fresh(root).await;
+        assert_eq!((ws.upstream, ws.base), (None, None));
+        assert_eq!(
+            head_of(Path::new(&ws.path)).await.unwrap(),
+            head_of(root).await.unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn fresh_work_goes_by_the_last_fetch_when_upstream_is_unreachable() {
+        for fetched in [true, false] {
+            let (dir, remote, upstream) = repo_behind_its_upstream(fetched).await;
+            let root = dir.path();
+            let local = head_of(root).await.unwrap();
+            drop(remote);
+            let ws = fresh(root).await;
+            let expected = if fetched { upstream } else { local };
+            assert_eq!(head_of(Path::new(&ws.path)).await.unwrap(), expected);
+            let said = ws.started().unwrap();
+            assert!(said.contains("could not be fetched"), "{said}");
+            assert_eq!(said.contains("Started from origin/main"), fetched, "{said}");
+        }
+    }
+
+    /// The limit covers the wait for a turn too, or one stuck fetch would hold
+    /// up every new plan in the project.
+    #[tokio::test]
+    async fn a_fetch_that_never_answers_is_given_up_on() {
+        let (dir, _remote, upstream) = repo_behind_its_upstream(true).await;
+        let root = dir.path();
+        let _stuck = fetch_turn(root).lock_owned().await;
+        let patience = Duration::from_millis(50);
+        let start = compare_with_upstream(root, "main", patience).await.unwrap();
+        assert!(start.fetch_error.unwrap().contains("no answer from origin"));
+        assert_eq!(start.started_from, Some(upstream));
+    }
+
+    #[tokio::test]
+    async fn plans_opened_together_all_start_from_upstream() {
+        let (dir, _remote, upstream) = repo_behind_its_upstream(false).await;
+        let root = dir.path();
+        let all = tokio::join!(
+            fresh(root),
+            fresh(root),
+            fresh(root),
+            fresh(root),
+            fresh(root),
+            fresh(root)
+        );
+        for ws in [all.0, all.1, all.2, all.3, all.4, all.5] {
+            let start = ws.upstream.unwrap();
+            assert_eq!(start.fetch_error, None);
+            assert_eq!(start.started_from.as_ref(), Some(&upstream));
+        }
+    }
+
+    #[tokio::test]
+    async fn work_from_upstream_lands_as_one_commit_on_top_of_it() {
+        let (dir, _remote, upstream) = repo_behind_its_upstream(false).await;
+        let root = dir.path();
+        let ws = fresh(root).await;
+        let tree = Path::new(&ws.path);
+        save(tree, "work-a", "a").await;
+        std::fs::write(tree.join("work-b"), "b").unwrap();
+
+        assert_eq!(
+            drawer(&ws).await,
+            (vec!["work-a".into(), "work-b".into()], None)
+        );
+        let guarded = crate::review::unified(&ws).await.unwrap().unwrap();
+        assert!(guarded.contains("work-a") && !guarded.contains("fix-one"));
+
+        let commit = landed(merge(root, &ws, "The work").await.unwrap());
+        assert_eq!(head_of(root).await.unwrap(), commit);
+        assert_eq!(parents(root, &commit).await, [upstream]);
+        assert_eq!(files_in(root, &commit).await, ["work-a", "work-b"]);
+    }
+
+    /// What an agent does by hand when it finds its branch is behind.
+    #[tokio::test]
+    async fn work_that_merged_upstream_itself_lands_the_same_way() {
+        let (dir, _remote, upstream) = repo_behind_its_upstream(false).await;
+        let root = dir.path();
+        let local = head_of(root).await.unwrap();
+        let mut ws = fresh(root).await;
+        ws.upstream = None;
+        let tree = PathBuf::from(&ws.path);
+        git(&tree, &["reset", "--hard", &local]).await.unwrap();
+        save(&tree, "work", "w").await;
+        git(&tree, &["merge", "--no-edit", "origin/main"])
+            .await
+            .unwrap();
+
+        assert_eq!(drawer(&ws).await, (vec!["work".into()], None));
+        let commit = landed(merge(root, &ws, "The work").await.unwrap());
+        assert_eq!(parents(root, &commit).await, [upstream]);
+        assert_eq!(files_in(root, &commit).await, ["work"]);
+    }
+
+    #[tokio::test]
+    async fn work_from_upstream_joins_a_local_branch_that_has_since_moved() {
+        let (dir, _remote, upstream) = repo_behind_its_upstream(false).await;
+        let root = dir.path();
+        let ws = fresh(root).await;
+        let tree = Path::new(&ws.path);
+        save(tree, "work", "w").await;
+        let own = save(root, "own", "own").await;
+
+        // Prepared twice, as when a check between the two halves fails.
+        let first = ready_to_land(root, &ws, "The work").await.unwrap();
+        assert!(matches!(first, Ready::Land { rebased: true, .. }));
+        let (files, note) = drawer(&ws).await;
+        assert!(files.contains(&"work".to_string()));
+        assert!(note.unwrap().contains("commits from the upstream of main"));
+        let again = ready_to_land(root, &ws, "The work").await.unwrap();
+        assert!(matches!(again, Ready::Land { rebased: false, .. }));
+
+        let commit = landed(merge(root, &ws, "The work").await.unwrap());
+        assert_eq!(parents(root, &commit).await, [own, upstream.clone()]);
+        for name in ["fix-one", "fix-two", "own", "work"] {
+            assert!(root.join(name).exists(), "{name} is missing");
+        }
+        let subject = git(root, &["log", "-1", "--format=%s"]).await.unwrap();
+        assert_eq!(subject.trim(), "The work");
+
+        // An issue's fix travels to origin alone, without the user's commit.
+        let published = publish_commit(root, &commit, "fallback").await.unwrap();
+        let Published::Default { commit, .. } = published else {
+            panic!("a bare remote takes a direct push");
+        };
+        assert_eq!(parents(root, &commit).await, [upstream]);
+        assert_eq!(files_in(root, &commit).await, ["work"]);
+    }
+
+    #[tokio::test]
+    async fn a_join_that_conflicts_goes_back_with_the_work_intact() {
+        let (dir, _remote, upstream) = repo_behind_its_upstream(false).await;
+        let root = dir.path();
+        let ws = fresh(root).await;
+        let tree = Path::new(&ws.path);
+        let work = save(tree, "README.md", "theirs").await;
+        let own = save(root, "README.md", "ours").await;
+
+        let Finish::Diverged(why) = merge(root, &ws, "The work").await.unwrap() else {
+            panic!("a conflict is the agent's to settle");
+        };
+        assert!(why.contains("README.md"), "{why}");
+        assert_eq!(head_of(tree).await.unwrap(), work);
+        assert_eq!(head_of(root).await.unwrap(), own);
+
+        // Settled as Build would, by merging main in.
+        let _ = git(tree, &["merge", "main"]).await;
+        save(tree, "README.md", "both").await;
+        let commit = landed(merge(root, &ws, "The work").await.unwrap());
+        assert_eq!(parents(root, &commit).await, [own, upstream]);
+        assert_eq!(
+            files_in(root, &commit).await,
+            ["README.md", "fix-one", "fix-two"]
+        );
+    }
+
+    #[tokio::test]
+    async fn archiving_work_from_upstream_keeps_only_the_work() {
+        let (dir, _remote, upstream) = repo_behind_its_upstream(false).await;
+        let root = dir.path();
+        let ws = fresh(root).await;
+        save(Path::new(&ws.path), "work", "w").await;
+        let file = root.join("saved.patch");
+        let Finish::Settled(Outcome::Archived {
+            base_commit,
+            patch: Some(_),
+            ..
+        }) = archive(root, &ws, &file, "The work").await.unwrap()
+        else {
+            panic!("expected a patch");
+        };
+        assert_eq!(base_commit, upstream);
+        let patch = std::fs::read_to_string(&file).unwrap();
+        assert!(
+            patch.contains("work") && !patch.contains("fix-one"),
+            "{patch}"
+        );
+        git(root, &["reset", "--hard", &base_commit]).await.unwrap();
+        git(root, &["am", "saved.patch"]).await.unwrap();
+        assert!(root.join("work").exists());
     }
 
     #[tokio::test]

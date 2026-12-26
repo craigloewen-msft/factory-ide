@@ -458,6 +458,7 @@ mod tests {
             branch: Some("kingdom/done".into()),
             id: Some("abc".into()),
             base: Some("main".into()),
+            upstream: None,
         };
         assert!(isolated.is_isolated());
         discard_draft(&isolated);
