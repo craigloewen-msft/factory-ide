@@ -212,9 +212,35 @@ async fn a_new_plan_on_windows_reuses_the_last_ones_dependencies() {
     .unwrap();
     assert!(git_exe(dep, &["add", "."]).0);
     assert!(git_exe(dep, &["commit", "-q", "-m", "lists"]).0);
-    let url = windows_path(dep).replace('\\', "/");
+    // Its build script puts a library beside the packages, and leaves a file it
+    // does not include, which alone would have it built again.
+    let loads = windows_repo();
+    let dep = loads.path();
+    std::fs::write(dep.join("Cargo.toml"), named.replace("lists", "loads")).unwrap();
+    std::fs::write(
+        dep.join("src/lib.rs"),
+        "include!(concat!(env!(\"OUT_DIR\"), \"/made.rs\"));",
+    )
+    .unwrap();
+    std::fs::write(
+        dep.join("build.rs"),
+        "fn main() { let out = std::path::PathBuf::from(std::env::var_os(\"OUT_DIR\").unwrap()); \
+         std::fs::write(out.join(\"made.rs\"), \"pub fn made() {}\").unwrap(); \
+         std::fs::write(out.join(\"left\"), \"x\").unwrap(); \
+         let build = out.ancestors().find(|dir| dir.ends_with(\"build\")).unwrap(); \
+         std::fs::write(build.join(\"loaded.dll\"), \"x\").unwrap(); }",
+    )
+    .unwrap();
+    assert!(git_exe(dep, &["add", "."]).0);
+    assert!(git_exe(dep, &["commit", "-q", "-m", "loads"]).0);
+    let url = |repo: &Path| windows_path(repo).replace('\\', "/");
     let manifest = manifest
-        + &format!("[dependencies]\r\nanyhow = \"1\"\r\nlists = {{ git = \"file:///{url}\" }}\r\n");
+        + &format!(
+            "[dependencies]\r\nanyhow = \"1\"\r\nlists = {{ git = \"file:///{}\" }}\r\n\
+             loads = {{ git = \"file:///{}\" }}\r\n",
+            url(lists.path()),
+            url(loads.path())
+        );
     std::fs::write(root.join("Cargo.toml"), manifest).unwrap();
     std::fs::write(
         root.join("build.rs"),
@@ -247,8 +273,11 @@ async fn a_new_plan_on_windows_reuses_the_last_ones_dependencies() {
     drop(main);
     let said = run(&second).await;
     assert!(!said.contains("Compiling anyhow"), "{said}");
+    assert!(!said.contains("Compiling loads"), "{said}");
     assert!(said.contains("Compiling lists"), "{said}");
     assert!(said.contains("the second"), "{said}");
+    let target = crate::tools::plan_cargo_target(Path::new(&second.path)).unwrap();
+    assert!(target.join("debug/build/loaded.dll").is_file());
 }
 
 /// WSL git saw 30 modified files in guitar-practice-tool where Windows git

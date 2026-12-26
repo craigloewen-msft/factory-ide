@@ -128,6 +128,17 @@ pub struct Failure {
     pub detail: String,
 }
 
+impl Failure {
+    /// For an operation that succeeds when there is nothing to do, so whatever
+    /// it did not find is not a sign of that.
+    fn present(e: io::Error) -> Self {
+        Self {
+            missing: false,
+            detail: e.to_string(),
+        }
+    }
+}
+
 impl From<io::Error> for Failure {
     fn from(e: io::Error) -> Self {
         Self {
@@ -199,11 +210,11 @@ pub fn handle(op: Op) -> Result<Reply, Failure> {
             Reply::Done
         }
         Op::KeepDependencies { from, to, lockfile } => {
-            crate::seed::keep(&from, &to, &lockfile)?;
+            crate::seed::keep(&from, &to, &lockfile).map_err(Failure::present)?;
             Reply::Done
         }
         Op::CopyDependencies { from, to } => {
-            crate::seed::copy(&from, &to)?;
+            crate::seed::copy(&from, &to).map_err(Failure::present)?;
             Reply::Done
         }
         Op::Canonical(path) => Reply::Path(std::fs::canonicalize(path)?),
@@ -320,5 +331,32 @@ mod tests {
         assert_eq!(found.len(), 1, "{found:?}");
         assert_eq!(found[0].0, rest[1]);
         assert!(found[0].1.is_dir);
+    }
+
+    /// `missing` would say there was nothing to keep, and there was.
+    #[test]
+    fn dependencies_that_could_not_be_kept_are_not_called_missing() {
+        for wrong in ["Cargo.lock", "seed"] {
+            let dir = tempfile::tempdir().unwrap();
+            let at = |path: &str| dir.path().join(path);
+            let unit = at("one/debug/build/md-5-0123456789abcdef");
+            std::fs::create_dir_all(&unit).unwrap();
+            std::fs::write(unit.join("output"), "built").unwrap();
+            std::fs::write(at("one/debug/.cargo-lock"), "").unwrap();
+            if wrong == "seed" {
+                let lockfile = "[[package]]\nname = \"md-5\"\nsource = \"git+x\"\n";
+                std::fs::write(at("Cargo.lock"), lockfile).unwrap();
+                std::fs::write(at("seed"), "a file, not a folder").unwrap();
+            }
+
+            let failed = handle(Op::KeepDependencies {
+                from: at("one"),
+                to: at("seed"),
+                lockfile: at("Cargo.lock"),
+            })
+            .unwrap_err();
+            assert!(!failed.missing, "{wrong}: {failed:?}");
+            assert!(failed.detail.contains(wrong), "{wrong}: {failed:?}");
+        }
     }
 }

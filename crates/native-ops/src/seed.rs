@@ -30,12 +30,13 @@ const COPIERS: usize = 8;
 /// Moves the third-party crates in the target directory `from` to `to`,
 /// replacing what is there unless that holds more. `lockfile` is the
 /// `Cargo.lock` that `from` was built with. `from` needs a name found nowhere
-/// else, such as a plan's id: a package that mentions it is left behind.
+/// else, such as a plan's id: a package that mentions it is left behind. If it
+/// fails, both are as they were.
 pub fn keep(from: &Path, to: &Path, lockfile: &Path) -> io::Result<()> {
     if expired(from) {
         return Ok(());
     }
-    let lockfile = fs::read_to_string(lockfile)?;
+    let lockfile = fs::read_to_string(lockfile).map_err(naming(lockfile))?;
     let mut packages = third_party(&lockfile);
     let profiles = profiles(from)?;
     let _idle = lock(&profiles)?;
@@ -50,29 +51,56 @@ pub fn keep(from: &Path, to: &Path, lockfile: &Path) -> io::Result<()> {
         return Ok(());
     }
 
-    replace(to, |filling| {
-        let moved = |path: &Path| -> io::Result<PathBuf> {
-            let path = filling.join(path.strip_prefix(from).map_err(Error::other)?);
-            fs::create_dir_all(path.parent().unwrap_or(filling))?;
-            Ok(path)
-        };
-        for item in &found {
-            fs::rename(item, moved(item)?)?;
+    let filling = beside(to)?;
+    let mut moved = Vec::new();
+    let done = loose(from, &profiles)
+        .and_then(|loose| {
+            let found = found.into_iter().chain(loose).collect();
+            gather(from, &filling, &profiles, found, &mut moved)
+        })
+        .and_then(|()| swap(&filling, to));
+    if done.is_err() {
+        // What cannot be put back is left where it is, not deleted.
+        let stuck = moved
+            .iter()
+            .rev()
+            .filter(|(was, now)| fs::rename(now, was).is_err());
+        if stuck.count() == 0 {
+            let _ = remove(&filling);
         }
-        for profile in &profiles {
-            File::create(moved(&profile.join(CARGO_LOCKS[0]))?)?;
-        }
-        // Cargo writes the tag, which backups skip, only to a directory it made.
-        for name in ["CACHEDIR.TAG", STARTED] {
-            if from.join(name).is_file() {
-                fs::rename(from.join(name), filling.join(name))?;
-            }
-        }
-        if !filling.join(STARTED).is_file() {
-            File::create(filling.join(STARTED))?;
-        }
-        Ok(())
-    })
+    }
+    done
+}
+
+/// Moves `found` from the target directory `from` to `filling`, and adds what
+/// else a target directory needs. `moved` is where each was and now is.
+fn gather(
+    from: &Path,
+    filling: &Path,
+    profiles: &[PathBuf],
+    mut found: Vec<PathBuf>,
+    moved: &mut Vec<(PathBuf, PathBuf)>,
+) -> io::Result<()> {
+    let place = |path: &Path| -> io::Result<PathBuf> {
+        let path = filling.join(path.strip_prefix(from).map_err(Error::other)?);
+        fs::create_dir_all(path.parent().unwrap_or(filling))?;
+        Ok(path)
+    };
+    // Cargo writes the tag, which backups skip, only to a directory it made.
+    let marks = ["CACHEDIR.TAG", STARTED].map(|name| from.join(name));
+    found.extend(marks.into_iter().filter(|path| path.is_file()));
+    for item in found {
+        let now = place(&item)?;
+        fs::rename(&item, &now).map_err(naming(&item))?;
+        moved.push((item, now));
+    }
+    for profile in profiles {
+        File::create(place(&profile.join(CARGO_LOCKS[0]))?)?;
+    }
+    if !filling.join(STARTED).is_file() {
+        File::create(filling.join(STARTED))?;
+    }
+    Ok(())
 }
 
 /// Copies what [`keep`] kept into the target directory `to`. Modification times
@@ -82,21 +110,40 @@ pub fn copy(from: &Path, to: &Path) -> io::Result<()> {
     if !from.is_dir() || expired(from) {
         return Ok(());
     }
-    replace(to, |filling| copy_files(from, filling))
-}
-
-/// Has `fill` make a directory beside `to`, then puts it in `to`'s place. So
-/// `to` is only ever whole: Cargo could take half a library for a good one.
-fn replace(to: &Path, fill: impl FnOnce(&Path) -> io::Result<()>) -> io::Result<()> {
-    let filling = to.with_extension("new");
-    remove(&filling)?;
-    let done = fill(&filling)
-        .and_then(|()| remove(to))
-        .and_then(|()| fs::rename(&filling, to));
+    let filling = beside(to)?;
+    let done = copy_files(from, &filling).and_then(|()| swap(&filling, to));
     if done.is_err() {
         let _ = remove(&filling);
     }
     done
+}
+
+/// Where to make a directory that [`swap`] then puts in `to`'s place. So `to`
+/// is only ever whole: Cargo could take half a library for a good one.
+fn beside(to: &Path) -> io::Result<PathBuf> {
+    let filling = to.with_extension("new");
+    remove(&filling)?;
+    Ok(filling)
+}
+
+/// Puts `filling` where `to` is. What was there goes only once that is done.
+fn swap(filling: &Path, to: &Path) -> io::Result<()> {
+    let old = to.with_extension("old");
+    remove(&old)?;
+    let replaced = match fs::rename(to, &old) {
+        Ok(()) => true,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+        Err(e) => return Err(naming(to)(e)),
+    };
+    if let Err(e) = fs::rename(filling, to) {
+        if replaced {
+            let _ = fs::rename(&old, to);
+        }
+        return Err(naming(filling)(e));
+    }
+    // The next swap tries again.
+    let _ = remove(&old);
+    Ok(())
 }
 
 fn copy_files(from: &Path, to: &Path) -> io::Result<()> {
@@ -105,7 +152,7 @@ fn copy_files(from: &Path, to: &Path) -> io::Result<()> {
     let next = AtomicUsize::new(0);
     let work = || -> io::Result<()> {
         while let Some((from, to)) = files.get(next.fetch_add(1, Ordering::Relaxed)) {
-            fs::copy(from, to)?;
+            fs::copy(from, to).map_err(naming(from))?;
             // Windows' own copy keeps the time.
             #[cfg(not(windows))]
             File::open(to)?.set_modified(fs::metadata(from)?.modified()?)?;
@@ -189,7 +236,7 @@ fn lock(profiles: &[PathBuf]) -> io::Result<Vec<File>> {
         .flat_map(|dir| CARGO_LOCKS.map(|name| dir.join(name)))
         .filter(|path| path.is_file())
     {
-        let file = File::open(&path)?;
+        let file = File::open(&path).map_err(naming(&path))?;
         file.try_lock().map_err(|e| match e {
             TryLockError::WouldBlock => Error::other("a build is still running in it"),
             TryLockError::Error(e) => e,
@@ -218,6 +265,9 @@ fn select(profiles: &[PathBuf], packages: &HashSet<&str>) -> io::Result<Vec<Path
             }
         }
         for (name, path) in entries(&profile.join("build"))? {
+            if !is_folder(&path) {
+                continue;
+            }
             if packages.contains(name.as_str()) {
                 found.extend(entries(&path)?.into_iter().map(|(_, path)| path));
             } else if hashed(&name).is_some_and(|(package, _)| packages.contains(package)) {
@@ -226,6 +276,22 @@ fn select(profiles: &[PathBuf], packages: &HashSet<&str>) -> io::Result<Vec<Path
         }
         for (name, path) in entries(&profile.join("deps"))? {
             if hashed(&name).is_some_and(|(_, hash)| hashes.contains(hash)) {
+                found.push(path);
+            }
+        }
+    }
+    Ok(found)
+}
+
+/// The files directly in a profile's `build`, beside the packages. A build
+/// script puts one there for the programs that load it, and does not run again
+/// when what it built is reused. Links, and text that names `target`, stay.
+fn loose(target: &Path, profiles: &[PathBuf]) -> io::Result<Vec<PathBuf>> {
+    let id = target.file_name().unwrap_or_default().to_string_lossy();
+    let mut found = Vec::new();
+    for profile in profiles {
+        for (_, path) in entries(&profile.join("build"))? {
+            if !is_folder(&path) && !stays(&id, &path)? {
                 found.push(path);
             }
         }
@@ -266,6 +332,9 @@ fn tied(target: &Path, profiles: &[PathBuf]) -> io::Result<HashSet<String>> {
             }
         }
         for (name, path) in entries(&profile.join("build"))? {
+            if !is_folder(&path) {
+                continue;
+            }
             if let Some((package, _)) = hashed(&name) {
                 if script_names(&id, &path, &path.join("output"), &path.join("root-output"))? {
                     tied.insert(package.to_string());
@@ -273,6 +342,12 @@ fn tied(target: &Path, profiles: &[PathBuf]) -> io::Result<HashSet<String>> {
                 continue;
             }
             for (_, unit) in entries(&path)? {
+                if !is_folder(&unit) {
+                    if stays(&id, &unit)? {
+                        tied.insert(name.clone());
+                    }
+                    continue;
+                }
                 let run = unit.join("run");
                 let mut names =
                     script_names(&id, &unit, &run.join("stdout"), &run.join("root-output"))?;
@@ -300,8 +375,8 @@ fn script_names(id: &str, unit: &Path, printed: &Path, own: &Path) -> io::Result
     if !own.is_file() {
         return Ok(false);
     }
-    let own = String::from_utf8_lossy(&fs::read(own)?).into_owned();
-    let printed = fs::read(printed)?;
+    let own = String::from_utf8_lossy(&fs::read(own).map_err(naming(own))?).into_owned();
+    let printed = fs::read(printed).map_err(naming(printed))?;
     if String::from_utf8_lossy(&printed)
         .replace(own.trim(), "")
         .contains(id)
@@ -309,20 +384,32 @@ fn script_names(id: &str, unit: &Path, printed: &Path, own: &Path) -> io::Result
         return Ok(true);
     }
     for file in files {
-        let wrote = fs::read(file)?;
-        if !wrote.contains(&0) && String::from_utf8_lossy(&wrote).contains(id) {
+        if stays(id, &file)? {
             return Ok(true);
         }
     }
     Ok(false)
 }
 
+/// Whether a file is a link, or text that names the directory `id`.
+fn stays(id: &str, file: &Path) -> io::Result<bool> {
+    if fs::symlink_metadata(file)
+        .map_err(naming(file))?
+        .is_symlink()
+    {
+        return Ok(true);
+    }
+    let wrote = fs::read(file).map_err(naming(file))?;
+    Ok(!wrote.contains(&0) && String::from_utf8_lossy(&wrote).contains(id))
+}
+
 /// Whether a crate was compiled with a path into `target` that it may use when
-/// it runs: one to a file that was not included. `dep_info` is what rustc wrote
-/// about it, with a line for each variable and each file it read.
+/// it runs: one to a file that was not included, unless its source shows that
+/// it only includes. `dep_info` is what rustc wrote about it, with a line for
+/// each variable and each file it read.
 fn compiled_in(target: &Path, id: &str, dep_info: &Path) -> io::Result<bool> {
     let slashes = |text: &str| text.replace('\\', "/").replace("//", "/");
-    let text = String::from_utf8_lossy(&fs::read(dep_info)?).into_owned();
+    let text = String::from_utf8_lossy(&fs::read(dep_info).map_err(naming(dep_info))?).into_owned();
     let (variables, read): (Vec<_>, Vec<_>) = text
         .lines()
         .partition(|line| line.starts_with("# env-dep:"));
@@ -338,14 +425,51 @@ fn compiled_in(target: &Path, id: &str, dep_info: &Path) -> io::Result<bool> {
         let Some(files) = files(&path)? else {
             return Ok(true);
         };
+        let mut all_read = true;
         for file in files {
             let inside = file.strip_prefix(target).map_err(Error::other)?;
-            if !read.contains(&format!("{id}/{}", slashes(&inside.to_string_lossy()))) {
-                return Ok(true);
-            }
+            all_read &= read.contains(&format!("{id}/{}", slashes(&inside.to_string_lossy())));
+        }
+        let out_dir = variable.starts_with("# env-dep:OUT_DIR=");
+        if !all_read && !(out_dir && only_includes(&text)) {
+            return Ok(true);
         }
     }
     Ok(false)
+}
+
+/// Whether every `"OUT_DIR"` in the files a crate was compiled from is there to
+/// include a file. One that names it nowhere got it from another crate's macro,
+/// which could do anything with it. The compiled crate cannot answer this: one
+/// that reads from the directory can hold the same paths as one that does not.
+fn only_includes(dep_info: &str) -> bool {
+    let include =
+        r#"\binclude(_str|_bytes)?\s*!\s*\(\s*concat\s*!\s*\(\s*env\s*!\s*\(\s*"OUT_DIR""#;
+    let Ok(include) = regex::Regex::new(include) else {
+        return false;
+    };
+    let mut included = 0;
+    for line in dep_info.lines().filter(|line| !line.starts_with('#')) {
+        let Some(source) = line.strip_suffix(':') else {
+            continue;
+        };
+        let source = PathBuf::from(source.replace("\\ ", " "));
+        // A relative one is relative to where Cargo ran, which is not known.
+        let Some(text) = source
+            .is_absolute()
+            .then(|| fs::read(&source).ok())
+            .flatten()
+        else {
+            return false;
+        };
+        let text = String::from_utf8_lossy(&text);
+        let includes = include.find_iter(&text).count();
+        if includes != text.matches("\"OUT_DIR\"").count() {
+            return false;
+        }
+        included += includes;
+    }
+    included > 0
 }
 
 /// Every file in a directory, or the file itself. `None` if any is a symlink,
@@ -354,7 +478,7 @@ fn files(path: &Path) -> io::Result<Option<Vec<PathBuf>>> {
     let kind = match fs::symlink_metadata(path) {
         Ok(meta) => meta.file_type(),
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Some(Vec::new())),
-        Err(e) => return Err(e),
+        Err(e) => return Err(naming(path)(e)),
     };
     if kind.is_symlink() {
         return Ok(None);
@@ -384,7 +508,7 @@ fn entries(dir: &Path) -> io::Result<Vec<(String, PathBuf)>> {
     let found = match fs::read_dir(dir) {
         Ok(found) => found,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => return Err(e),
+        Err(e) => return Err(naming(dir)(e)),
     };
     found
         .map(|entry| {
@@ -395,11 +519,21 @@ fn entries(dir: &Path) -> io::Result<Vec<(String, PathBuf)>> {
         .collect()
 }
 
+/// Whether this is a directory, and not a link to one.
+fn is_folder(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir())
+}
+
 fn remove(dir: &Path) -> io::Result<()> {
     match fs::remove_dir_all(dir) {
-        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(naming(dir)(e)),
         _ => Ok(()),
     }
+}
+
+/// Adds the path to an error, which does not say what it was about.
+fn naming(path: &Path) -> impl FnOnce(Error) -> Error + '_ {
+    move |e| Error::new(e.kind(), format!("{}: {e}", path.display()))
 }
 
 #[cfg(test)]
@@ -519,6 +653,141 @@ mod tests {
         let build = bench.at("seed/wasm32-unknown-unknown/debug/build");
         assert!(build.join(format!("md-5/{HASH}/out/lib")).is_file());
         assert!(!build.join("app").exists());
+    }
+
+    /// A dependency's build script can put a library its programs load there. It
+    /// does not run again for a build that reuses it, so the file has to come.
+    #[test]
+    fn files_beside_the_package_folders_are_carried_with_them() {
+        let hashed = format!("libother-{HASH}.dll");
+        for package in [
+            format!("md-5-{HASH}/output"),
+            format!("md-5/{HASH}/out/lib"),
+        ] {
+            for loose in ["wslcsdk.dll", "gateway.tar", &hashed] {
+                let bench = Bench::new();
+                bench.write("one/debug/.cargo-lock");
+                bench.write(&format!("one/debug/build/{package}"));
+                bench.write(&format!("one/debug/build/{loose}"));
+
+                let kept = bench.keep("one");
+                assert!(kept.is_ok(), "{loose} beside {package}: {kept:?}");
+                copy(&bench.at("seed"), &bench.at("two")).unwrap();
+                let build = bench.at("two/debug/build");
+                assert!(build.join(&package).is_file(), "{package}");
+                assert!(build.join(loose).is_file(), "{loose} beside {package}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_keep_that_fails_partway_loses_nothing() {
+        let bench = Bench::new();
+        bench.built("one");
+        // The fingerprint is moved first. Then this folder cannot be, because
+        // no folder can be moved into itself.
+        let seed = format!("one/debug/build/md-5-{HASH}/seed");
+        bench.write(&format!("{seed}/debug/.cargo-lock"));
+        bench.write(&format!("{seed}/debug/deps/libolder-{HASH}.rlib"));
+        let held = || {
+            let mut held = files(&bench.at("one")).unwrap().unwrap();
+            held.sort();
+            held
+        };
+        let before = held();
+
+        keep(&bench.at("one"), &bench.at(&seed), &bench.at("Cargo.lock")).unwrap_err();
+        assert_eq!(held(), before);
+    }
+
+    /// Beside its own folder is where a script that looks one level less far up
+    /// puts its file, in the layout with a folder for each package.
+    #[test]
+    fn a_file_in_a_package_folder_goes_with_the_package() {
+        for (wrote, carried) in [("a library", true), (ID, false)] {
+            let bench = Bench::new();
+            let build = format!("{ID}/debug/build/md-5");
+            bench.write(&format!("{ID}/debug/.cargo-lock"));
+            bench.write(&format!("{build}/{HASH}/out/lib"));
+            fs::write(bench.at(&build).join("loose"), wrote).unwrap();
+            bench.keep(ID).unwrap();
+            let kept = bench.at("seed/debug/build/md-5/loose").is_file();
+            assert_eq!(kept, carried, "{wrote}");
+            assert_eq!(bench.at("seed").exists(), carried, "{wrote}");
+        }
+    }
+
+    #[test]
+    fn a_loose_file_that_leads_to_the_old_directory_is_left_and_no_other() {
+        let bench = Bench::new();
+        bench.built(ID);
+        let build = bench.at(ID).join("debug/build");
+        fs::write(build.join("list"), format!("/p/{ID}/debug/x")).unwrap();
+        fs::write(build.join("fine"), "x").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("fine", build.join("link")).unwrap();
+
+        bench.keep(ID).unwrap();
+        let mut kept: Vec<_> = entries(&bench.at("seed/debug/build"))
+            .unwrap()
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect();
+        kept.sort();
+        assert_eq!(kept, ["fine".to_string(), format!("md-5-{HASH}")]);
+    }
+
+    /// They are not worth a seed, nor do they make one build larger than another.
+    #[test]
+    fn loose_files_do_not_count_as_dependencies() {
+        let bench = Bench::new();
+        bench.write("only/debug/.cargo-lock");
+        bench.write("only/debug/build/loose");
+        bench.keep("only").unwrap();
+        assert!(!bench.at("seed").exists());
+
+        bench.built("large");
+        bench.keep("large").unwrap();
+        bench.write("small/debug/.cargo-lock");
+        bench.write(&format!("small/debug/.fingerprint/md-5-{HASH}/lib-md5"));
+        for loose in ["a", "b", "c"] {
+            bench.write(&format!("small/debug/build/{loose}"));
+        }
+        bench.keep("small").unwrap();
+        assert!(!bench.at("seed/debug/build/a").exists());
+    }
+
+    #[test]
+    fn a_swap_that_fails_leaves_the_source_and_the_last_seed() {
+        let bench = Bench::new();
+        bench.built("one");
+        bench.keep("one").unwrap();
+        let seed = files(&bench.at("seed")).unwrap().unwrap();
+        bench.built("two");
+        let two = files(&bench.at("two")).unwrap().unwrap();
+        let same = |target: &str, before: &[PathBuf]| {
+            let now = files(&bench.at(target)).unwrap().unwrap();
+            assert_eq!(
+                HashSet::<&PathBuf>::from_iter(&now),
+                before.iter().collect()
+            );
+        };
+
+        // Not a folder, so the last seed cannot be put aside there.
+        bench.write("seed.old");
+        let why = bench.keep("two").unwrap_err().to_string();
+        assert!(why.contains("seed.old"), "{why}");
+        same("two", &two);
+        same("seed", &seed);
+        assert!(!bench.at("seed.new").exists());
+        fs::remove_file(bench.at("seed.old")).unwrap();
+
+        // Nor can it be replaced by what is not there.
+        swap(&bench.at("gone"), &bench.at("seed")).unwrap_err();
+        same("seed", &seed);
+
+        bench.keep("two").unwrap();
+        assert!(!bench.at("seed.old").exists());
     }
 
     #[test]
@@ -653,6 +922,50 @@ mod tests {
                 assert!(!carries("", &format!("MADE={old}/{made}")));
                 assert!(!carries(&included, &format!("FLAGS=-L {old}/{out} -lx")));
             }
+        }
+    }
+
+    #[test]
+    fn a_crate_that_only_includes_from_the_old_directory_is_kept() {
+        let sources = tempfile::tempdir().unwrap();
+        let (one, two) = (sources.path().join("a b.rs"), sources.path().join("two.rs"));
+        let out = format!("build/md-5-{HASH}/out");
+        let carries = |first: &str, second: &str, variable: &str| {
+            fs::write(&one, first).unwrap();
+            fs::write(&two, second).unwrap();
+            let said = format!(
+                "md5.d: x\n\n{}:\n{}:\n\n# env-dep:{variable}=/p/{ID}/debug/{out}\n",
+                one.display().to_string().replace(' ', "\\ "),
+                two.display()
+            );
+            // Not among the files read, so only the source can clear it.
+            let left = format!("{out}/left");
+            Bench::carries(&[(&left, ""), (&format!("deps/md5-{HASH}.d"), &said)])
+        };
+        let include = r#"include!(concat!(env!("OUT_DIR"), "/made.rs"));"#;
+        assert!(carries(include, "", "OUT_DIR"));
+        assert!(carries("", &format!("// Made\n{include}"), "OUT_DIR"));
+        for name in ["include_str", "include_bytes"] {
+            let spread = format!("{name}!(\n  concat!(\n    env!(\"OUT_DIR\"), \"/x\"))");
+            assert!(carries(include, &spread, "OUT_DIR"), "{name}");
+        }
+
+        assert!(!carries(include, "", "OTHER"));
+        assert!(!carries("", "", "OUT_DIR"), "another crate's macro");
+        for other in [
+            r#"std::fs::read(concat!(env!("OUT_DIR"), "/left"))"#,
+            r#"my_include!(concat!(env!("OUT_DIR"), "/left"))"#,
+            r#"const OUT: &str = env!("OUT_DIR");"#,
+        ] {
+            assert!(!carries(include, other, "OUT_DIR"), "{other}");
+        }
+
+        // Nor if one of the files cannot be read, or found.
+        for source in ["/gone/lib.rs", "src/lib.rs"] {
+            fs::write(&one, include).unwrap();
+            let known = one.display().to_string().replace(' ', "\\ ");
+            let info = format!("{known}:\n{source}:\n");
+            assert!(!only_includes(&info), "{source}");
         }
     }
 

@@ -908,7 +908,14 @@ When a plan *lands*, the third-party crates it compiled move to
 - **Never carry a package that names the old target directory**, in what its
   build script wrote or printed or in the crate itself. That directory goes when
   the plan lands, so Cargo builds those packages again (`seed::tied`). One whose
-  build script made a symlink is left too, wherever the link leads.
+  build script made a symlink is left too, wherever the link leads. A crate that
+  uses `OUT_DIR` only to include files is carried: its source says so, and the
+  compiled crate cannot.
+- **Files directly in a profile's `build/` are carried.** A dependency's build
+  script puts a library there for the programs that load it, and does not run
+  again when it is reused.
+- **A failure loses nothing.** What was moved goes back, and the last seed stays
+  until the new one is in its place.
 - **Copies keep modification times.** Without them Cargo compiles again.
 - **Only landed work is kept**, because build scripts' output is reused as is.
 - **A seed ends 14 days after its first build**, or old versions would pile up.
