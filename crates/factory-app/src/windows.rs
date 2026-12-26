@@ -585,7 +585,7 @@ pub(crate) mod tests {
         refused(crate::review::unified(&workspace).await.unwrap_err());
         refused(crate::review::changes(&workspace).await.note.unwrap());
         let id = factory_core::WorkItemId::new("WO-missing");
-        let check = crate::factory::ship::check_after_rebase(&id, root).await;
+        let check = crate::factory::ship::check_after_rebase(&id, root, false).await;
         refused(check.expect("not checked is not passed"));
         let fresh = factory_core::WorkspaceMode::Fresh;
         let cut = crate::worktree::prepare(root, &fresh, "x").await;

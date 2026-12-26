@@ -93,10 +93,27 @@ pub fn retry_fixed() {
             })
         };
         if let Some(fix) = fix {
+            if needs_restart {
+                leave_sealed_namespace(&id);
+            }
             if let Err(e) = engine::apply(&id, Event::Fixed { fix }) {
                 leptos::logging::warn!("{id} was not tried again: {e}");
             }
         }
+    }
+}
+
+/// Ends the namespace of a stopped item's sealed run, so its next stage gets a
+/// new one. An update keeps namespaces, and one made before the fix still has
+/// only the folders the old server gave it.
+fn leave_sealed_namespace(id: &WorkItemId) {
+    let run = engine::item(id)
+        .and_then(|i| i.run)
+        .and_then(|run| crate::api::snapshot(&run))
+        .filter(|p| p.isolation.is_sealed() && !crate::turns::is_running(&p.id));
+    if let Some(run) = run {
+        crate::terminal::shutdown(&run.id);
+        crate::namespaces::shutdown(&run.id);
     }
 }
 

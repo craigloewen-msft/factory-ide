@@ -5529,6 +5529,47 @@ async fn a_stopped_order_on_the_factory_waits_until_its_fix_is_running() {
     ships_unattended(&order).await;
 }
 
+/// WO-403 stopped because its sealed workspace had no `cargo`. An update keeps
+/// namespaces, so the old one has to go or the next try has none either.
+#[tokio::test]
+async fn a_sealed_order_tried_again_after_an_update_gets_a_new_workspace() {
+    let _gate = GLOBAL_KINGDOM.lock().await;
+    let _floor = floor_that_heals().await;
+    let order = engine::create(&CityId::new("c2"), "Add a page [[finding:fix]]", line())
+        .unwrap()
+        .id;
+    let run = until(&order, "given a run", |i| i.run.is_some())
+        .await
+        .run
+        .unwrap();
+    stop(&order, StopKind::Question, "There is no cargo here");
+    for _ in 0..200 {
+        if !crate::turns::is_running(&run) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    crate::api::update(&mut lock().unwrap(), &run, |p| {
+        p.isolation = factory_core::Isolation::Sealed;
+    });
+    crate::namespaces::net::pretend_wells_are_open(&run, &[]);
+
+    let filed = settled(&requests().pop().unwrap().id).await;
+    let RequestState::Dispatched { item: fix } = filed.state else {
+        panic!("it did not start by itself: {filed:#?}");
+    };
+    ships_unattended(&fix).await;
+    engine::tick();
+    let kept = !crate::namespaces::enter_prefix(&run).is_empty();
+    restarted_since(&fix);
+    dependencies::retry_fixed();
+    let left = !crate::namespaces::enter_prefix(&run).is_empty();
+    crate::namespaces::net::forget_namespace(&run);
+    assert!(kept, "nothing to replace it with before the fix is running");
+    assert!(!left, "the old workspace has only the old folders");
+    assert_eq!(stopped_as(&engine::item(&order).unwrap()), None);
+}
+
 /// An order on the factory's own project reports the factory's faults too. The
 /// fix has to be running, and in its branch as well.
 #[tokio::test]

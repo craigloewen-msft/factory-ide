@@ -317,6 +317,7 @@ pub(crate) async fn converse(
             // what it is told matches what it was actually given.
             crate::services::mounts_for_plan(
                 city_root.as_deref(),
+                std::path::Path::new(&workspace.path),
                 snapshot(&plan_id).and_then(|p| p.mounts).as_deref(),
             ),
         );
@@ -841,6 +842,7 @@ async fn prepare(
             // that is not sealed, which never looks at them.
             allowed: crate::services::mounts_for_plan(
                 city_root.as_deref(),
+                std::path::Path::new(&workspace.path),
                 snapshot(plan_id).and_then(|p| p.mounts).as_deref(),
             ),
         };

@@ -16,7 +16,7 @@ use super::*;
 pub async fn finish_plan(plan: String, how: Disposition) -> Result<Plan, ServerFnError> {
     let plan_id = PlanId::new(plan);
 
-    let (workspace, city_root, root, message) = {
+    let (workspace, city_root, root, message, sealed) = {
         let kingdom = lock()?;
         let Some(existing) = kingdom.plan(&plan_id) else {
             return Err(ServerFnError::new(
@@ -78,6 +78,7 @@ pub async fn finish_plan(plan: String, how: Disposition) -> Result<Plan, ServerF
             city.checkout(&kingdom.root),
             std::path::PathBuf::from(&kingdom.root),
             commit_message(existing),
+            existing.isolation.is_sealed(),
         )
     };
 
@@ -127,7 +128,16 @@ pub async fn finish_plan(plan: String, how: Disposition) -> Result<Plan, ServerF
             let patch = crate::store::archive_patch(&root, &plan_id);
             crate::worktree::close_review(&city_root, &workspace, &patch).await
         }
-        Disposition::Merge => crate::worktree::merge(&city_root, &workspace, &message).await,
+        Disposition::Merge => {
+            let ready = match sealed {
+                true => crate::worktree::discard_sealed_build(&city_root, &workspace).await,
+                false => Ok(()),
+            };
+            match ready {
+                Ok(()) => crate::worktree::merge(&city_root, &workspace, &message).await,
+                Err(e) => Err(e),
+            }
+        }
         Disposition::Archive => {
             let patch = crate::store::archive_patch(&root, &plan_id);
             crate::worktree::archive(&city_root, &workspace, &patch, &message).await

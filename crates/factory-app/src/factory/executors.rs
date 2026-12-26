@@ -70,7 +70,9 @@ async fn run_one(
     let enter = enter(bench).await?;
     let entered = !enter.is_empty();
     let env = bench.workspace.as_ref().map_or_else(Vec::new, |ws| {
-        crate::tools::child_environment(&crate::tools::Sandbox::new(ws.clone()))
+        crate::tools::child_environment(
+            &crate::tools::Sandbox::new(ws.clone()).walled_off_by(bench.isolation),
+        )
     });
     let job = format!("factory-check-{}", uuid::Uuid::new_v4());
     let (argv, env) = crate::windows::shell(&job, &bench.dir, enter, &["-lc", cmd], env)
@@ -153,6 +155,7 @@ async fn enter(bench: &Bench) -> Result<Vec<String>, String> {
         city_root: Some(bench.city_root.clone()),
         allowed: crate::services::mounts_for_plan(
             Some(&bench.city_root),
+            &bench.dir,
             crate::api::snapshot(run).and_then(|p| p.mounts).as_deref(),
         ),
     };

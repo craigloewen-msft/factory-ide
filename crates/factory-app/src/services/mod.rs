@@ -443,8 +443,9 @@ pub fn mounts_for(city_root: Option<&Path>) -> Vec<factory_core::services::Mount
 /// mean a shell that can run `cargo` where the agent cannot, which makes every
 /// diagnosis attempted in that shell misleading.
 ///
-/// - `None`: the plan predates the choice, or was never sealed. The manifests
-///   are read exactly as they always were.
+/// - `None`: nobody chose, as for every plan the factory opens itself. The
+///   manifests are read, and a Rust worktree also gets the programs that
+///   build it: see [`add_rust_programs`].
 /// - `Some`: the user chose, at the moment he opened it. His list, plus
 ///   whatever the **project** declares -- because that is the project stating
 ///   what it needs in order to run, not a preference a picker may overrule.
@@ -454,12 +455,17 @@ pub fn mounts_for(city_root: Option<&Path>) -> Vec<factory_core::services::Mount
 /// landed second silently on top.
 pub fn mounts_for_plan(
     city_root: Option<&Path>,
+    workspace: &Path,
     chosen: Option<&[factory_core::services::MountSpec]>,
 ) -> Vec<factory_core::services::MountSpec> {
     use factory_core::services::MountMode;
 
     let Some(chosen) = chosen else {
-        return mounts_for(city_root);
+        let mut out = mounts_for(city_root);
+        if crate::tools::plan_cargo_target(workspace).is_some() {
+            add_rust_programs(&mut out, &crate::namespaces::mount::home_directory());
+        }
+        return out;
     };
 
     let mut out: Vec<factory_core::services::MountSpec> = Vec::new();
@@ -478,6 +484,27 @@ pub fn mounts_for_plan(
         }
     }
     out
+}
+
+/// Adds the user's Rust programs, read-only, where `mounts` does not already
+/// cover them. Without them a sealed plan nobody chose folders for cannot
+/// build a Rust project at all.
+///
+/// A path the overlay's option string cannot carry is left out.
+fn add_rust_programs(mounts: &mut Vec<factory_core::services::MountSpec>, home: &str) {
+    for path in crate::namespaces::mount::RUST_PROGRAMS {
+        let programs = factory_core::services::MountSpec {
+            path: path.to_string(),
+            mode: factory_core::services::MountMode::Ro,
+        };
+        let source = programs.expanded(home);
+        let covered = mounts
+            .iter()
+            .any(|m| Path::new(&source).starts_with(m.expanded(home)));
+        if !covered && !source.contains([':', ',', '\\']) && Path::new(&source).is_dir() {
+            mounts.push(programs);
+        }
+    }
 }
 
 /// The two scopes a plan working in this city draws from, host first.
@@ -3097,13 +3124,53 @@ mod plan_mounts {
 
         let city = city_declaring("[[mount]]\npath = \"/opt/project-needs\"\nmode = \"ro\"\n");
 
-        let got = mounts_for_plan(Some(city.path()), None);
+        let got = mounts_for_plan(Some(city.path()), city.path(), None);
 
         assert!(
             got.iter().any(|m| m.path == "/opt/project-needs"),
             "a plan that never chose must still get what the manifests declare"
         );
         assert_eq!(got, mounts_for(Some(city.path())), "identical to before");
+    }
+
+    /// The Rust programs are added read-only, and never the rest of `~/.cargo`,
+    /// where a login can be saved.
+    #[test]
+    fn rust_programs_are_added_where_nothing_covers_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().to_str().unwrap();
+        let added = |mut mounts: Vec<MountSpec>| {
+            add_rust_programs(&mut mounts, home);
+            mounts
+        };
+        assert_eq!(added(vec![]), vec![], "nothing is installed");
+
+        std::fs::create_dir_all(dir.path().join(".cargo/bin")).unwrap();
+        std::fs::create_dir_all(dir.path().join(".rustup")).unwrap();
+        let (bin, rustup) = (
+            spec("~/.cargo/bin", MountMode::Ro),
+            spec("~/.rustup", MountMode::Ro),
+        );
+        assert_eq!(added(vec![]), vec![bin.clone(), rustup.clone()]);
+        let his = spec("~/.cargo", MountMode::Rw);
+        assert_eq!(added(vec![his.clone()]), vec![his, rustup]);
+        let his = spec("~/.rustup", MountMode::Rw);
+        assert_eq!(added(vec![his.clone()]), vec![his, bin]);
+    }
+
+    /// A folder list the user chose is left exactly as he chose it.
+    #[test]
+    fn a_chosen_list_gets_no_rust_programs() {
+        let home = tempfile::tempdir().unwrap();
+        let _profile = crate::profile::testing::Profile::at(home.path());
+        let city = tempfile::tempdir().unwrap();
+        let workspace = city.path().join(".kingdom/plan-1");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::write(workspace.join("Cargo.toml"), "[workspace]\n").unwrap();
+        assert_eq!(
+            mounts_for_plan(Some(city.path()), &workspace, Some(&[])),
+            vec![]
+        );
     }
 
     /// A plan that chose gets its own list -- and the project's, which is not
@@ -3116,7 +3183,7 @@ mod plan_mounts {
         let city = city_declaring("[[mount]]\npath = \"/opt/project-needs\"\nmode = \"ro\"\n");
 
         let chosen = vec![spec("~/.cargo", MountMode::Rw)];
-        let got = mounts_for_plan(Some(city.path()), Some(&chosen));
+        let got = mounts_for_plan(Some(city.path()), city.path(), Some(&chosen));
 
         assert!(
             got.iter().any(|m| m.path == "~/.cargo"),
@@ -3147,7 +3214,7 @@ mod plan_mounts {
         )
         .expect("a host manifest");
 
-        let got = mounts_for_plan(None, Some(&[]));
+        let got = mounts_for_plan(None, home.path(), Some(&[]));
 
         assert!(
             got.is_empty(),
@@ -3169,7 +3236,7 @@ mod plan_mounts {
 
         // He ticked it read-only; the project needs to write there.
         let chosen = vec![spec("/opt/shared", MountMode::Ro)];
-        let got = mounts_for_plan(Some(city.path()), Some(&chosen));
+        let got = mounts_for_plan(Some(city.path()), city.path(), Some(&chosen));
 
         let named: Vec<_> = got.iter().filter(|m| m.path == "/opt/shared").collect();
         assert_eq!(named.len(), 1, "one folder, one mount");

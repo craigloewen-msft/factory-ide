@@ -769,6 +769,7 @@ impl Namespace {
             // `enter_prefix` reads to know this namespace has a filesystem of
             // its own.
             scratch: mount_plan.as_ref().map(|plan| plan.root.clone()),
+            cargo_home: mount_plan.as_ref().and_then(|p| p.cargo_home.clone()),
             workdir: mount_plan.map_or_else(|| request.workspace.clone(), |plan| plan.workdir),
             // `ensure` picks these, once it can see what other plans hold.
             host_ports: None,
@@ -1408,8 +1409,8 @@ pub fn wells_of(plan: &PlanId) -> Vec<String> {
 /// public field: what [`crate::services::address_for`] and the system prompt
 /// need to be told is exactly what [`open_wells`] records, and a test that
 /// built its own idea of that state would pass while the real pair drifted.
-/// The pids are fictional and nothing ever signals them -- `tear_down` is not
-/// reached, because no namespace is really created here.
+/// The holder's pid is above the highest Linux allows, so `tear_down` reaches
+/// nothing. A relay's could be real, so do not tear down one that has any.
 ///
 /// Takes the **targets** the relays reach, in `host:port` form, for the reason
 /// [`Well`] gives: a port alone cannot distinguish two services that share one.
@@ -1417,8 +1418,8 @@ pub fn wells_of(plan: &PlanId) -> Vec<String> {
 pub(crate) fn pretend_wells_are_open(plan: &PlanId, targets: &[&str]) {
     let mut registry = lock();
     let namespace = registry.entry(plan.clone()).or_insert_with(|| Namespace {
-        holder: 0,
-        slirp: 0,
+        holder: 5_000_000,
+        slirp: 5_000_000,
         api_socket: PathBuf::from("/run/nowhere.sock"),
         forwards: HashMap::new(),
         cdp_ports: HashMap::new(),
@@ -1426,6 +1427,7 @@ pub(crate) fn pretend_wells_are_open(plan: &PlanId, targets: &[&str]) {
         workdir: PathBuf::from("/"),
         scratch: None,
         host_ports: None,
+        cargo_home: None,
     });
     for (index, target) in targets.iter().enumerate() {
         let port = target
@@ -1839,6 +1841,7 @@ mod tests {
                 workdir: PathBuf::from("/"),
                 scratch: None,
                 host_ports: None,
+                cargo_home: None,
             },
         );
         *namespaces().lock().unwrap() = registry;
@@ -2029,6 +2032,7 @@ mod tests {
                 workdir: PathBuf::from("/"),
                 scratch: None,
                 host_ports: None,
+                cargo_home: None,
             },
         );
 

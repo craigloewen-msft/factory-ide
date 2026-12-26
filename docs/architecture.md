@@ -442,6 +442,20 @@ Its workspace and its project's `.git` (writable), a read-only `/usr` and
 allowed in, declared as `[[mount]]` blocks in the same manifests that declare
 shared services. [`shared-resources.md`](shared-resources.md) has the format.
 
+A Rust worktree also gets what it needs to build:
+
+- its own `target/plans/<id>`, writable, because `CARGO_TARGET_DIR` points there
+  and the sealed root is in memory. Shipping runs outside the seal, so its check
+  after a rebase uses an empty target instead of this one;
+- when nobody chose its folders, as for every plan the factory opens itself, the
+  user's `~/.cargo/bin` and `~/.rustup`, read-only. They go in as an overlay, not
+  a bind: the plan is root in its own namespaces and can remount a read-only bind
+  as writable;
+- unless it was given `~/.cargo`, a `CARGO_HOME` in its workspace. The rest of
+  `~/.cargo` can hold a saved login, so it is not shared.
+
+It never uses `sccache`, whose cache would fill the in-memory root.
+
 The isolation panel's **Files** tab offers a checkbox per folder, built from his
 own `PATH`, because that is the only honest answer to "which tools do I have". A
 recognised entry brings the folders its tool actually needs — `~/.cargo` without
@@ -833,7 +847,9 @@ replaces the running server with a build of it. In order:
    its commit was read, so a fix that shipped after that does not count as
    running (`intake::running_since`).
 4. The records are frozen, the agents' commands and browsers are stopped, and
-   `main` execs the new program. Their networks and `tmux` windows are kept.
+   `main` execs the new program. Their networks and `tmux` windows are kept,
+   but a stopped sealed order that is tried again because of the update gets a
+   new workspace, with the folders the new program shares.
    The process id does not change, so `cargo leptos serve` goes on waiting for
    it. A stage that was cut off carries on at the same attempt with its
    conversation kept (`factory::runs::was_cut_off`), or starts again if its
@@ -948,6 +964,8 @@ When a plan *lands*, the third-party crates it compiled move to
   until the new one is in its place.
 - **Copies keep modification times.** Without them Cargo compiles again.
 - **Only landed work is kept**, because build scripts' output is reused as is.
+  Never a sealed plan's (`worktree::discard_sealed_build`): it could have left a
+  program there that no diff shows, for a later plan to run outside a seal.
 - **A seed ends 14 days after its first build**, or old versions would pile up.
 - A seed that is missing or cannot be copied leaves the target empty.
 

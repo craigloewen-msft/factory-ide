@@ -62,10 +62,11 @@ pub async fn ship(item: &WorkItem, resumed: bool) -> Event {
                 city.checkout(&kingdom.root),
                 std::path::PathBuf::from(&kingdom.root),
                 p.status.is_settled(),
+                p.isolation.is_sealed(),
             ))
         })
     };
-    let Some((workspace, city_root, root, settled)) = found else {
+    let Some((workspace, city_root, root, settled, sealed)) = found else {
         return Event::ShipRefused {
             why: format!("{}'s run is no longer in the records.", item.id),
         };
@@ -94,7 +95,8 @@ pub async fn ship(item: &WorkItem, resumed: bool) -> Event {
     let expected = match ready {
         Ok(crate::worktree::Ready::Land { rebased, commit }) => {
             if rebased || resumed {
-                if let Some(why) = check_after_rebase(id, Path::new(&workspace.path)).await {
+                if let Some(why) = check_after_rebase(id, Path::new(&workspace.path), sealed).await
+                {
                     return Event::ShipNeedsRework {
                         why,
                         results: Vec::new(),
@@ -126,6 +128,13 @@ pub async fn ship(item: &WorkItem, resumed: bool) -> Event {
     doing("landing the commit");
     crate::terminal::shutdown(&run);
     crate::namespaces::shutdown(&run);
+    if sealed {
+        if let Err(e) = crate::worktree::discard_sealed_build(&city_root, &workspace).await {
+            return Event::ShipRefused {
+                why: format!("The sealed work's build folder could not be removed: {e}"),
+            };
+        }
+    }
 
     super::engine::note_command_started(
         id,
@@ -242,9 +251,14 @@ async fn publish_issue_fix(item: &WorkItem, city_root: &Path, number: u64, commi
 
 /// Compiles a Rust project rebased onto a moved base. `Some` is why it must go
 /// back to Build; a project that is not Rust is not checked.
+///
+/// This runs outside the seal, and cargo runs the build programs it finds in
+/// its target. So `sealed` work gets an empty one: the agent could have left a
+/// program in its own that no diff shows.
 pub(crate) async fn check_after_rebase(
     id: &factory_core::WorkItemId,
     tree: &Path,
+    sealed: bool,
 ) -> Option<String> {
     match crate::disk::stat(tree.join("Cargo.toml")) {
         Ok(Some(m)) if m.is_file => {}
@@ -263,7 +277,27 @@ pub(crate) async fn check_after_rebase(
         "cargo check --workspace --all-targets",
     );
     // Use the same target as Build, not one inherited from an outer build.
-    let env = crate::tools::plan_cargo_target(tree)
+    let mut target = crate::tools::plan_cargo_target(tree);
+    let mut clean = None;
+    if let Some(plans) = target.as_deref().and_then(Path::parent).filter(|_| sealed) {
+        // Beside `plans`, where a target no worktree owns is pruned mid-check.
+        // One name per plan, so the next try removes what a restart cut off.
+        let name = tree.file_name().unwrap_or_default().to_string_lossy();
+        let dir = plans.with_file_name(format!("ship-check-{name}"));
+        let old = dir.clone();
+        let _ = tokio::task::spawn_blocking(move || std::fs::remove_dir_all(old)).await;
+        if dir.exists() {
+            let why = format!(
+                "The work could not be checked after the rebase, because {} could not be removed.",
+                dir.display()
+            );
+            super::engine::note_command_finished(id, Some(1));
+            return Some(why);
+        }
+        target = Some(dir.clone());
+        clean = Some(dir);
+    }
+    let env = target
         .map(|target| ("CARGO_TARGET_DIR".into(), target.display().to_string()))
         .into_iter()
         .collect();
@@ -302,6 +336,9 @@ pub(crate) async fn check_after_rebase(
         ),
     };
     super::engine::note_command_finished(id, Some(code));
+    if let Some(dir) = clean {
+        let _ = tokio::task::spawn_blocking(move || std::fs::remove_dir_all(dir)).await;
+    }
     why
 }
 
@@ -777,7 +814,9 @@ mod tests {
         let root = std::env::current_dir().unwrap();
         if root.join("wo-308-parent-target").is_file() {
             let tree = root.join(".kingdom/rebased");
-            if let Some(why) = super::check_after_rebase(&WorkItemId::new("WO-308"), &tree).await {
+            if let Some(why) =
+                super::check_after_rebase(&WorkItemId::new("WO-308"), &tree, false).await
+            {
                 panic!("{why}");
             }
             return;
@@ -815,6 +854,35 @@ mod tests {
             .path()
             .join("target/plans/rebased/debug/deps")
             .is_dir());
+    }
+
+    /// The check runs outside the seal, so it must not use a target the sealed
+    /// agent could write to.
+    #[tokio::test]
+    async fn rebase_check_of_sealed_work_uses_a_clean_target() {
+        use std::fs;
+
+        let project = tempfile::tempdir().unwrap();
+        let tree = project.path().join(".kingdom/sealed");
+        fs::create_dir_all(tree.join("src")).unwrap();
+        fs::write(
+            tree.join("Cargo.toml"),
+            "[package]\nname = \"sealed\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[workspace]\n",
+        )
+        .unwrap();
+        fs::write(tree.join("src/lib.rs"), "pub fn valid() {}\n").unwrap();
+        let theirs = project.path().join("target/plans/sealed");
+        fs::create_dir_all(&theirs).unwrap();
+        // As a check cut off by a restart leaves it. Cargo would fail on it.
+        let cut_off = project.path().join("target/ship-check-sealed");
+        fs::create_dir_all(&cut_off).unwrap();
+        fs::write(cut_off.join("debug"), "not a folder").unwrap();
+
+        let why = super::check_after_rebase(&WorkItemId::new("WO-407"), &tree, true).await;
+        assert_eq!(why, None);
+        assert_eq!(fs::read_dir(&theirs).unwrap().count(), 0, "not used");
+        let left = fs::read_dir(project.path().join("target")).unwrap().count();
+        assert_eq!(left, 1, "the clean target is removed");
     }
 
     #[test]

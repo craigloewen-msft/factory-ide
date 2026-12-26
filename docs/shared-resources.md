@@ -183,6 +183,12 @@ A folder that simply is not there is **skipped**, not refused: a stale line
 should not stop a plan from opening. Nothing about a mount touches Docker — a
 manifest declaring only folders raises nothing and is not reference-counted.
 
+A Rust project needs no `[[mount]]` to build in a work order the factory opens:
+`~/.cargo/bin` and `~/.rustup` are shared read-only by default, and downloads go
+to a folder in the workspace. Declare `~/.cargo` when the project needs your
+Cargo settings or a login to a private registry. Other toolchains in your home
+folder, such as Node under `~/.nvm`, still need a block.
+
 You rarely need to write these by hand. The isolation panel's **Files** tab
 lists folders built from your own `PATH`, with a checkbox each, and ticking one
 writes the block into `$FACTORY_HOME/services.toml`. Always your profile:

@@ -303,7 +303,11 @@ async fn start(plan_id: &PlanId, copilot: bool) -> Result<Arc<Session>, String> 
             // `cargo` where the agent could not -- or the reverse -- would make
             // every diagnosis he attempts in here misleading. Hence the plan's
             // own recorded choice, not a fresh read of the manifests.
-            allowed: crate::services::mounts_for_plan(city_root.as_deref(), plan.mounts.as_deref()),
+            allowed: crate::services::mounts_for_plan(
+                city_root.as_deref(),
+                &cwd,
+                plan.mounts.as_deref(),
+            ),
             city_root,
         };
         if let Err(e) = crate::namespaces::ensure(plan_id, &request).await {
@@ -362,7 +366,8 @@ async fn start(plan_id: &PlanId, copilot: bool) -> Result<Arc<Session>, String> 
     // `cargo` he uses every day is a shell he will not use twice.
     let mut environment = crate::tools::child_environment(
         &crate::tools::Sandbox::new(plan.workspace.clone())
-            .under(shell_permissions(copilot, plan.permissions)),
+            .under(shell_permissions(copilot, plan.permissions))
+            .walled_off_by(plan.isolation),
     );
     // What a terminal emulator this shell can expect. xterm.js is faithful
     // enough for the colour and cursor handling `xterm-256color` implies.

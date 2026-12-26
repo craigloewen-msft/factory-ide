@@ -578,7 +578,7 @@ async fn checks_on_a_windows_project_run_on_windows() {
     let why = crate::windows::never_ran(&argv, out.status.code(), &said);
     assert!(why.is_some_and(|why| why.contains("Git Bash in")), "{said}");
 
-    let check = || crate::factory::ship::check_after_rebase(&item, &dir);
+    let check = || crate::factory::ship::check_after_rebase(&item, &dir, false);
     assert_eq!(check().await, None);
     std::fs::write(dir.join("src/main.rs"), "fn main() { nope }\r\n").unwrap();
     assert!(check().await.unwrap().contains("nope"));

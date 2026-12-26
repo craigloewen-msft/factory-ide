@@ -122,6 +122,9 @@ pub struct Namespace {
     /// The first of the [`net::HOST_BLOCK`] ports that keep their number on
     /// the host. Chosen in [`ensure`]; `None` only when every block was taken.
     host_ports: Option<u16>,
+    /// Where `cargo` keeps its downloads in here, for a sealed Rust worktree.
+    /// See [`mount::private_cargo_home`].
+    cargo_home: Option<PathBuf>,
 }
 
 /// The variable telling a plan's commands where its block of ports that keep
@@ -314,9 +317,17 @@ impl Namespace {
 
         // Set here rather than in `tools::child_environment`, so everything
         // that enters the namespace gets it and nothing outside one does.
-        if let Some(first) = self.host_ports {
+        let ports = self
+            .host_ports
+            .map(|first| format!("{HOST_PORT_VARIABLE}={first}"));
+        let cargo = self
+            .cargo_home
+            .as_ref()
+            .map(|dir| format!("CARGO_HOME={}", dir.display()));
+        let environment: Vec<String> = ports.into_iter().chain(cargo).collect();
+        if !environment.is_empty() {
             argv.push("env".to_string());
-            argv.push(format!("{HOST_PORT_VARIABLE}={first}"));
+            argv.extend(environment);
         }
         argv
     }
@@ -533,6 +544,7 @@ mod tests {
             workdir: PathBuf::from("/work"),
             scratch: None,
             host_ports: None,
+            cargo_home: None,
         };
         let prefix = namespace.enter_prefix(None);
 
@@ -624,6 +636,7 @@ mod tests {
                 workdir: PathBuf::from("/"),
                 scratch: None,
                 host_ports: Some(20_000),
+                cargo_home: None,
             },
         );
 

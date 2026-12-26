@@ -151,6 +151,13 @@ pub struct Bind {
     /// yet, and `mount --rbind` of a missing source fails under `set -e` and
     /// takes the whole holder with it.
     pub ensure_source: bool,
+    /// Whether the plan must be unable to make it writable again.
+    ///
+    /// A read-only bind does not manage that: the plan is root in its own
+    /// namespaces, so it can remount the bind and write to the user's real
+    /// folder. A read-only overlay has nowhere to write to, and the kernel
+    /// refuses the remount. Both measured.
+    pub locked: bool,
     /// Where it appears **inside** the plan, when that is not its own path.
     ///
     /// `None` -- almost always -- means the folder appears at the same path it
@@ -206,6 +213,7 @@ impl Bind {
         Self {
             source: source.into(),
             ensure_source: false,
+            locked: false,
             writable: false,
             at: None,
         }
@@ -215,6 +223,7 @@ impl Bind {
         Self {
             source: source.into(),
             ensure_source: false,
+            locked: false,
             writable: true,
             at: None,
         }
@@ -242,6 +251,7 @@ impl Bind {
         Self {
             source: source.into(),
             ensure_source: true,
+            locked: false,
             writable: true,
             at: None,
         }
@@ -261,6 +271,8 @@ pub struct MountPlan {
     /// Where the plan's commands start, which must be a path that exists
     /// *inside*. See [`super::enter_prefix`].
     pub workdir: PathBuf,
+    /// Where its `cargo` keeps downloads. See [`private_cargo_home`].
+    pub cargo_home: Option<PathBuf>,
 }
 
 impl MountPlan {
@@ -317,6 +329,12 @@ impl MountPlan {
             }
         }
 
+        // Where `tools::child_environment` sends a Rust worktree's builds. It is
+        // outside the worktree, so without this they fill the in-memory root.
+        if let Some(target) = crate::tools::plan_cargo_target(workspace) {
+            binds.push(Bind::scratch(target));
+        }
+
         // The directories Kingdom itself keeps under /tmp and talks to from
         // *outside* the namespace. See the module docs: a tmux socket the host
         // cannot see is a tmux that does not work, and a browser profile the
@@ -338,9 +356,11 @@ impl MountPlan {
             if binds.iter().any(|held| held.source == source) {
                 continue;
             }
+            let writable = mount.mode.is_writable();
             binds.push(Bind {
+                locked: !writable && is_rust_programs(&source, &home),
                 source,
-                writable: mount.mode.is_writable(),
+                writable,
                 // The user's own folder, which must be there already: creating
                 // it would turn a typo in a manifest into an empty directory
                 // silently mounted over nothing.
@@ -359,8 +379,39 @@ impl MountPlan {
             // `nsenter --wdns`, so it is resolved *inside* the namespace where
             // both paths exist -- and the user asked for the obvious one.
             workdir: PathBuf::from(WORKSPACE_AT),
+            cargo_home: private_cargo_home(workspace, allowed, &home),
         }
     }
+}
+
+/// The folders `cargo` and `rustc` run from. Programs only: the rest of
+/// `~/.cargo` can hold a saved login.
+pub(crate) const RUST_PROGRAMS: [&str; 2] = ["~/.cargo/bin", "~/.rustup"];
+
+fn is_rust_programs(source: &Path, home: &str) -> bool {
+    RUST_PROGRAMS
+        .iter()
+        .any(|p| source == Path::new(&p.replacen('~', home.trim_end_matches('/'), 1)))
+}
+
+/// Where a sealed Rust worktree's `cargo` keeps its downloads, when it was not
+/// given the user's own `~/.cargo` or a cache inside it.
+///
+/// Named to `cargo` through `CARGO_HOME` rather than mounted over `~/.cargo`.
+/// The plan can write to its workspace, so it could leave a symlink here, and
+/// a mount would follow that out of the workspace the next time it is opened.
+pub(crate) fn private_cargo_home(
+    workspace: &Path,
+    allowed: &[factory_core::services::MountSpec],
+    home: &str,
+) -> Option<PathBuf> {
+    crate::tools::plan_cargo_target(workspace)?;
+    let cargo = Path::new(home).join(".cargo");
+    let given = allowed.iter().any(|m| {
+        let path = PathBuf::from(m.expanded(home));
+        cargo.starts_with(&path) || (path.starts_with(&cargo) && path != cargo.join("bin"))
+    });
+    (!given).then(|| workspace.join(".kingdom").join("cargo-home"))
 }
 
 /// The user's home directory, for expanding a `~` in a declared mount.
@@ -369,7 +420,7 @@ impl MountPlan {
 /// odd setups, and neither being right costs only that a `~`-rooted mount is
 /// not found and so is skipped -- which is the same outcome as naming a folder
 /// that is not there.
-fn home_directory() -> String {
+pub(crate) fn home_directory() -> String {
     std::env::var("HOME").unwrap_or_else(|_| {
         std::env::var("USER")
             .map(|user| format!("/home/{user}"))
@@ -461,6 +512,15 @@ pub fn holder_script(plan: &MountPlan) -> String {
             out.push_str(&format!("mkdir -p {source}\n"));
         }
         out.push_str(&format!("mkdir -p {target}\n"));
+        // Allowed to fail, which leaves the folder empty: a plan without the
+        // programs is better than one that can change the user's.
+        if bind.locked {
+            out.push_str(&format!(
+                "mkdir -p {root}/run/empty\n\
+                 mount -t overlay overlay -o ro,lowerdir={source}:{root}/run/empty {target} || true\n"
+            ));
+            continue;
+        }
         // `--rbind` rather than `--bind`: /usr and /dev have submounts, and a
         // plain bind silently leaves them out.
         out.push_str(&format!("mount --rbind {source} {target}\n"));
@@ -590,6 +650,96 @@ mod tests {
         assert!(git.writable);
 
         let _ = std::fs::remove_dir_all(&temp);
+    }
+
+    /// A sealed Rust worktree is given the build directory its commands use.
+    ///
+    /// `tools::child_environment` points `CARGO_TARGET_DIR` at a directory in
+    /// the project, outside the worktree. Unless that directory is mounted, a
+    /// build writes to the in-memory root instead of the disk.
+    #[test]
+    fn a_sealed_rust_worktree_is_given_its_own_build_directory() {
+        let temp = tempfile::tempdir().expect("a temporary project");
+        let city = temp.path().join("city");
+        let workspace = city.join(".kingdom").join("plan-1");
+        std::fs::create_dir_all(city.join(".git")).unwrap();
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::write(workspace.join("Cargo.toml"), "[workspace]\n").unwrap();
+        let another_plans = city.join("target").join("plans").join("plan-2");
+        std::fs::create_dir_all(&another_plans).unwrap();
+
+        let target = crate::tools::plan_cargo_target(&workspace)
+            .expect("a Rust worktree has a build directory of its own");
+        let plan = MountPlan::built_in("plan-1", &workspace, Some(&city));
+
+        assert!(
+            !plan
+                .binds
+                .iter()
+                .any(|b| another_plans.starts_with(b.target())),
+            "another plan's build output must stay out of reach"
+        );
+        assert!(
+            plan.binds
+                .iter()
+                .any(|b| b.target() == target && b.source == target && b.writable),
+            "CARGO_TARGET_DIR is {}, which is not mounted, so builds go to memory",
+            target.display()
+        );
+    }
+
+    /// The user's Rust programs go in where the plan cannot make them writable
+    /// again. A plain read-only bind can be remounted by the plan.
+    #[test]
+    fn shared_rust_programs_are_locked() {
+        use factory_core::services::{MountMode, MountSpec};
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path().to_str().unwrap();
+        for path in RUST_PROGRAMS {
+            let spec = MountSpec {
+                path: path.into(),
+                mode: MountMode::Ro,
+            };
+            assert!(is_rust_programs(Path::new(&spec.expanded(home)), home));
+        }
+        assert!(!is_rust_programs(&Path::new(home).join(".cargo"), home));
+
+        let mut plan = MountPlan::built_in("plan-locked", Path::new("/tmp/work"), None);
+        plan.binds = vec![Bind {
+            locked: true,
+            ..Bind::read_only("/home/him/.rustup")
+        }];
+        let script = holder_script(&plan);
+        assert!(script.contains("mount -t overlay overlay -o ro,lowerdir='/home/him/.rustup':"));
+        assert!(!script.contains("mount --rbind '/home/him/.rustup'"));
+    }
+
+    /// `cargo` downloads into the workspace unless it was given the user's own.
+    #[test]
+    fn a_sealed_rust_worktree_has_its_own_cargo_home() {
+        use factory_core::services::{MountMode, MountSpec};
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join(".kingdom").join("plan-1");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let home_for = |paths: &[&str]| {
+            let allowed: Vec<MountSpec> = paths
+                .iter()
+                .map(|p| MountSpec {
+                    path: p.to_string(),
+                    mode: MountMode::Rw,
+                })
+                .collect();
+            private_cargo_home(&workspace, &allowed, "/home/him")
+        };
+        assert_eq!(home_for(&[]), None, "not a Rust project");
+
+        std::fs::write(workspace.join("Cargo.toml"), "[workspace]\n").unwrap();
+        let private = Some(workspace.join(".kingdom/cargo-home"));
+        assert_eq!(home_for(&[]), private);
+        assert_eq!(home_for(&RUST_PROGRAMS), private);
+        for his in ["~/.cargo", "/home/him", "~/.cargo/registry"] {
+            assert_eq!(home_for(&[his]), None, "{his} is the user's to share");
+        }
     }
 
     /// The system is mounted read-only, the workspace is not.
@@ -1086,6 +1236,113 @@ mod live {
 
         crate::namespaces::shutdown(&plan);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A sealed Rust worktree nobody chose folders for builds a crate with a
+    /// dependency, and cannot change the user's programs or see his logins.
+    #[tokio::test]
+    #[ignore = "creates a real namespace; needs unshare, nsenter and user namespaces"]
+    async fn a_sealed_rust_worktree_builds_without_being_given_folders() {
+        let home = super::home_directory();
+        if !std::path::Path::new(&home)
+            .join(".cargo/bin/cargo")
+            .exists()
+        {
+            eprintln!("no cargo under {home}; nothing to prove here");
+            return;
+        }
+        let city = tempfile::tempdir().unwrap();
+        let profile = tempfile::tempdir().unwrap();
+        let _profile = crate::profile::testing::Profile::at(profile.path());
+        let workspace = city.path().join(".kingdom/plan-1");
+        // A Git dependency, so cargo has something to fetch into its home
+        // without needing the internet.
+        let answer = workspace.join("answer");
+        for (dir, name, dependency, file, source) in [
+            (
+                &answer,
+                "answer",
+                String::new(),
+                "lib.rs",
+                "pub fn answer() -> u8 { 42 }",
+            ),
+            (
+                &workspace,
+                "built",
+                format!("answer = {{ git = \"file://{}\" }}", answer.display()),
+                "main.rs",
+                "fn main() { println!(\"{}\", answer::answer()); }",
+            ),
+        ] {
+            std::fs::create_dir_all(dir.join("src")).unwrap();
+            let manifest = format!(
+                "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\
+                 [dependencies]\n{dependency}\n[workspace]\n"
+            );
+            std::fs::write(dir.join("Cargo.toml"), manifest).unwrap();
+            std::fs::write(dir.join("src").join(file), source).unwrap();
+        }
+        for args in [
+            &["init", "-q"][..],
+            &["add", "."],
+            &[
+                "-c",
+                "user.name=K",
+                "-c",
+                "user.email=k@k",
+                "commit",
+                "-qm",
+                "x",
+            ],
+        ] {
+            let mut git = crate::disk::testing::git();
+            assert!(git
+                .args(args)
+                .current_dir(&answer)
+                .status()
+                .unwrap()
+                .success());
+        }
+
+        let plan = PlanId::new("plan-sealed-rust-test");
+        let request = crate::namespaces::Request {
+            isolation: Isolation::Sealed,
+            workspace: workspace.clone(),
+            city_root: Some(city.path().to_path_buf()),
+            allowed: crate::services::mounts_for_plan(Some(city.path()), &workspace, None),
+        };
+        crate::namespaces::ensure(&plan, &request).await.unwrap();
+        let shop = crate::tools::Sandbox::new(factory_core::Workspace::in_place(
+            workspace.to_string_lossy(),
+        ))
+        .walled_off_by(Isolation::Sealed);
+        let run = |script: &str| {
+            let mut argv = crate::namespaces::enter_prefix(&plan);
+            argv.extend(["sh", "-c", script].map(String::from));
+            let out = std::process::Command::new(&argv[0])
+                .args(&argv[1..])
+                .envs(crate::tools::child_environment(&shop))
+                .env("PATH", format!("{home}/.cargo/bin:/usr/bin:/usr/sbin"))
+                .output()
+                .unwrap();
+            let said = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            (said, String::from_utf8_lossy(&out.stderr).to_string())
+        };
+        let built = run("cargo run --quiet");
+        let seen = run(&format!("ls -A {home}/.cargo"));
+        // `test -w` rather than a write, which would land in the real folder.
+        let writable = run(&format!(
+            "for d in {home}/.cargo/bin {home}/.rustup; do \
+             mount -o remount,rw,bind $d; mount -o remount,rw $d; \
+             test -w $d && echo $d; done"
+        ));
+        crate::namespaces::shutdown(&plan);
+
+        assert_eq!(built.0, "42", "{}", built.1);
+        assert_eq!(seen.0, "bin", "only the programs are shared");
+        assert_eq!(writable.0, "", "the user's programs must stay read-only");
+        assert!(city.path().join("target/plans/plan-1/debug/built").exists());
+        assert!(workspace.join(".kingdom/cargo-home/git/db").exists());
     }
 
     /// Builds a sealed namespace and asks it questions from the outside.

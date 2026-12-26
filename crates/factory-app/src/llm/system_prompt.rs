@@ -534,6 +534,23 @@ fn workspace_block(
                  and why rather than trying to work without it.",
             );
         }
+        let root = Path::new(&workspace.path);
+        if let Some(target) = crate::tools::plan_cargo_target(root) {
+            let _ = write!(
+                out,
+                "\n\nCargo builds into {}, which is on disk and yours alone.",
+                target.display()
+            );
+            let home = crate::namespaces::mount::home_directory();
+            if let Some(dir) = crate::namespaces::mount::private_cargo_home(root, allowed, &home) {
+                let _ = write!(
+                    out,
+                    " It keeps its downloads in {}, because the user's own `~/.cargo` \
+                     is not shared.",
+                    dir.display()
+                );
+            }
+        }
     }
     out
 }
@@ -1488,6 +1505,18 @@ mod tests {
                  otherwise: {block}"
             );
         }
+    }
+
+    #[test]
+    fn a_sealed_rust_plan_is_told_where_cargo_writes() {
+        let city = tempfile::tempdir().unwrap();
+        let root = city.path().join(".kingdom/plan-1");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("Cargo.toml"), "[workspace]\n").unwrap();
+        let workspace = factory_core::Workspace::in_place(root.display().to_string());
+        let block = workspace_block(&workspace, factory_core::Isolation::Sealed, &[]);
+        assert!(block.contains("target/plans/plan-1"), "{block}");
+        assert!(block.contains(".kingdom/cargo-home"), "{block}");
     }
 
     /// An approved plan is told it is carrying out a plan; an unapproved one is

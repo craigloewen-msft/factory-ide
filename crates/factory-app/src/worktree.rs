@@ -409,6 +409,17 @@ async fn keep_dependencies(city_root: &Path, workspace: &Workspace) {
     }
 }
 
+/// Throws away what a sealed plan compiled, so that [`land`] does not keep it
+/// for the plans after it. They may run outside a seal, and a program it left
+/// there shows in no diff. Call it once nothing of the plan's is running.
+pub async fn discard_sealed_build(
+    city_root: &Path,
+    workspace: &Workspace,
+) -> Result<(), WorktreeError> {
+    let _alone = SEED.write().await;
+    reclaim_plan_target(city_root, workspace).await
+}
+
 /// Removes plan targets left by worktrees that are already gone. Active plans
 /// keep their matching `<city>/.kingdom/<id>` directory and are untouched.
 async fn prune_orphaned_plan_targets(city_root: &Path) -> Result<usize, WorktreeError> {
@@ -2418,6 +2429,20 @@ mod tests {
         let patch = root.join("target/plan.patch");
         archive(root, &plan, &patch, "Not this").await.unwrap();
         assert!(!plan_target(root, &plan).unwrap().exists());
+        assert!(!seed(root).exists());
+    }
+
+    /// A sealed plan can write anything to its target, and later plans run what
+    /// is kept.
+    #[tokio::test]
+    async fn a_sealed_plans_dependencies_are_not_kept() {
+        let (dir, _theirs) = rust_repo().await;
+        let root = dir.path();
+        let plan = fresh(root).await;
+        cargo_run(root, &plan);
+        discard_sealed_build(root, &plan).await.unwrap();
+        let landed = merge(root, &plan, "Sealed").await.unwrap();
+        assert!(matches!(landed, Finish::Settled(_)));
         assert!(!seed(root).exists());
     }
 

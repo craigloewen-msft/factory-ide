@@ -154,7 +154,11 @@ pub async fn plan_briefing(plan: String) -> Result<String, ServerFnError> {
         &root,
         &city_root,
         plan.isolation,
-        crate::services::mounts_for_plan(Some(&city_root), plan.mounts.as_deref()),
+        crate::services::mounts_for_plan(
+            Some(&city_root),
+            std::path::Path::new(&plan.workspace.path),
+            plan.mounts.as_deref(),
+        ),
     )
     .render())
 }

@@ -854,7 +854,8 @@ fn normalise(path: &Path) -> PathBuf {
 /// Rust worktrees get separate target directories so builds don't wait on
 /// each other's Cargo lock. Each starts with a copy of the dependencies the
 /// last landed plan compiled (`worktree::seed_plan_target`). When present,
-/// sccache can reuse others without sharing the target directory.
+/// sccache can reuse others without sharing the target directory. Not for a sealed
+/// plan: `which` looks on the host, and its cache would fill the in-memory root.
 pub fn child_environment(shop: &Sandbox) -> Vec<(String, String)> {
     let mut out = Vec::new();
     if shop.permissions() == Permissions::Review {
@@ -869,7 +870,10 @@ pub fn child_environment(shop: &Sandbox) -> Vec<(String, String)> {
         // shared by sccache, and otherwise accounts for most of each plan.
         out.push(("CARGO_INCREMENTAL".to_string(), "0".to_string()));
         // `which` answers for WSL, and a Windows build cannot run WSL's.
-        if which("sccache") && crate::windows::project(shop.root()).is_none() {
+        if shop.isolation().is_sealed() {
+            // Empty rather than absent, which also overrides an inherited one.
+            out.push(("RUSTC_WRAPPER".to_string(), String::new()));
+        } else if which("sccache") && crate::windows::project(shop.root()).is_none() {
             out.push(("RUSTC_WRAPPER".to_string(), "sccache".to_string()));
         }
     }
@@ -1102,6 +1106,21 @@ mod tests {
                 .iter()
                 .any(|(key, value)| key == "CARGO_INCREMENTAL" && value == "0"));
         }
+    }
+
+    #[test]
+    fn a_sealed_rust_worktree_does_not_use_sccache() {
+        let dir = tempfile::tempdir().unwrap();
+        let worktree = dir.path().join(".kingdom/plan-1");
+        std::fs::create_dir_all(&worktree).unwrap();
+        std::fs::write(worktree.join("Cargo.toml"), "[workspace]\n").unwrap();
+        let shop = Sandbox::new(Workspace::in_place(worktree.display().to_string()))
+            .walled_off_by(factory_core::Isolation::Sealed);
+        let wrapper: Vec<_> = child_environment(&shop)
+            .into_iter()
+            .filter(|(key, _)| key == "RUSTC_WRAPPER")
+            .collect();
+        assert_eq!(wrapper, [("RUSTC_WRAPPER".to_string(), String::new())]);
     }
 
     #[test]
