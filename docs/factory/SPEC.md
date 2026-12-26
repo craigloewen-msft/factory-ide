@@ -250,8 +250,9 @@ A model named on a line's stage overrides the default
 | Watch | Watcher | ReadOnly | Window closes with no regression signal | Signal fires, then **escape** |
 
 Review findings or a merge conflict at Ship go back to Build with the failure attached,
-at most `repair_loops` times. After that the item **stops** (§7). It never
-retries silently.
+at most `repair_loops` times each. Review starts its count again when Ship sends
+the item back. After that, review's findings go on to QC as doubts, and an item
+that Ship cannot land **stops** (§7). It never retries silently.
 
 ## 5. Gates, risk and autonomy
 
@@ -350,8 +351,8 @@ Design that first decides whether there is a problem at all. It files a
 
 - `fix`: a real problem this project can fix. The proposal waits for the user
   or auto run, then runs like any bug fix. Once it has shipped, the stopped item
-  is tried again, once, and told what landed. For a fault in the factory that is
-  once the fix is running. An item the user has acted on since, or that
+  is tried again, once, and told what landed. For a fault in the factory, and
+  for any stop on the factory's own project, that is once the fix is running. An item the user has acted on since, or that
   stops again for the same reason, is left to him.
 - `outside`: a real problem, but not one a change to this project fixes. The
   investigation ends and says what to do.

@@ -711,9 +711,13 @@ pub struct WorkItem {
     /// Nought again once the stage reports or the user acts on a stop.
     #[serde(default)]
     pub restarts: u32,
-    /// Times review or a merge conflict at Ship has sent the item back to Build.
+    /// Times review has sent the item back to Build since it was last at Ship.
     #[serde(default)]
     pub repairs: u32,
+    /// Times Ship has sent it back. Counted apart, so that review rounds do not
+    /// leave a first merge conflict with no repair loop.
+    #[serde(default)]
+    pub ship_repairs: u32,
     /// The agent conversation this item's work happens in.
     #[serde(default)]
     pub run: Option<PlanId>,
@@ -938,6 +942,7 @@ impl WorkItem {
             attempts: 0,
             restarts: 0,
             repairs: 0,
+            ship_repairs: 0,
             run: None,
             pending_effect: None,
             rework: None,

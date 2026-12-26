@@ -877,6 +877,7 @@ fn reroute(
     next.waived.retain(|w| w != stop::WAIVE_SEAL);
     next.attempts = 0;
     next.repairs = 0;
+    next.ship_repairs = 0;
     next.pending_effect = None;
     next.rework = Some(note.to_string());
     if !note.trim().is_empty() {
@@ -1132,6 +1133,7 @@ fn apply_remedy(
                 format!("Sent back to {}: {text}", item.line.stages[build].kind),
             );
             next.repairs = 0;
+            next.ship_repairs = 0;
             next.rework = Some(text);
             enter(next, build, at);
         }
@@ -1229,15 +1231,29 @@ fn send_back(item: &mut WorkItem, why: String, at: Option<Timestamp>) {
     item.pending_effect = None;
     let loops = item.line.repair_loops;
     let build = item.line.build_stage_before(item.stage);
+    // Review and Ship each have the line's number of loops, and what Ship sends
+    // back is new work for review, which gets its own afresh.
+    let at_ship = item.stage_kind() == Some(StageKind::Ship);
+    let spent = if at_ship {
+        item.ship_repairs
+    } else {
+        item.repairs
+    };
     match build {
-        Some(b) if item.repairs < loops => {
-            item.repairs += 1;
+        Some(b) if spent < loops => {
+            let repair = spent + 1;
+            if at_ship {
+                item.ship_repairs = repair;
+                item.repairs = 0;
+            } else {
+                item.repairs = repair;
+            }
             item.log(
                 at,
                 TrailKind::ChecksFailed,
                 format!(
-                    "{why} Sent back to {} (repair {} of {loops}).",
-                    item.line.stages[b].kind, item.repairs
+                    "{why} Sent back to {} (repair {repair} of {loops}).",
+                    item.line.stages[b].kind
                 ),
             );
             item.rework = Some(why);
@@ -1247,7 +1263,10 @@ fn send_back(item: &mut WorkItem, why: String, at: Option<Timestamp>) {
         }
         Some(_) => stop(
             item,
-            format!("{why} The line's {loops} repair loops are spent, so it stopped."),
+            format!(
+                "{why} The line's {loops} repair loops for {} are spent, so it stopped.",
+                stage_name(item, item.stage)
+            ),
             StopKind::RepairLoopExhausted,
             at,
         ),
@@ -2263,7 +2282,7 @@ mod tests {
                 },
             );
             assert_eq!(i.stage_kind(), Some(StageKind::Build));
-            assert_eq!(i.repairs, repair);
+            assert_eq!(i.ship_repairs, repair);
             assert!(i.rework.as_deref().unwrap().contains("conflicts"));
             // Build starts again at attempt 1, so the last Build's report
             // must not be mistaken for this one's.
@@ -2775,6 +2794,70 @@ mod tests {
         assert_eq!(i.stage_kind(), Some(StageKind::Qc));
     }
 
+    /// WO-405: two rounds of review findings used every repair loop, so its
+    /// first conflict at Ship stopped it instead of going back to Build.
+    #[test]
+    fn review_rounds_leave_ship_its_own_repair_loops() {
+        let mut i = at_review(Pipeline::feature());
+        for _ in 0..i.line.repair_loops {
+            i = reviewed(&i, &["src/a.rs:3 unwraps user input"]);
+            assert_eq!(i.stage_kind(), Some(StageKind::Build));
+            i = go(&i, Event::Dispatched);
+            i = go(&i, report(&i, ReportStatus::Done));
+            i = go(&i, Event::Dispatched);
+        }
+        i = reviewed(&i, &[]);
+        i = go(&i, Event::Verdict(Verdict::Accept));
+        assert_eq!(i.stage_kind(), Some(StageKind::Ship));
+        i = go(&i, Event::Dispatched);
+        i = go(
+            &i,
+            Event::ShipNeedsRework {
+                why: "It conflicts with main.".into(),
+                results: vec![],
+            },
+        );
+        assert_eq!(i.state, ItemState::Queued);
+        assert_eq!(i.stage_kind(), Some(StageKind::Build));
+        assert!(i.rework.as_deref().unwrap().contains("conflicts"));
+    }
+
+    /// Else a problem in how a conflict was resolved would go on as a doubt.
+    #[test]
+    fn what_ship_sends_back_gets_review_rounds_of_its_own() {
+        let mut i = at_review(Pipeline::feature());
+        i.repairs = i.line.repair_loops;
+        let i = reviewed(&i, &[]);
+        let i = go(&i, Event::Verdict(Verdict::Accept));
+        let i = go(&i, Event::Dispatched);
+        let i = go(
+            &i,
+            Event::ShipNeedsRework {
+                why: "It conflicts with main.".into(),
+                results: vec![],
+            },
+        );
+        assert_eq!((i.repairs, i.ship_repairs), (0, 1));
+        let i = go(&i, Event::Dispatched);
+        let i = go(&i, report(&i, ReportStatus::Done));
+        assert_eq!(i.stage_kind(), Some(StageKind::Review));
+        let i = go(&i, Event::Dispatched);
+        let i = reviewed(&i, &["src/a.rs:3 lost main's change"]);
+        assert_eq!(i.stage_kind(), Some(StageKind::Build));
+        assert_eq!(i.doubts, Vec::<String>::new());
+        assert_eq!((i.repairs, i.ship_repairs), (1, 1));
+    }
+
+    #[test]
+    fn an_order_saved_before_ship_had_its_own_loops_gets_them() {
+        let mut i = at_review(Pipeline::feature());
+        i.repairs = i.line.repair_loops;
+        let mut old = serde_json::to_value(&i).unwrap();
+        old.as_object_mut().unwrap().remove("ship_repairs").unwrap();
+        let i: WorkItem = serde_json::from_value(old).unwrap();
+        assert_eq!((i.repairs, i.ship_repairs), (i.line.repair_loops, 0));
+    }
+
     #[test]
     fn a_clean_review_goes_straight_to_qc() {
         let i = reviewed(&at_review(Pipeline::feature()), &["  "]);
@@ -3007,10 +3090,11 @@ mod tests {
     fn send_back_returns_to_build_with_fresh_repairs() {
         let mut i = building(1);
         i.repairs = 2;
+        i.ship_repairs = 2;
         let i = go(&i, guarded(&["skips a test"], Risk::High));
         let i = remedy(&i, RemedyKind::SendBack, "Put the test back.");
         assert_eq!(i.stage_kind(), Some(StageKind::Build));
-        assert_eq!(i.repairs, 0);
+        assert_eq!((i.repairs, i.ship_repairs), (0, 0));
         assert_eq!(i.rework.as_deref(), Some("Put the test back."));
     }
 

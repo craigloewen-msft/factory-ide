@@ -68,25 +68,23 @@ pub fn tick() {
 }
 
 /// Tries each stopped item again, once, when the investigation of its stop has
-/// shipped a fix -- and, for a fault in the factory, when that fix is running.
+/// shipped a fix -- and, when the fix is to the factory, once it is running.
 pub fn retry_fixed() {
-    let stuck: Vec<(WorkItemId, bool, bool)> = {
+    let stuck: Vec<(WorkItemId, bool)> = {
         let Ok(k) = lock() else { return };
         k.items
             .iter()
             .filter_map(|i| {
-                let about_the_factory = i.stop_kind()?.is_about_the_factory();
                 let elsewhere = dependency::investigation(i, &k.requests)?.project != i.project;
-                Some((i.id.clone(), elsewhere, about_the_factory))
+                Some((i.id.clone(), elsewhere))
             })
             .collect()
     };
-    for (id, elsewhere, about_the_factory) in stuck {
-        // Filed on another project, it is about the factory; an item on the
-        // factory's own may have stopped on either.
-        let needs_restart = elsewhere
-            || (about_the_factory
-                && engine::item(&id).is_some_and(|i| intake::is_the_factory(&i.project)));
+    for (id, elsewhere) in stuck {
+        // Filed on another project, the fix is to the factory. So is every fix
+        // to the factory's own project, and this server is what tries again.
+        let needs_restart =
+            elsewhere || engine::item(&id).is_some_and(|i| intake::is_the_factory(&i.project));
         let fix = {
             let Ok(k) = lock() else { return };
             k.item(&id).and_then(|i| {

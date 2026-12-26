@@ -3312,7 +3312,7 @@ async fn a_conflicting_pull_request_goes_back_to_build_in_a_fresh_run() {
         back.state,
         back.trail.last()
     );
-    assert!(back.repairs >= 1, "it went back to be built");
+    assert!(back.ship_repairs >= 1, "it went back to be built");
     assert!(
         back.trail.iter().any(|t| t.note.contains("README.md")),
         "the conflicting file is named"
@@ -5270,6 +5270,33 @@ async fn a_stopped_order_is_fixed_and_ships_unattended() {
         let done = ships_unattended(&order).await;
         assert!(told(&done).contains(says), "{}", told(&done));
     }
+}
+
+/// WO-405: an order on the factory's own project is tried again once, so not
+/// before the fix is running, whatever kind of stop it was.
+#[tokio::test]
+async fn a_stopped_order_on_the_factory_waits_until_its_fix_is_running() {
+    let _gate = GLOBAL_KINGDOM.lock().await;
+    let _floor = floor_that_heals().await;
+    let order = engine::create(&CityId::new("c2"), "Add a page [[finding:fix]]", line())
+        .unwrap()
+        .id;
+    stop(&order, StopKind::RepairLoopExhausted, "It conflicts");
+    let filed = settled(&requests().pop().unwrap().id).await;
+    let RequestState::Dispatched { item: fix } = filed.state else {
+        panic!("it did not start by itself: {filed:#?}");
+    };
+    ships_unattended(&fix).await;
+    engine::tick();
+    let still = engine::item(&order).unwrap();
+    assert!(
+        stopped_as(&still).is_some(),
+        "tried again before the fix is running: {:#?}",
+        still.trail
+    );
+    restarted_since(&fix);
+    engine::tick();
+    ships_unattended(&order).await;
 }
 
 /// An order on the factory's own project reports the factory's faults too. The

@@ -127,7 +127,7 @@ impl StopKind {
             StopKind::Question => "An agent cannot finish without a decision.",
             StopKind::NoReport => "A stage ended three times without reporting.",
             StopKind::RepairLoopExhausted => {
-                "Checks still fail after every repair loop the line allows."
+                "Shipping still fails after every repair loop the line allows."
             }
             StopKind::ShipRefused => "Landing failed for a reason an agent cannot fix.",
             StopKind::TestWeakened => "The change deletes, skips or weakens tests.",
