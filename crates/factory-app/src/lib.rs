@@ -93,7 +93,6 @@ pub mod terminal;
 pub(crate) mod disk;
 pub mod watch;
 // Text typed and not sent, kept when an outdated tab reloads.
-#[cfg(any(test, feature = "hydrate"))]
 pub(crate) mod unsent;
 #[cfg(feature = "ssr")]
 pub(crate) mod windows;

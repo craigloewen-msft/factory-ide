@@ -717,6 +717,13 @@ fn RequestDetail(request: Request, draft: RwSignal<Option<Estimate>>) -> impl In
     let original = StoredValue::new(request.triage.as_ref().map(|t| t.estimate()));
     let selected = Memo::new(move |_| draft.get().or_else(|| original.get_value()));
     let changed = move || selected.get() != original.get_value();
+    let unsent = Signal::derive(move || {
+        selected
+            .get()
+            .filter(|_| changed())
+            .and_then(|e| serde_json::to_string(&e).ok())
+            .unwrap_or_default()
+    });
     let (reason, set_reason) = signal(String::new());
     let (declining, set_declining) = signal(false);
 
@@ -888,6 +895,15 @@ fn RequestDetail(request: Request, draft: RwSignal<Option<Estimate>>) -> impl In
             })}
             {may_wait.then(|| view! { <Waits id=id.get_value()/> })}
             <Show when=move || open>
+                <crate::unsent::UnsentBox
+                    name=format!("estimate-{}", id.get_value())
+                    held=unsent
+                    put_back=move |held: String| {
+                        if let Ok(kept) = serde_json::from_str::<Estimate>(&held) {
+                            draft.set(Some(kept));
+                        }
+                    }
+                />
                 <div class="estimate-fields row wrap">
                     <label class:edited=move || selected.get().map(|e| e.risk) != original.get_value().map(|e| e.risk)>
                         "Risk"

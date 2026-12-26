@@ -172,10 +172,28 @@ pub fn PullRequestsView() -> impl IntoView {
                             let city = city.get_untracked();
                             let numbers: Vec<u64> = pulls.iter().map(|p| p.number).collect();
                             let all = numbers.clone();
+                            let listed = numbers.clone();
+                            let unsent = Signal::derive(move || {
+                                selected.with(|s| match s.is_empty() {
+                                    true => String::new(),
+                                    false => serde_json::to_string(s).unwrap_or_default(),
+                                })
+                            });
+                            let put_back = move |held: String| {
+                                let mut kept: BTreeSet<u64> =
+                                    serde_json::from_str(&held).unwrap_or_default();
+                                kept.retain(|n| listed.contains(n));
+                                selected.set(kept);
+                            };
+                            let box_name = format!(
+                                "pulls-{}",
+                                city.as_ref().map(CityId::as_str).unwrap_or_default()
+                            );
                             let every = move || {
                                 selected.with(|s| all.iter().all(|n| s.contains(n)))
                             };
                             view! {
+                                <crate::unsent::UnsentBox name=box_name held=unsent put_back=put_back/>
                                 <p class="pulls-count">
                                     <label class="pull-pick-all" title="Tick every pull request">
                                         <input
@@ -329,6 +347,7 @@ fn PullRow(
                 <div class="pull-compose">
                     <textarea
                         class="pull-notes"
+                        name=format!("notes-{number}")
                         rows="3"
                         placeholder="What should the agent look at? (optional) \u{2014} e.g. \
                                      check the login flow at phone width, and whether the \
@@ -443,6 +462,7 @@ fn BatchReview(
         <div class="pulls-batch pull-compose">
             <textarea
                 class="pull-notes"
+                name="notes-batch"
                 rows="2"
                 placeholder="What should the agent look at in each? (optional)"
                 prop:value=move || notes.get()

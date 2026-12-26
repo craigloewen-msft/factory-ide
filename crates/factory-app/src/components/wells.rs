@@ -61,7 +61,7 @@ pub fn SharedResourcesView() -> impl IntoView {
     let revision = RwSignal::new(0_u32);
     let ledger = Resource::new(
         move || revision.get(),
-        |_| async move { shared_resources().await.ok() },
+        |_| crate::unsent::in_background(async move { shared_resources().await.ok() }),
     );
 
     // And bumped on a timer too, so a well that comes up *after* this screen
@@ -587,6 +587,14 @@ fn NewResource(
         }
     });
 
+    // Kept only with text beside it, as on a new order.
+    let unsent = Signal::derive(move || {
+        if image.with(|i| i.trim().is_empty()) && name.with(|n| n.trim().is_empty()) {
+            return String::new();
+        }
+        serde_json::to_string(&(scope.get(), city.get())).unwrap_or_default()
+    });
+
     // What Kingdom knows about the image, which is what saves the user two
     // fields. `None` for anything unrecognised, which simply means he is asked
     // for the port.
@@ -700,6 +708,12 @@ fn NewResource(
                 }
             }
         >
+            <crate::unsent::UnsentBox name="resource-scope" held=unsent put_back=move |held: String| {
+                if let Ok((was_scope, was_city)) = serde_json::from_str(&held) {
+                    scope.set(was_scope);
+                    city.set(was_city);
+                }
+            }/>
             <div class="well-field well-scope">
                 <label>"Shared with"</label>
                 <div class="scope-toggle">

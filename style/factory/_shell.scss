@@ -168,6 +168,13 @@ body.resizing { user-select: none; cursor: col-resize; }
   background: var(--amber-soft); color: var(--amber); border: 1px solid var(--amber);
   border-radius: 6px; padding: 2px 8px; font: inherit; cursor: pointer;
 }
+// Too long for a narrow window: the words give way, the buttons do not.
+.topbar > a { flex: none; white-space: nowrap; }
+.topbar .update-notice.outdated {
+  min-width: 13em;
+  .dot, button { flex: none; }
+  .said { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+}
 .topbar details.update-notice > summary { cursor: pointer; }
 .topbar .update-why {
   position: absolute; top: calc(100% + 8px); right: 0; z-index: 50;

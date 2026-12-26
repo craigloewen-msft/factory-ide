@@ -196,7 +196,7 @@ pub fn fetch_changes(
     looking.set(true);
 
     leptos::task::spawn_local(async move {
-        let fetched = plan_changes(plan.to_string()).await;
+        let fetched = crate::unsent::in_background(plan_changes(plan.to_string())).await;
         if let Ok(fetched) = fetched {
             summary.set(Some(fetched));
         }

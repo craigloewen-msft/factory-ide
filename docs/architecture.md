@@ -837,9 +837,14 @@ replaces the running server with a build of it. In order:
    conversation kept (`factory::runs::was_cut_off`), or starts again if its
    model has changed. A ship that was cut off compiles the work again before it
    lands.
-5. Each tab hears the new build's id on the factory-wide socket and reloads, or
-   offers to when it holds text the user has typed. That text is kept across
-   the reload (`unsent.rs`), and so is what was picked beside it on a new order.
+5. Each page carries the id of the build that served it, and hears the
+   answering build's id on the factory-wide socket. When they differ the tab
+   reloads, once nothing in it is unsent, the server has answered every call it
+   made (but for reads marked `unsent::in_background`), and the user has not
+   pressed a key or clicked for five seconds. Until then the top bar says so and
+   offers to reload at once, which keeps what was typed (`unsent.rs`). A form
+   whose ticks or picks wait for a button puts them in an `UnsentBox`, so that
+   they hold the reload and are kept too.
 
 The version at the top left is how many work items are in the running build: the
 commits with a `Factory-Order:` line, counted once at start from the commit the

@@ -21,7 +21,7 @@ pub(crate) fn watch_items(state: KingdomState) {
     #[cfg(feature = "hydrate")]
     {
         let refresh = move || {
-            leptos::task::spawn_local(async move {
+            leptos::task::spawn_local(crate::unsent::in_background(async move {
                 if let Ok(items) = crate::factory_api::list_items().await {
                     if state.items.with_untracked(|now| now != &items) {
                         state.items.set(items);
@@ -40,7 +40,7 @@ pub(crate) fn watch_items(state: KingdomState) {
                         state.intake_on.set(on);
                     }
                 }
-            });
+            }));
         };
         refresh();
         if let Ok(handle) =

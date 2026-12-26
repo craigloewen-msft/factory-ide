@@ -27,7 +27,7 @@ pub fn DraftCard(
         move || version.get(),
         move |_| {
             let plan = plan.to_string();
-            async move { plan_draft(plan).await.ok().flatten() }
+            crate::unsent::in_background(async move { plan_draft(plan).await.ok().flatten() })
         },
     );
     // Closed by default; remembered here so a re-read of the draft does not

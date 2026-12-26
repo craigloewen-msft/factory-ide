@@ -16,6 +16,10 @@ use leptos_router::path;
 
 /// The HTML document shell wrapped around the app during SSR.
 pub fn shell(options: LeptosOptions) -> impl IntoView {
+    #[cfg(feature = "ssr")]
+    let build = crate::self_update::running_build();
+    #[cfg(not(feature = "ssr"))]
+    let build = String::new();
     view! {
         <!DOCTYPE html>
         <html lang="en">
@@ -26,6 +30,7 @@ pub fn shell(options: LeptosOptions) -> impl IntoView {
                 <link rel="manifest" href="/manifest.webmanifest"/>
                 <link rel="icon" href="/icon.svg" type="image/svg+xml"/>
                 <meta name="theme-color" content="#16181d"/>
+                <meta name=BUILD_META content=build/>
                 <AutoReload options=options.clone()/>
                 <HydrationScripts options/>
                 <MetaTags/>
@@ -36,6 +41,10 @@ pub fn shell(options: LeptosOptions) -> impl IntoView {
         </html>
     }
 }
+
+/// Names the build that served the page, for the page to compare with the one
+/// that answers later.
+const BUILD_META: &str = "factory-build";
 
 /// Width the changes rail beside a work order's logbook opens at.
 ///
@@ -161,8 +170,8 @@ pub struct KingdomState {
     pub intake_on: RwSignal<bool>,
     /// Where the server is in updating itself, refreshed with `items`.
     pub update: RwSignal<factory_core::UpdateStatus>,
-    /// The server restarted into a newer build, and this tab could not reload
-    /// without losing text the user had typed.
+    /// The server restarted into a newer build, and this tab is waiting to
+    /// reload until the user has finished what he is doing in it.
     pub outdated: RwSignal<bool>,
     /// What each plan wants of the user, as the server last said.
     ///
@@ -586,7 +595,7 @@ pub fn App() -> impl IntoView {
     // is looking at another screen entirely.
     watch_kingdom(state);
     #[cfg(feature = "hydrate")]
-    Effect::new(|_| crate::unsent::restore());
+    Effect::new(|_| crate::unsent::start());
 
     // Load any folder the server already has open, so a refresh does not send
     // the user back to the folder picker.
@@ -833,29 +842,87 @@ fn absorb(state: KingdomState, pulse: &factory_core::PlanPulse) -> bool {
         .unwrap_or(false)
 }
 
-/// Hears which build is answering. A different one from before means the
-/// server restarted into a newer version, so this tab's bundle is old: it
-/// reloads, or offers to when that would lose something the user typed.
+/// What a tab does about the build that is answering it.
+#[cfg(any(test, feature = "hydrate"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Freshness {
+    /// The page came from this build.
+    Current,
+    /// The page is old, and nothing is lost by reloading it.
+    Reload,
+    /// The page is old, and the user is not finished with it.
+    Hold,
+}
+
+/// `server` is `None` while no server answers, and empty when it does not know
+/// its build. `unsent` covers what is still on its way to the server. `idle_ms`
+/// is how long ago the user last used the page, if he has.
+#[cfg(any(test, feature = "hydrate"))]
+fn freshness(page: &str, server: Option<&str>, unsent: bool, idle_ms: Option<f64>) -> Freshness {
+    /// So the page does not go from under someone in the middle of using it.
+    const IDLE_MS: f64 = 5_000.0;
+    match server {
+        // Reloading now would replace the page with the browser's error.
+        None => Freshness::Hold,
+        Some(server) if server.is_empty() || server == page => Freshness::Current,
+        Some(_) if unsent || idle_ms.is_some_and(|ms| ms < IDLE_MS) => Freshness::Hold,
+        Some(_) => Freshness::Reload,
+    }
+}
+
+#[cfg(feature = "hydrate")]
+thread_local! {
+    /// The build that is answering, while one is.
+    static ANSWERING: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Hears which build is answering. When it is not the one this page came from,
+/// the tab reloads as soon as the user has nothing to lose by it.
 #[cfg(feature = "hydrate")]
 fn meet_server(state: KingdomState, build: String) {
-    thread_local! {
-        static MET: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
-    }
-    let changed = MET.with(|met| match &*met.borrow() {
-        Some(before) => *before != build,
-        None => false,
-    });
-    if !changed {
-        MET.with(|met| *met.borrow_mut() = Some(build));
+    ANSWERING.set(Some(build));
+    // Already waiting to reload, and looking again by itself.
+    if state.outdated.get_untracked() {
         return;
     }
-    if crate::unsent::any() {
-        if !state.outdated.get_untracked() {
+    let page = web_sys::window()
+        .and_then(|w| w.document())
+        .and_then(|d| {
+            d.query_selector(&format!("meta[name={BUILD_META}]"))
+                .ok()
+                .flatten()
+        })
+        .and_then(|m| m.get_attribute("content"))
+        .unwrap_or_default();
+    // Whether to look again.
+    let look = move || {
+        let next = ANSWERING.with_borrow(|server| {
+            freshness(
+                &page,
+                server.as_deref(),
+                crate::unsent::any(),
+                crate::unsent::idle_ms(),
+            )
+        });
+        if next == Freshness::Reload {
+            if let Some(window) = web_sys::window() {
+                let _ = window.location().reload();
+            }
+        }
+        let hold = next == Freshness::Hold;
+        if state.outdated.get_untracked() != hold {
+            state.outdated.set(hold);
+        }
+        hold
+    };
+    if look() {
+        thread_local! {
+            static KEEPING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        }
+        if !KEEPING.replace(true) {
             crate::unsent::keep_on_leaving();
         }
-        state.outdated.set(true);
-    } else if let Some(window) = web_sys::window() {
-        let _ = window.location().reload();
+        crate::unsent::look_again(1_000, look);
     }
 }
 
@@ -927,6 +994,7 @@ impl KingdomWatch {
         let on_close = Closure::<dyn FnMut()>::new({
             let retry = retry.clone();
             move || {
+                ANSWERING.set(None);
                 let Some(window) = web_sys::window() else {
                     return;
                 };
@@ -985,6 +1053,32 @@ impl Drop for KingdomWatch {
         if let (Some(handle), Some(window)) = (self.retry.take(), web_sys::window()) {
             window.clear_timeout_with_handle(handle);
         }
+    }
+}
+
+#[cfg(test)]
+mod freshness_tests {
+    use super::{freshness, Freshness::*};
+
+    #[test]
+    fn a_page_from_the_answering_build_carries_on() {
+        assert_eq!(freshness("a", Some("a"), false, None), Current);
+        assert_eq!(freshness("a", Some("a"), true, Some(0.0)), Current);
+        assert_eq!(freshness("a", Some(""), false, None), Current);
+    }
+
+    #[test]
+    fn an_old_page_reloads_once_nothing_is_lost_by_it() {
+        assert_eq!(freshness("a", Some("b"), false, None), Reload);
+        assert_eq!(freshness("a", Some("b"), false, Some(5_000.0)), Reload);
+        assert_eq!(freshness("a", Some("b"), true, None), Hold);
+        assert_eq!(freshness("a", Some("b"), true, Some(60_000.0)), Hold);
+        assert_eq!(freshness("a", Some("b"), false, Some(4_999.0)), Hold);
+    }
+
+    #[test]
+    fn a_page_never_reloads_while_no_server_answers() {
+        assert_eq!(freshness("a", None, false, None), Hold);
     }
 }
 

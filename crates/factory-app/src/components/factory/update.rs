@@ -56,6 +56,8 @@ where
     });
 }
 
+const OUTDATED: &str = "The factory was updated · this tab reloads when you finish";
+
 #[component]
 pub fn UpdateNotice() -> impl IntoView {
     let state = expect_context::<KingdomState>();
@@ -64,15 +66,15 @@ pub fn UpdateNotice() -> impl IntoView {
     move || {
         if state.outdated.get() {
             return view! {
-                <span class="stat update-notice">
+                <span class="stat update-notice outdated">
                     <span class="dot amber"></span>
-                    "The factory was updated"
-                    <button on:click=move |_| {
+                    <span class="said" title=OUTDATED>{OUTDATED}</span>
+                    <button title="What you typed and picked is kept." on:click=move |_| {
                         #[cfg(feature = "hydrate")]
                         if let Some(w) = web_sys::window() {
                             let _ = w.location().reload();
                         }
-                    }>"Reload"</button>
+                    }>"Reload now"</button>
                 </span>
             }
             .into_any();

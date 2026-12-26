@@ -2544,6 +2544,23 @@ fn Question(tool_call: ToolCall, plan: Memo<Option<PlanId>>) -> impl IntoView {
     let first = Memo::new(move |_| step.get() == 0);
     let several = count > 1;
 
+    let unsent = Signal::derive(move || {
+        answers.with(|all| {
+            if sent.get() || !all.iter().any(Answering::is_answered) {
+                return String::new();
+            }
+            serde_json::to_string(&(step.get(), all)).unwrap_or_default()
+        })
+    });
+    let put_back = move |held: String| {
+        if let Ok((at, kept)) = serde_json::from_str::<(usize, Vec<Answering>)>(&held) {
+            if kept.len() == count && at < count {
+                answers.set(kept);
+                set_step.set(at);
+            }
+        }
+    };
+
     let submit = move || {
         let Some(plan_id) = plan.get_untracked() else {
             return;
@@ -2572,6 +2589,11 @@ fn Question(tool_call: ToolCall, plan: Memo<Option<PlanId>>) -> impl IntoView {
 
     view! {
         <div class="chat-question" class:answered=move || sent.get()>
+            <crate::unsent::UnsentBox
+                name=format!("answers-{}", tool_call_id.get_value())
+                held=unsent
+                put_back=put_back
+            />
             <div class="question-head">
                 <span class="question-mark">"\u{2637}"</span>
                 <span class="question-who">"The agent asks"</span>
@@ -2658,6 +2680,7 @@ fn Question(tool_call: ToolCall, plan: Memo<Option<PlanId>>) -> impl IntoView {
                             <input
                                 class="prompt-input"
                                 r#type="text"
+                                data-kept=""
                                 placeholder="Or say what you want in your own words\u{2026}"
                                 prop:value=move || {
                                     answers.with(|all| {
@@ -2733,7 +2756,7 @@ fn Question(tool_call: ToolCall, plan: Memo<Option<PlanId>>) -> impl IntoView {
 /// one string, because they are answers to different things: the options are the
 /// agent's guesses, and the words are what it failed to guess. Composing them
 /// happens once, at the end, in [`compose_answer`].
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 struct Answering {
     /// Labels he has chosen, in the order he chose them. A `Vec` rather than a
     /// set because order is meaning here -- "Postgres, then SQLite" is a

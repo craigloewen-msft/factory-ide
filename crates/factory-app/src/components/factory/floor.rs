@@ -11,6 +11,7 @@ use super::{badge_for, project_href, rail_clock, since};
 use crate::app::KingdomState;
 use crate::components::conversation::clock;
 use crate::components::PromptBar;
+use crate::unsent::{UnsentBox, ORDER_PICKS};
 use factory_core::flow::{station_of, Station};
 use factory_core::{Attention, CityId, Plan, PlanStatus, Request, WorkItem};
 use leptos::prelude::*;
@@ -272,8 +273,7 @@ pub fn Floor() -> impl IntoView {
 ///
 /// A reload into a newer build brings typed text back (`unsent.rs`), and an
 /// order that came back without its "Start after" would be filed waiting for
-/// nothing. So the picks are written in a text box of their own, out of sight,
-/// which is kept and filled in again like the one the user types in.
+/// nothing. So the picks are kept with it, in an [`UnsentBox`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct Picks {
     project: Option<CityId>,
@@ -446,20 +446,13 @@ fn OrderComposer() -> impl IntoView {
                     }
                 }
             ></textarea>
-            // Filled only by `unsent.rs`, after the text above.
-            <input
-                type="text"
-                class="picks"
-                hidden
-                prop:value=picks
-                on:input=move |ev| {
-                    if let Some(p) = Picks::unboxed(&event_target_value(&ev)) {
-                        set_project.set(p.project);
-                        set_line.set(p.line);
-                        after.set(p.after);
-                    }
+            <UnsentBox name=ORDER_PICKS held=Signal::derive(picks) put_back=move |held: String| {
+                if let Some(p) = Picks::unboxed(&held) {
+                    set_project.set(p.project);
+                    set_line.set(p.line);
+                    after.set(p.after);
                 }
-            />
+            }/>
             <div class="row wrap">
                 <span class="field">
                     <label class="small muted">"Project"</label>

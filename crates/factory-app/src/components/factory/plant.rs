@@ -45,7 +45,7 @@ pub fn PlantPage() -> impl IntoView {
     let state = expect_context::<KingdomState>();
     let status = LocalResource::new(move || {
         let project = state.project.get().to_query();
-        async move { crate::factory_api::plant_status(project).await }
+        crate::unsent::in_background(async move { crate::factory_api::plant_status(project).await })
     });
 
     #[cfg(feature = "hydrate")]

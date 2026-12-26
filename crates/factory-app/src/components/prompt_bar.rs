@@ -7,13 +7,36 @@
 //! navigating there.
 
 use crate::api::{begin_plan, list_branches, list_models, mount_offers, network_available};
-use crate::app::KingdomState;
+use crate::app::{KingdomState, LaunchIsolation};
+use crate::unsent::UnsentBox;
 use factory_core::{
     City, CityId, CredentialState, Isolation, ModelCatalogue, ModelChoice, ModelEffort,
     ModelOption, WorkspaceMode,
 };
 use leptos::prelude::*;
 use leptos_router::hooks::use_navigate;
+use serde::{Deserialize, Serialize};
+
+/// The isolation picked for a request not started yet, kept with its text when
+/// an outdated tab reloads (`unsent.rs`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct LaunchPicks {
+    /// The project they were picked for. No other gets them.
+    project: CityId,
+    isolation: Option<Isolation>,
+    mounts: Option<Vec<factory_core::services::MountSpec>>,
+}
+
+impl LaunchPicks {
+    /// Empty without `text`, so that picks alone never turn up on a later
+    /// request.
+    fn boxed(&self, text: &str) -> String {
+        if text.trim().is_empty() || (self.isolation.is_none() && self.mounts.is_none()) {
+            return String::new();
+        }
+        serde_json::to_string(self).unwrap_or_default()
+    }
+}
 
 #[component]
 pub fn PromptBar() -> impl IntoView {
@@ -45,12 +68,45 @@ pub fn PromptBar() -> impl IntoView {
             .with(|k| k.city(&id).map(|_| (k.root.clone(), id)))
     });
     let loaded = RwSignal::new(None);
+    // Picks a reload kept, until their project is the target: they can come
+    // back before the project does, and the change of target would drop them.
+    let kept = StoredValue::new(None::<LaunchPicks>);
+    let take_kept = move || {
+        let (_, project) = target.get_untracked()?;
+        let mine = kept.with_value(|k| k.as_ref().is_some_and(|k| k.project == project));
+        mine.then(|| kept.try_update_value(Option::take).flatten())
+            .flatten()
+    };
+    let put_back = move |held: String| {
+        let Ok(picks) = serde_json::from_str(&held) else {
+            return;
+        };
+        kept.set_value(Some(picks));
+        if let Some(picks) = take_kept() {
+            state
+                .isolation
+                .update(|launch| launch.choice = picks.isolation);
+            state.mounts.set(picks.mounts);
+        }
+    };
+    let picks = Signal::derive(move || {
+        let Some(project) = state.selected.get() else {
+            return String::new();
+        };
+        let picks = LaunchPicks {
+            project,
+            isolation: state.isolation.get().choice,
+            mounts: state.mounts.get(),
+        };
+        draft.with(|text| picks.boxed(text))
+    });
     let refresh = move || {
         let Some(key) = target.get_untracked() else {
             return;
         };
         leptos::task::spawn_local(async move {
-            let result = crate::factory_api::project_default(key.1.to_string()).await;
+            let ask = crate::factory_api::project_default(key.1.to_string());
+            let result = crate::unsent::in_background(ask).await;
             if target.try_get_untracked().flatten().as_ref() != Some(&key) {
                 return;
             }
@@ -66,8 +122,12 @@ pub fn PromptBar() -> impl IntoView {
     Effect::new(move |_| {
         target.track();
         loaded.set(None);
-        state.isolation.set(Default::default());
-        state.mounts.set(None);
+        let picks = take_kept();
+        state.isolation.set(LaunchIsolation {
+            choice: picks.as_ref().and_then(|p| p.isolation),
+            ..Default::default()
+        });
+        state.mounts.set(picks.and_then(|p| p.mounts));
         set_showing_isolation.set(false);
         refresh();
     });
@@ -110,6 +170,9 @@ pub fn PromptBar() -> impl IntoView {
                 // lands in the conversation while the model is still thinking.
                 // The conversation itself kicks off the drafting.
                 Ok(plan) => {
+                    // Not before: a request that was refused is still there to
+                    // send again.
+                    set_draft.set(String::new());
                     state.error.set(None);
                     let href = format!("/plan/{}", plan.id);
                     // Insert rather than refetch: opening claimed nothing, so
@@ -142,7 +205,6 @@ pub fn PromptBar() -> impl IntoView {
         if text.is_empty() || !ready.get_untracked() {
             return;
         }
-        set_draft.set(String::new());
         start.dispatch(text);
     };
 
@@ -171,13 +233,14 @@ pub fn PromptBar() -> impl IntoView {
                     on:input=move |ev| set_draft.set(event_target_value(&ev))
                     on:keydown=move |ev| {
                         if ev.key() == "Enter" && !ev.shift_key() {
-                            // Otherwise the newline lands in the box we are
-                            // about to clear.
+                            // Otherwise the newline lands in the box.
                             ev.prevent_default();
                             submit();
                         }
                     }
                 />
+
+                <UnsentBox name="launch-picks" held=picks put_back=put_back/>
 
                 <button
                     class="start-btn"
@@ -1513,5 +1576,28 @@ fn CustomMount(
                 }}
             </ul>
         </div>
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn isolation_picks_are_kept_with_the_text_and_never_without_it() {
+        let picks = LaunchPicks {
+            project: CityId::new("p"),
+            isolation: Some(Isolation::Sealed),
+            mounts: Some(Vec::new()),
+        };
+        let held = picks.boxed("Do it");
+        assert_eq!(serde_json::from_str::<LaunchPicks>(&held).unwrap(), picks);
+        assert_eq!(picks.boxed(" \n"), "");
+        let nothing = LaunchPicks {
+            isolation: None,
+            mounts: None,
+            ..picks
+        };
+        assert_eq!(nothing.boxed("Do it"), "", "nothing was picked");
     }
 }

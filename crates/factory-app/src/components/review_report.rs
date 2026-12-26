@@ -17,6 +17,7 @@
 //! first, `on_archive` files nothing.
 
 use crate::components::Prose;
+use crate::unsent::UnsentBox;
 use factory_core::{
     comments_to_file, Discussion, PullRequestRef, PullRequestReview, ReviewComment, ReviewEvent,
     ReviewThread, ThreadComment,
@@ -106,6 +107,42 @@ pub fn ReviewReport(
     };
     let count = move || chosen().len();
     let (outcome, set_outcome) = signal(ReviewEvent::Comment);
+    // The user's changes to all of that: each comment's tick and text, and the
+    // outcome. They outlive the editor being closed, so they are kept from here.
+    let edits = move || {
+        rows.with_value(|rows| {
+            rows.iter()
+                .map(|(on, text, _)| (on.get(), text.get()))
+                .collect::<Vec<_>>()
+        })
+    };
+    let untouched =
+        originals.with_value(|o| o.iter().map(|c| (true, c.body.clone())).collect::<Vec<_>>());
+    let unsent = move || {
+        let now = (edits(), outcome.get());
+        if now.0 == untouched && now.1 == ReviewEvent::Comment {
+            return String::new();
+        }
+        serde_json::to_string(&now).unwrap_or_default()
+    };
+    let put_back = move |held: String| {
+        let Ok((edits, event)) = serde_json::from_str::<(Vec<(bool, String)>, ReviewEvent)>(&held)
+        else {
+            return;
+        };
+        rows.with_value(|rows| {
+            if rows.len() != edits.len() {
+                return;
+            }
+            for ((on, text, _), (was_on, was)) in rows.iter().zip(edits) {
+                on.set(was_on);
+                text.set(was);
+            }
+            set_outcome.set(event);
+            set_filing.set(true);
+        });
+    };
+    let box_name = format!("review-{}", review.revision);
     // Opens full, for the proposal's reason: reading this is the user's one
     // job at this moment. Collapsible, because the deeds behind it -- the
     // screenshots especially -- are often what he wants to check.
@@ -149,6 +186,7 @@ pub fn ReviewReport(
             <BrowserTests plan=plan/>
 
             <ThreadView discussion=discussion new_ids=new_ids/>
+            <UnsentBox name=box_name held=Signal::derive(unsent) put_back=put_back/>
 
             <Show
                 when=move || filing.get()
@@ -240,6 +278,7 @@ pub fn ReviewReport(
                             </label>
                             <textarea
                                 class="report-comment-text"
+                                data-kept=""
                                 rows="4"
                                 prop:value=move || text.get()
                                 disabled=move || !on.get()

@@ -12,6 +12,7 @@
 
 use crate::app::KingdomState;
 use crate::factory_api::LineCard;
+use crate::unsent::UnsentBox;
 use factory_core::flow::Station;
 use factory_core::{
     CityId, Executor, GatePolicy, Isolation, ModelEffort, ModelOption, Risk, StageKind,
@@ -729,17 +730,39 @@ fn Settings(card: LineCard, reload: Callback<String>) -> impl IntoView {
     let fields = StoredValue::new(fields);
     let (saved, set_saved) = signal(None::<&'static str>);
 
-    let save = Action::new(move |line: &String| {
-        let edits: Vec<(String, String)> = fields.with_value(|fields| {
+    let edits = move || -> Vec<(String, String)> {
+        fields.with_value(|fields| {
             start.with_value(|start| {
                 fields
                     .iter()
                     .zip(start)
-                    .filter(|((_, now), (_, was))| now.get_untracked().trim() != was.as_str())
-                    .map(|((k, now), _)| (k.to_string(), now.get_untracked().trim().to_string()))
+                    .map(|((k, now), (_, was))| (k, now.get().trim().to_string(), was))
+                    .filter(|(_, now, was)| now != *was)
+                    .map(|(k, now, _)| (k.to_string(), now))
                     .collect()
             })
+        })
+    };
+    let unsent = Signal::derive(move || {
+        let edits = edits();
+        if edits.is_empty() {
+            return String::new();
+        }
+        serde_json::to_string(&edits).unwrap_or_default()
+    });
+    let put_back = move |held: String| {
+        let kept: Vec<(String, String)> = serde_json::from_str(&held).unwrap_or_default();
+        fields.with_value(|fields| {
+            for (key, value) in kept {
+                if let Some((_, field)) = fields.iter().find(|(k, _)| *k == key) {
+                    field.set(value);
+                }
+            }
         });
+    };
+
+    let save = Action::new(move |line: &String| {
+        let edits = untrack(edits);
         let line = line.clone();
         async move {
             if edits.is_empty() {
@@ -765,6 +788,7 @@ fn Settings(card: LineCard, reload: Callback<String>) -> impl IntoView {
                 <span>{label}</span>
                 <input
                     inputmode="decimal"
+                    data-kept=""
                     placeholder=hint
                     prop:value=move || s.get()
                     on:input=move |ev| s.set(event_target_value(&ev))
@@ -779,6 +803,7 @@ fn Settings(card: LineCard, reload: Callback<String>) -> impl IntoView {
             ev.prevent_default();
             save.dispatch(key.clone());
         }>
+            <UnsentBox name=format!("settings-{}", line.id) held=unsent put_back=put_back/>
             {number("wip", "Most at once", "no limit")}
             {number("repair_loops", "Repair attempts", "3")}
             <label>
@@ -841,6 +866,7 @@ fn RawEditor(card: LineCard, reload: Callback<String>) -> impl IntoView {
             <summary class="small">{heading}</summary>
             <textarea
                 class="mono"
+                name=card.line.id.clone()
                 rows="18"
                 spellcheck="false"
                 prop:value=move || text.get()

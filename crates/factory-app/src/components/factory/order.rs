@@ -16,6 +16,7 @@ use crate::components::conversation::ConversationOf;
 use crate::components::terminal_view::TerminalView;
 use crate::components::{Conversation, Prose, ReviewReport};
 use crate::factory_api::{ActiveCommand, ConsoleOutput, OutputSource};
+use crate::unsent::UnsentBox;
 use factory_core::{
     CheckOutcome, ItemState, PlanId, ReviewComment, ReviewEvent, StageKind, TrailKind, Verdict,
     WorkItem, WorkItemId,
@@ -1667,6 +1668,14 @@ fn IssueDecision(
     let recommended = verdict.recommendation;
     let comment = RwSignal::new(verdict.comment.clone());
     let close = RwSignal::new(verdict.close);
+    let suggested_close = verdict.close;
+    let unsent_close = Signal::derive(move || {
+        let close = close.get();
+        if close == suggested_close {
+            return String::new();
+        }
+        close.to_string()
+    });
     let note = RwSignal::new(String::new());
     let post = Action::new(move |_: &()| {
         let (id, body, close) = (
@@ -1734,6 +1743,11 @@ fn IssueDecision(
                         />
                         " Close the issue"
                     </label>
+                    <UnsentBox name="close-issue" held=unsent_close put_back=move |held: String| {
+                        if let Ok(was) = held.parse() {
+                            close.set(was);
+                        }
+                    }/>
                     <span class="right"></span>
                     <a class="btn" href=url target="_blank" rel="noopener">"Open on GitHub"</a>
                     <button
@@ -1772,6 +1786,14 @@ pub(crate) fn feedback_at_gate(item: &WorkItem) -> bool {
         && item.stage_kind() == Some(StageKind::Qc)
 }
 
+/// Whether two plans propose the same, whatever the user changed in either.
+fn same_proposal(a: &[factory_core::CommentPlan], b: &[factory_core::CommentPlan]) -> bool {
+    a.len() == b.len()
+        && a.iter()
+            .zip(b)
+            .all(|(a, b)| (&a.id, a.action, &a.fix) == (&b.id, b.action, &b.fix))
+}
+
 /// The feedback on the user's own pull request, at a gate: one card per open
 /// comment with what is proposed for it, its reply editable and ticked to go
 /// out. The item's whole verdict, like [`IssueDecision`].
@@ -1788,6 +1810,24 @@ fn FeedbackDecision(
     use factory_core::FeedbackAction;
     let state = expect_context::<KingdomState>();
     let plan = RwSignal::new(feedback.plan.clone());
+    let proposed = StoredValue::new(feedback.plan.clone());
+    let unsent = Signal::derive(move || {
+        plan.with(|now| {
+            if proposed.with_value(|p| p == now) {
+                return String::new();
+            }
+            serde_json::to_string(now).unwrap_or_default()
+        })
+    });
+    let put_back = move |held: String| {
+        let Ok(kept) = serde_json::from_str::<Vec<factory_core::CommentPlan>>(&held) else {
+            return;
+        };
+        // Design may have answered again since: then these are about its old plan.
+        if proposed.with_value(|p| same_proposal(p, &kept)) {
+            plan.set(kept);
+        }
+    };
     let needs_build =
         Memo::new(move |_| plan.with(|p| p.iter().any(|c| c.action == FeedbackAction::Fix)));
     let note = RwSignal::new(String::new());
@@ -1853,6 +1893,7 @@ fn FeedbackDecision(
                     {(action != FeedbackAction::Resolve).then(|| view! {
                         <textarea
                             class="feedback-reply"
+                            data-kept=""
                             rows="3"
                             prop:value=move || plan.with(|p| p[n].reply.clone())
                             on:input=move |ev| plan.update(|p| p[n].reply = event_target_value(&ev))
@@ -1877,6 +1918,7 @@ fn FeedbackDecision(
                 "Ticked answers are posted on the pull request as you, with your GitHub login. It is never approved or merged."
             </p>
             <ul class="feedback-list">{cards}</ul>
+            <UnsentBox name="feedback" held=unsent put_back=put_back/>
             <div class="row">
                 <span class="right"></span>
                 {move || if !design {
