@@ -362,6 +362,35 @@ async fn run(shop: &Sandbox, cmd: &str) -> String {
     done(Bash.run(input, shop).await)
 }
 
+/// Longer than Git Bash's runtime keeps of an argument (8192) and than Windows
+/// allows a whole command line (32767). Ends by writing `end.txt`.
+fn long_command() -> String {
+    let line = "// it's a \"line\" of $text\n".repeat(600);
+    let mut command = String::new();
+    for n in 0..3 {
+        command += &format!("cat > f{n}.txt <<'E'\n{line}E\n");
+    }
+    command += "printf '%s' 'a\\\\b' > end.txt\n";
+    assert!(command.len() > 40_000);
+    command
+}
+
+/// WO-403: only the first 8 KB ran, and it was reported as a success.
+#[tokio::test]
+#[ignore = "needs WSL, Git for Windows and a Windows Rust toolchain"]
+async fn a_long_command_runs_whole_on_windows() {
+    let repo = windows_repo();
+    let workspace = fresh_worktree(repo.path()).await;
+    let shop = Sandbox::new(workspace.clone());
+    let end = Path::new(&workspace.path).join("end.txt");
+
+    let said = run(&shop, &format!("{}exit 7", long_command())).await;
+    assert!(said.contains("exit code: 7"), "{said}");
+    assert_eq!(std::fs::read_to_string(&end).unwrap(), r"a\\b");
+    let last = std::fs::read_to_string(end.with_file_name("f2.txt")).unwrap();
+    assert_eq!(last.lines().count(), 600);
+}
+
 fn pings() -> usize {
     let out = Command::new("tasklist.exe")
         .args(["/FI", "IMAGENAME eq PING.EXE", "/NH"])
@@ -526,6 +555,16 @@ async fn checks_on_a_windows_project_run_on_windows() {
     let log = std::fs::read_to_string(evidence.path().join(red.log.unwrap())).unwrap();
     assert!(log.contains("host: x86_64-pc-windows-msvc"), "{log}");
     assert!(log.contains(&format!("{}/x", dir.display())), "{log}");
+
+    // A long check fails on its last line, not passes on its first 8 KB.
+    let long = format!("{}exit 3", long_command());
+    let red = crate::factory::executors::confirm_red(&bench, &long, "t").await;
+    assert_eq!(
+        red.unwrap().outcome,
+        factory_core::CheckOutcome::Failed,
+        "it was cut short"
+    );
+    assert!(dir.join("end.txt").is_file());
 
     // Exiting with the helper's own code is still the command's answer.
     let not_runnable = crate::factory::executors::confirm_red(&bench, "exit 126", "t").await;

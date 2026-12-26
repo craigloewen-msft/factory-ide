@@ -637,7 +637,10 @@ The helper has two modes. `serve` is one warm process that answers JSON lines on
 stdin and stdout (`native_ops::helper`). `run` starts one command in Git Bash
 inside a Windows job object, so killing the WSL side ends everything the command
 started. Its command and environment travel in a file, because WSL drops empty
-variables and a review's GitHub lock-out is made of them.
+variables and a review's GitHub lock-out is made of them. The command has a file
+of its own, which a short fixed loader reads, because Git Bash changes a long
+argument without saying so: its runtime keeps only the first 8 KB and halves
+every `\\` (`LOAD_COMMAND` in `windows.rs`).
 
 The server carries the helper's source and builds it with the user's Windows
 Rust (`cargo +stable`), once per version of that source, into

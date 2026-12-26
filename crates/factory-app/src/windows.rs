@@ -103,6 +103,16 @@ impl Project {
         env: Vec<(String, String)>,
     ) -> Result<Vec<String>> {
         let installed = installed()?;
+        let id = format!("run-{}", uuid::Uuid::new_v4());
+        let mut args = args.to_vec();
+        let mut command_file = None;
+        if let ["-c" | "-lc", command, ..] = &mut args[..] {
+            let name = format!("{id}.sh");
+            save_command(&installed.linux.join(&name), command)?;
+            *command = LOAD_COMMAND;
+            let path = format!(r"{}\{name}", installed.windows);
+            command_file = Some((COMMAND_FILE.to_string(), path));
+        }
         let run = Run {
             job: job.to_string(),
             cwd: self
@@ -112,8 +122,7 @@ impl Project {
             args: args
                 .iter()
                 .map(|arg| {
-                    // Only the folder itself, which the terminal passes. A
-                    // command may start with a path and is never rewritten.
+                    // Only the folder itself, which the terminal passes.
                     if Path::new(arg) == cwd {
                         self.translate(arg)
                     } else {
@@ -124,9 +133,10 @@ impl Project {
             env: env
                 .into_iter()
                 .map(|(name, value)| (name, self.translate(&value)))
+                .chain(command_file)
                 .collect(),
         };
-        let spec = format!("run-{}.json", uuid::Uuid::new_v4());
+        let spec = format!("{id}.json");
         std::fs::write(installed.linux.join(&spec), serde_json::to_vec(&run)?)?;
         Ok(vec![
             installed.exe().to_string_lossy().into_owned(),
@@ -134,6 +144,32 @@ impl Project {
             format!(r"{}\{spec}", installed.windows),
         ])
     }
+}
+
+/// Names the file [`LOAD_COMMAND`] reads.
+const COMMAND_FILE: &str = "FACTORY_COMMAND_FILE";
+
+/// What Git Bash is given in place of a command: it runs the one
+/// [`save_command`] wrote, and deletes the file. A command on Bash's own
+/// command line is changed on the way in, in silence: its runtime puts each
+/// argument through a filename glob, which halves `\\` and drops all past 8192
+/// characters. So this must stay short and hold no `\\`. It begins with
+/// [`NOT_RUN`] when it ran nothing, for [`never_ran`].
+const LOAD_COMMAND: &str = concat!(
+    r#"__factory_command=$(<"$FACTORY_COMMAND_FILE") || "#,
+    r#"{ echo "The Windows helper could not run this: its command could not be read" >&2; "#,
+    r#"exit 126; }; /usr/bin/rm -f "$FACTORY_COMMAND_FILE"; unset FACTORY_COMMAND_FILE; "#,
+    r#"eval "${__factory_command%.}""#,
+);
+
+/// Writes `command` for [`LOAD_COMMAND`]. The `.` it takes off again keeps the
+/// newlines at the end, which `$(<file)` drops.
+fn save_command(path: &Path, command: &str) -> Result<()> {
+    if command.contains('\0') {
+        // Bash would leave it out and run the rest.
+        return Err(Error::other("A command cannot contain a NUL character."));
+    }
+    std::fs::write(path, format!("{command}."))
 }
 
 /// An argv, and the environment to give it.
@@ -172,16 +208,18 @@ pub fn never_ran(argv: &[String], code: Option<i32>, stderr: &str) -> Option<Str
     if run != "run" || !exe.ends_with(HELPER) {
         return None;
     }
+    let left = Path::new(exe).with_file_name(spec.rsplit('\\').next()?);
+    let command = left.with_extension("sh");
     if code == Some(NOT_RUN_CODE) {
         if let Some((_, why)) = stderr.rsplit_once(NOT_RUN) {
+            let _ = std::fs::remove_file(command);
             return Some(format!("{NOT_RUN}{}", why.trim()));
         }
     }
     // The helper deletes its spec as it reads it, so one still there means WSL
     // could not start the helper at all.
-    let name = spec.rsplit('\\').next()?;
-    let left = Path::new(exe).with_file_name(name);
     std::fs::remove_file(left).ok()?;
+    let _ = std::fs::remove_file(command);
     let said = stderr.trim();
     Some(format!("WSL could not start the Windows helper. {said}"))
 }
@@ -562,6 +600,8 @@ pub(crate) mod tests {
     fn a_command_the_helper_never_started_is_told_from_one_that_failed() {
         let dir = tempfile::tempdir().unwrap();
         let spec = dir.path().join("run-1.json");
+        let command = dir.path().join("run-1.sh");
+        std::fs::write(&command, "true.").unwrap();
         let argv = [
             dir.path().join(HELPER).to_string_lossy().into_owned(),
             "run".into(),
@@ -570,17 +610,207 @@ pub(crate) mod tests {
         let refused = format!("warning: x\n{NOT_RUN}Git for Windows is not installed\n");
         let why = never_ran(&argv, Some(NOT_RUN_CODE), &refused).unwrap();
         assert_eq!(why, format!("{NOT_RUN}Git for Windows is not installed"));
+        assert!(!command.exists(), "Bash never ran to delete it");
         // The command's own exits, including the code the helper also uses.
         assert_eq!(never_ran(&argv, Some(1), "test failed"), None);
         assert_eq!(never_ran(&argv, Some(NOT_RUN_CODE), "not executable"), None);
         // Its spec was never read, so the helper never ran.
         std::fs::write(&spec, "{}").unwrap();
+        std::fs::write(&command, "true.").unwrap();
         assert!(never_ran(&argv, Some(1), "interop failed")
             .unwrap()
             .contains("interop failed"));
         assert!(!spec.exists(), "it holds the command's environment");
+        assert!(!command.exists());
         let linux = ["bash".to_string(), "-lc".into(), "x".into()];
         assert_eq!(never_ran(&linux, Some(NOT_RUN_CODE), &refused), None);
+    }
+
+    /// What `cmd.exe`, `wslpath` and the built helper are replaced with, so
+    /// [`shell`] can be followed all the way to Bash without Windows.
+    const CMD: &str = "#!/bin/sh\ncase \"$2\" in\n\
+        *LOCALAPPDATA*) echo \"$STAND_IN_DIR\" ;;\n\
+        cargo*) mkdir -p ../target/release\n\
+        cp \"$STAND_IN_DIR/helper\" ../target/release/factory-helper.exe ;;\nesac\n";
+    const WSLPATH: &str = "#!/bin/sh\nprintf '%s\\n' \"$2\" | tr '\\\\' '/'\n";
+    const RUN: &str = "#!/bin/sh\nSTAND_IN_SPEC=$(printf '%s' \"$2\" | tr '\\\\' '/')\n\
+        export STAND_IN_SPEC\n\
+        exec \"$STAND_IN_EXE\" --exact windows::tests::stand_in_helper --nocapture\n";
+
+    /// Not a test of its own: the helper's `run`, started by [`RUN`]. It gives
+    /// Bash its arguments as Git for Windows' Bash receives them. Its runtime
+    /// puts each through a filename glob, which halves `\\` and keeps only what
+    /// fits a buffer of 8192, in silence (`glob.cc` in msys2-runtime 3.6.6).
+    #[test]
+    fn stand_in_helper() {
+        const KEPT: usize = 8186;
+        let Some(spec) = std::env::var_os("STAND_IN_SPEC") else {
+            return;
+        };
+        let dir = std::env::var("STAND_IN_DIR").unwrap();
+        let run: Run = serde_json::from_slice(&std::fs::read(&spec).unwrap()).unwrap();
+        std::fs::remove_file(&spec).unwrap();
+        let received = run.args.iter().map(|arg| {
+            let halved = arg.replace(r"\\", r"\");
+            halved.chars().take(KEPT).collect::<String>()
+        });
+        // Windows opens a path spelled with either slash.
+        let env = run.env.into_iter().map(|(name, value)| {
+            let path = value.starts_with(&dir);
+            (
+                name,
+                if path {
+                    value.replace('\\', "/")
+                } else {
+                    value
+                },
+            )
+        });
+        let status = Command::new("bash")
+            .args(received)
+            .envs(env)
+            .env_remove("STAND_IN_SPEC")
+            .current_dir(run.cwd.to_string_lossy().replace('\\', "/"))
+            .status()
+            .unwrap();
+        std::process::exit(status.code().unwrap_or(1));
+    }
+
+    /// WO-403: a command over 8 KB was cut short and still reported success,
+    /// and `\\` lost a backslash at any length.
+    #[test]
+    fn a_command_reaches_git_bash_whole() {
+        use std::os::unix::fs::PermissionsExt;
+        const NAME: &str = "windows::tests::a_command_reaches_git_bash_whole";
+        let Some(dir) = std::env::var_os("STAND_IN_DIR") else {
+            let dir = tempfile::tempdir().unwrap();
+            for (name, body) in [("cmd.exe", CMD), ("wslpath", WSLPATH), ("helper", RUN)] {
+                let path = dir.path().join(name);
+                std::fs::write(&path, body).unwrap();
+                std::fs::set_permissions(&path, PermissionsExt::from_mode(0o755)).unwrap();
+            }
+            let exe = std::env::current_exe().unwrap();
+            let path = std::env::var("PATH").unwrap();
+            // In a child, so `PATH` is only changed there.
+            let out = Command::new(&exe)
+                .args(["--exact", "--nocapture", NAME])
+                .env("STAND_IN_DIR", dir.path())
+                .env("STAND_IN_EXE", &exe)
+                .env("PATH", format!("{}:{path}", dir.path().display()))
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            return;
+        };
+        let root = Path::new(&dir).join("project");
+        std::fs::create_dir(&root).unwrap();
+        register(&root, root.to_str().unwrap());
+        let mut wrong = vec![];
+        for flag in ["-c", "-lc"] {
+            for files in [0, 400] {
+                let mut command = String::new();
+                for n in 0..files {
+                    command += &format!("cat > f{n} <<'E'\n// it's \"line\" {n}\nE\n");
+                }
+                command += "printf '%s' 'a\\\\b' > end\nexit 7\n";
+                let _ = std::fs::remove_file(root.join("end"));
+                let (argv, env) = shell("job", &root, vec![], &[flag, &command], vec![]).unwrap();
+                let out = Command::new(&argv[0])
+                    .args(&argv[1..])
+                    .envs(env)
+                    .stdin(Stdio::null())
+                    .output()
+                    .unwrap();
+                let end = std::fs::read_to_string(root.join("end")).ok();
+                if out.status.code() != Some(7) || end.as_deref() != Some(r"a\\b") {
+                    wrong.push(format!(
+                        "bash {flag}, {} characters: exit {:?} (wanted 7), last file {end:?}\n{}",
+                        command.len(),
+                        out.status.code(),
+                        String::from_utf8_lossy(&out.stderr)
+                    ));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// Runs Bash with "in" on stdin: its exit code, stdout and stderr.
+    fn bash(args: &[&str], file: Option<&Path>) -> (Option<i32>, String, String) {
+        let mut child = Command::new("bash")
+            .args(args)
+            .envs(file.map(|path| (COMMAND_FILE, path)))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        // One that never reads it may be gone already.
+        let _ = child.stdin.take().unwrap().write_all(b"in\n");
+        let out = child.wait_with_output().unwrap();
+        (
+            out.status.code(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    }
+
+    #[test]
+    fn a_command_read_from_a_file_runs_as_it_would_on_the_command_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("it's \"a\" é $x.sh");
+        for command in [
+            "",
+            "# only a comment",
+            r#"echo 'a\\b' "q\"$HOME" é `echo c` \$x {1,2} %"#,
+            r#"echo "$0" $# "$1""#,
+            "read x; echo \"[$x]\"",
+            "set -e; false; echo no",
+            "trap 'echo bye' EXIT; exit 4",
+            "exec echo hi",
+            "false\n\n",
+            "nosuchcommand",
+            "echo a\nif then\necho b",
+            "if then",
+            // What is at the very end counts: a `\`, and blank lines.
+            "echo a\\",
+            "echo a\\\n",
+            "cat <<E\nhalf\n\n\n",
+            // What the command starts sees nothing of the loader's.
+            "env | grep -ci factory_command",
+        ] {
+            for flag in ["-c", "-lc"] {
+                let (code, stdout, stderr) = bash(&[flag, command, "name", "an arg"], None);
+                save_command(&file, command).unwrap();
+                let loaded = bash(&[flag, LOAD_COMMAND, "name", "an arg"], Some(&file));
+                let expected = (code, stdout, stderr.replace(": -c:", ": eval:"));
+                assert_eq!(loaded, expected, "bash {flag} {command:?}");
+                assert!(!file.exists(), "left behind by {command:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_command_that_cannot_be_read_whole_is_not_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("run-1.sh");
+        let (code, stdout, stderr) = bash(&["-c", LOAD_COMMAND], Some(&file));
+        let argv = [
+            dir.path().join(HELPER).to_string_lossy().into_owned(),
+            "run".into(),
+            r"C:\helper\run-1.json".into(),
+        ];
+        let why = never_ran(&argv, code, &stderr).unwrap();
+        assert_eq!(why, format!("{NOT_RUN}its command could not be read"));
+        assert_eq!(stdout, "");
+
+        assert!(save_command(&file, "echo a\0b").is_err());
+        assert!(!file.exists());
     }
 
     #[test]
