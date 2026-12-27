@@ -202,7 +202,7 @@ pub fn publish_within(plan: &Plan, city_root: Option<&std::path::Path>) {
 ///
 /// [`Plan::for_wire`] trims what the browser does not need; this adds the two
 /// things it needs that the *record* does not have -- ports and shared-service
-/// addresses. Both belong to a running process (a slirp4netns, a Docker
+/// addresses. Both belong to a running process (a relay, a Docker
 /// daemon) rather than to the plan, so neither is stored: a forward or an
 /// address written to disk would name something that stopped answering when
 /// the server did.

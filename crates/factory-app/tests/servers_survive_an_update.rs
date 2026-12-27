@@ -448,6 +448,144 @@ async fn a_sealed_plans_server_keeps_its_port_across_an_update() {
     }
 }
 
+/// Two work orders at once each reach their own servers on the same numbers.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "creates real namespaces; needs slirp4netns, tmux and python3"]
+async fn a_plans_own_port_answers_on_the_same_number_on_the_host() {
+    let scratch = Scratch::new();
+    let [commit, _] = scratch.source();
+    let server = Server::start(&scratch, &commit).await;
+    let (first, a) = server.open_plan("Isolated").await;
+    let (second, b) = server.open_plan("Isolated").await;
+    assert_ne!(a, b, "two plans were given one block");
+    server.serve(&first, &a.to_string()).await;
+    server.serve(&second, &b.to_string()).await;
+    assert!(answers_on_this_machine(a).await, "{}", server.log());
+    assert!(answers_on_this_machine(b).await, "{}", server.log());
+}
+
+/// What a workspace runs to hold a whole block of ports, from the first one.
+const SERVE_BLOCK: &str = r#"
+import http.server, sys, threading
+base = int(sys.argv[1])
+for port in range(base, base + 16):
+    server = http.server.ThreadingHTTPServer(
+        ("127.0.0.1", port), http.server.SimpleHTTPRequestHandler)
+    threading.Thread(target=server.serve_forever).start()
+print("Serving HTTP", flush=True)
+"#;
+
+/// Which ports of that block the workspace's own table says are listening.
+const LISTENING: &str = r#"
+import sys
+base = int(sys.argv[1])
+rows = [row.split() for table in ("tcp", "tcp6")
+        for row in open("/proc/net/" + table).readlines()[1:]]
+ports = {int(row[1].rsplit(":", 1)[1], 16) for row in rows if row[3] == "0A"}
+print("listening:", sorted(p for p in ports if base <= p < base + 16))
+"#;
+
+/// A server that restarts on every address the moment it has answered once.
+const RESTART: &str = r#"
+import socket, sys
+port = int(sys.argv[1])
+def answer(address, text):
+    listener = socket.create_server((address, port))
+    print("Serving HTTP", flush=True)
+    client, _ = listener.accept()
+    client.recv(65536)
+    listener.close()
+    client.sendall(b"HTTP/1.0 200 OK\r\n\r\n" + text)
+    client.close()
+answer("127.0.0.1", b"first")
+answer("0.0.0.0", b"second")
+"#;
+
+/// A stopped server's ports are free again, in its workspace and on this
+/// machine, so a whole block can be used more than once.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "creates real namespaces; needs slirp4netns, tmux and python3"]
+async fn a_stopped_server_releases_its_ports() {
+    let scratch = Scratch::new();
+    let [commit, _] = scratch.source();
+    std::fs::write(scratch.at("dev/shop/serve.py"), SERVE_BLOCK).unwrap();
+    std::fs::write(scratch.at("dev/shop/listening.py"), LISTENING).unwrap();
+    let server = Server::start(&scratch, &commit).await;
+    let (plan, base) = server.open_plan("Isolated").await;
+
+    for round in ["first", "second"] {
+        let serve = json!({
+            "name": "web",
+            "cmd": format!("exec python3 serve.py {base}"),
+            "readiness": {"text": "Serving HTTP"},
+        });
+        server.call(&plan, "tmux_run", serve).await;
+        for port in base..base + 16 {
+            assert!(
+                answers_on_this_machine(port).await,
+                "{round} time: {port} was never forwarded"
+            );
+        }
+
+        let stop = json!({"args": ["kill-window", "-t", "web"]});
+        server.call(&plan, "tmux", stop).await;
+        let stopped = Instant::now();
+        loop {
+            let look = json!({"cmd": format!("python3 listening.py {base}")});
+            let inside = server.call(&plan, "bash", look).await;
+            let outside: Vec<u16> = (base..base + 16)
+                .filter(|p| std::net::TcpStream::connect(("127.0.0.1", *p)).is_ok())
+                .collect();
+            if inside.contains("listening: []") && outside.is_empty() {
+                break;
+            }
+            assert!(
+                stopped.elapsed() < Duration::from_secs(5),
+                "{round} time: the server stopped {:?} ago and its ports are still held.\n\
+                 In the workspace: {inside}\nOn this machine: {outside:?}",
+                stopped.elapsed()
+            );
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }
+}
+
+/// Forwarding a server must not itself take the server's port, or one that
+/// restarts on every address finds it in use.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "creates real namespaces; needs slirp4netns, tmux and python3"]
+async fn a_port_is_released_in_time_for_an_immediate_restart() {
+    let scratch = Scratch::new();
+    let [commit, _] = scratch.source();
+    std::fs::write(scratch.at("dev/shop/restart.py"), RESTART).unwrap();
+    let server = Server::start(&scratch, &commit).await;
+    let (plan, port) = server.open_plan("Isolated").await;
+    let serve = json!({
+        "name": "web",
+        "cmd": format!("exec python3 restart.py {port}"),
+        "readiness": {"text": "Serving HTTP"},
+    });
+    server.call(&plan, "tmux_run", serve).await;
+
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    for expected in ["first", "second"] {
+        let since = Instant::now();
+        let said = loop {
+            let sent = client.get(format!("http://127.0.0.1:{port}/")).send().await;
+            if let Ok(sent) = sent {
+                break sent.text().await.unwrap();
+            }
+            if since.elapsed() > Duration::from_secs(10) {
+                let pane = json!({"args": ["capture-pane", "-p", "-t", "web"]});
+                let pane = server.call(&plan, "tmux", pane).await;
+                panic!("the {expected} server never answered. Its window:\n{pane}");
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        };
+        assert_eq!(said, expected);
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "creates real namespaces; needs slirp4netns, tmux, curl and python3"]
 async fn a_server_in_a_lost_network_is_stopped_and_its_agent_told() {

@@ -85,10 +85,9 @@ pub struct Namespace {
     holder: u32,
     /// The `slirp4netns` process giving that namespace a way out.
     slirp: u32,
-    /// Its JSON control socket, which is how ports get forwarded.
+    /// Its JSON control socket, which answers for as long as it is running.
     api_socket: PathBuf,
-    /// Guest port -> (host port, slirp's id for the forward, and the relay
-    /// standing between them, if one was needed).
+    /// Guest port -> the host port, and the relay carrying its connections.
     forwards: HashMap<u16, Forward>,
     /// The CDP port of each Chrome launched inside this namespace, keyed by
     /// the plan whose session it is.

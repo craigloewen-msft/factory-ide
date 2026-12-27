@@ -97,7 +97,7 @@ pub struct Plan {
     /// Which of this plan's ports are reachable from the host right now.
     ///
     /// **Never persisted meaningfully and never read back from disk as truth.**
-    /// A forward exists only as long as the slirp4netns process holding it, so
+    /// A forward exists only as long as the relay process holding it, so
     /// a record of one restored from a file would name a host port that answers
     /// nothing. It is filled in only on the copy bound for a browser -- see
     /// `events::publish` -- and is empty on the plan Kingdom keeps and stores.

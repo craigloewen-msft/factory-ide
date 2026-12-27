@@ -148,14 +148,9 @@ pub async fn run_inside(
     // entered the mount namespace, where the program has no path. It is not
     // mounted there: a namespace outlives a restart into an update, and would
     // go on running the tools of the program it was made by.
-    let program = helper_binary()
-        .ok_or("this program could not be found to run the tool with")
-        .and_then(|path| {
-            std::fs::File::open(path).map_err(|_| "this program could not be opened")
-        })?;
-    let program_fd = program.as_raw_fd();
+    let program = open_program()?;
     let mut argv = enter;
-    argv.push(format!("/proc/self/fd/{program_fd}"));
+    argv.push(path_of(&program));
     argv.push(FLAG.to_string());
     argv.push(encoded);
 
@@ -165,14 +160,7 @@ pub async fn run_inside(
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
-    // SAFETY: one `fcntl` in the child, which may be called there. It leaves
-    // the file open across the exec.
-    unsafe {
-        command.pre_exec(move || match libc::fcntl(program_fd, libc::F_SETFD, 0) {
-            -1 => Err(std::io::Error::last_os_error()),
-            _ => Ok(()),
-        });
-    }
+    keep_open(&mut command, &program);
 
     let child = command
         .spawn()
@@ -219,6 +207,33 @@ pub async fn run_inside(
     crate::tools::patch::store_clipboards(shop.plan().as_str(), answer.clipboards);
 
     Ok(answer.outcome)
+}
+
+/// This program, opened so that a command can run it from the file rather than
+/// by a path. See [`path_of`] and [`keep_open`], which the command also needs.
+pub(crate) fn open_program() -> Result<std::fs::File, &'static str> {
+    helper_binary()
+        .ok_or("this program could not be found to run the tool with")
+        .and_then(|path| std::fs::File::open(path).map_err(|_| "this program could not be opened"))
+}
+
+/// What a command given `program` by [`keep_open`] runs it as.
+pub(crate) fn path_of(program: &std::fs::File) -> String {
+    format!("/proc/self/fd/{}", program.as_raw_fd())
+}
+
+/// Leaves `program` open in the command. It must stay open here until the
+/// command has been spawned.
+pub(crate) fn keep_open(command: &mut tokio::process::Command, program: &std::fs::File) {
+    let fd = program.as_raw_fd();
+    // SAFETY: one `fcntl` in the child, which may be called there. It leaves
+    // the file open across the exec.
+    unsafe {
+        command.pre_exec(move || match libc::fcntl(fd, libc::F_SETFD, 0) {
+            -1 => Err(std::io::Error::last_os_error()),
+            _ => Ok(()),
+        });
+    }
 }
 
 /// The program to run a tool with: this one, even if its file has since been

@@ -327,9 +327,9 @@ in the worst way, attaching the network and silently not the mounts.
 
 ```mermaid
 flowchart LR
-  K["The user's browser"] -->|"127.0.0.1:47983"| S["slirp4netns (host)"]
-  S -->|"tap0 to 10.0.2.100:3000"| A["the agent's dev server"]
-  H["Kingdom server"] -->|"add_hostfwd / remove_hostfwd"| S
+  K["The user's browser"] -->|"127.0.0.1:47983"| R["relay (in the plan's network, host socket)"]
+  R -->|"127.0.0.1:3000"| A["the agent's dev server"]
+  H["Factory server"] -->|"opens the host port, starts the relay"| R
   H -.->|"polls /proc/holder/net/tcp"| A
 ```
 
@@ -347,8 +347,12 @@ Eight things learned by running it:
   absence is not a compile error, it is a tool that mysteriously will not run.
 - **Port discovery costs one file read.** `/proc/<holder>/net/tcp` read from the
   host *is* the namespace's table. Only state `0A` counts.
-- **A forward can only ever land on `tap0`**, and the relay is written in Rust
-  rather than reaching for `socat`, which would otherwise become a prerequisite.
+- **A forward listens on the host, never in the plan.** The server opens the
+  host port and gives the open socket to a relay in the plan's network, which
+  only connects. slirp4netns can forward ports itself, but only to `tap0`, so a
+  loopback server needed a relay listening there. That held the server's own
+  port: the forward outlived the server, and a restart on `0.0.0.0` failed. The
+  relay is this binary rather than `socat`, which would become a prerequisite.
 - **The namespace lives in a process, not on disk.** A server started afresh has an
   empty registry while plan records still say `Isolated`, so every entry point
   calls `namespaces::ensure` before reading the prefix, and `reclaim_previous`
@@ -767,7 +771,7 @@ flowchart LR
   P2 --> W
   P5 --> W
   K["user's machine"] -->|"direct, via the bridge route"| W
-  K -->|"slirp forwards"| Plans
+  K -->|"forwarded ports"| Plans
 ```
 
 The design turns on **one measurement**, taken from inside a real namespace:

@@ -99,7 +99,9 @@ fn offer_at(path: PathBuf) -> Offer {
     for (plan, namespace) in registry.iter_mut() {
         // The browsers do not outlive the restart, so nor do their ports.
         for (_, port) in namespace.cdp_ports.drain() {
-            namespace.forwards.remove(&port);
+            if let Some(forward) = namespace.forwards.remove(&port) {
+                forward.close();
+            }
         }
         let Some(network) = network_of(namespace.holder) else {
             continue;
@@ -212,8 +214,8 @@ async fn take_over_from(path: &Path) {
     let mut children = Vec::new();
     for mut kept in handover.kept {
         children.extend(kept.processes);
-        let is_whole = network_of(kept.namespace.holder) == Some(kept.network)
-            && net::settle_forwards(&mut kept.namespace).await;
+        let is_whole = network_of(kept.namespace.holder).as_ref() == Some(&kept.network)
+            && net::settle_forwards(&mut kept.namespace, &kept.network).await;
         if !is_whole {
             leptos::logging::warn!("{}'s network did not survive the restart", kept.plan);
             continue;
@@ -256,6 +258,7 @@ mod tests {
             "holder": std::process::id(),
             "slirp": 0,
             "api_socket": "/run/nowhere.sock",
+            // As versions that had slirp hold the host port wrote it.
             "forwards": {"3000": {"host_port": 40001, "id": 5, "relay": null}},
             "wells": {"5432": {"pid": 0, "target": "172.31.4.10:5432"}},
             "workdir": "/work",

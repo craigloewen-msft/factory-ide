@@ -14,11 +14,12 @@ async fn main() {
     use leptos::prelude::*;
     use leptos_axum::{generate_route_list, LeptosRoutes};
 
-    // A hidden, early mode: relay traffic between a bind address and a target
-    // address, then exit. Never reached by the user -- it is how this same
-    // binary is re-spawned, via `nsenter`, *inside* a plan's namespace, to hop
-    // a forwarded port from `tap0` to the loopback address the real server
-    // actually bound. See `factory_app::netns` for why this hop exists at all.
+    // Hidden, early modes: carry connections between a plan's network and
+    // another address, then exit. Never reached by the user -- it is how this
+    // same binary is re-spawned, via `nsenter`, *inside* a plan's namespace.
+    // `--relay` puts a shared service on the plan's loopback, and `--forward`
+    // carries one of the plan's ports out to the host. See
+    // `factory_app::namespaces::net`.
     // Short-circuited ahead of everything else in `main` because none of
     // Axum, Leptos or the model catalogue has any business running in a
     // process whose entire job is one TCP splice.
@@ -30,6 +31,14 @@ async fn main() {
                 std::process::exit(2);
             };
             factory_app::namespaces::net::run_relay(bind, target).await;
+            return;
+        }
+        if args.get(1).map(String::as_str) == Some("--forward") {
+            let Some(guest) = args.get(2).and_then(|port| port.parse().ok()) else {
+                eprintln!("--forward needs <port>");
+                std::process::exit(2);
+            };
+            factory_app::namespaces::net::run_forward(guest).await;
             return;
         }
 

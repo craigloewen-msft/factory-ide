@@ -61,21 +61,18 @@
 //! next door. Measured before it was written: a MongoDB handshake completed
 //! through exactly this hop from inside a real plan.
 //!
-//! It is the same [`spawn_relay`] the forwarding path uses, pointed the other
-//! way -- inwards from the namespace rather than outwards to `tap0`.
+//! # A forward listens on the host, never in the plan
 //!
-//! **A forward needs a relay, because it can only ever land on `tap0`.**
-//! `add_hostfwd` NATs to the namespace's `tap0` address, but almost everything
-//! a plan runs binds `127.0.0.1` instead -- a different socket even inside the
-//! same namespace. Measured directly: slirp accepts a forward to a
-//! loopback-bound server and it then answers nothing, a silent wrong answer
-//! rather than a refusal. [`spawn_relay`] puts this same binary back into the
-//! namespace, in a hidden `--relay` mode (see [`run_relay`]), hopping `tap0:P`
-//! to `127.0.0.1:P` -- on the same port number both sides, which is also what
-//! lets Chrome's own CDP port cross the boundary with no rewriting anywhere.
-//! Skipped when the relay cannot itself bind `tap0:P`: that failure means the
-//! server already answers there directly, and one relay too many would be
-//! wrong rather than merely redundant.
+//! The server opens the host port itself and hands the open socket to a relay
+//! -- this same binary, put into the namespace in a hidden `--forward` mode
+//! (see [`run_forward`]). A socket belongs to the network it was opened in, so
+//! the relay accepts on the host and connects in the plan.
+//!
+//! slirp4netns can forward ports too, but only to `tap0`, and almost everything
+//! a plan runs binds `127.0.0.1` instead. So a relay had to listen on `tap0`,
+//! where it took the port it was forwarding: `/proc/<holder>/net/tcp` showed
+//! it as a listener, so the forward was never removed, and a server restarting
+//! on `0.0.0.0` found its own port in use.
 //!
 //! **The namespace lives in a process, not a name.** A daemon found again by a
 //! stable name -- tmux's socket, most notably -- says nothing about which
@@ -101,7 +98,7 @@ use std::sync::{Mutex, OnceLock};
 /// High enough to sit above anything a project picks for itself, and above the
 /// usual ephemeral range's busiest part, so a forward is unlikely to collide
 /// with a socket the user's own machine opened a moment ago. Collisions are
-/// retried rather than prevented -- see [`Namespace::forward`].
+/// retried rather than prevented -- see [`open_host_port`].
 const HOST_PORT_LOW: u16 = 40000;
 const HOST_PORT_HIGH: u16 = 49999;
 
@@ -129,8 +126,8 @@ const NEVER_FORWARD: &[u16] = &[];
 
 /// The address slirp4netns gives the namespace on `tap0`.
 ///
-/// Fixed by slirp's own defaults rather than chosen here, and named so the
-/// forwarding call and any future diagnostic cannot drift apart.
+/// Fixed by slirp's own defaults rather than chosen here. A server may listen
+/// on it instead of the loopback, so a forward tries both.
 const GUEST_ADDR: &str = "10.0.2.100";
 
 /// One shared service standing on a plan's own loopback.
@@ -158,12 +155,10 @@ pub(super) struct Well {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(super) struct Forward {
     pub(super) host_port: u16,
-    /// slirp's own handle for this rule, needed to remove it again.
-    id: i64,
-    /// The relay's pid, inside the namespace, hopping `tap0:guest_port` to
-    /// `127.0.0.1:guest_port` -- present only when one was needed. See
-    /// [`relay_needed`] for when it is not: a server that already bound
-    /// `0.0.0.0` or `tap0` itself needs no help reaching the forward.
+    /// The process carrying its connections, which holds the host port open.
+    ///
+    /// `None` only in a handover from a version that had slirp hold the port:
+    /// see [`settle_forwards`].
     pub(super) relay: Option<u32>,
 }
 
@@ -261,7 +256,7 @@ pub fn forwards_of(plan: &PlanId) -> Vec<(u16, u16)> {
 /// Returns true when anything changed, so the caller can avoid publishing an
 /// event for a poll that found nothing.
 pub async fn reconcile(plan: &PlanId) -> bool {
-    let (listening, known, api_socket, holder, cdp, host_ports) = {
+    let (listening, known, holder, cdp, host_ports) = {
         let registry = lock();
         let Some(namespace) = registry.get(plan) else {
             return false;
@@ -269,7 +264,6 @@ pub async fn reconcile(plan: &PlanId) -> bool {
         (
             namespace.listeners(),
             namespace.forwards.clone(),
-            namespace.api_socket.clone(),
             namespace.holder,
             namespace.cdp_ports.values().copied().collect::<Vec<u16>>(),
             namespace.host_ports,
@@ -280,28 +274,21 @@ pub async fn reconcile(plan: &PlanId) -> bool {
     let mut changed = false;
 
     // Gone: the agent stopped its server, so the host port must stop answering.
-    for guest in &gone {
-        let Some(forward) = known.get(guest) else {
-            continue;
-        };
-        if remove_hostfwd(&api_socket, forward.id).await.is_ok() {
-            if let Some(pid) = forward.relay {
-                kill(pid);
+    // Told to stop and forgotten under one lock, so a restart into an update
+    // cannot hand on a forward that is already closing.
+    if let Some(ns) = lock().get_mut(plan) {
+        for guest in &gone {
+            if let Some(forward) = ns.forwards.remove(guest) {
+                forward.close();
+                changed = true;
             }
-            if let Some(ns) = lock().get_mut(plan) {
-                ns.forwards.remove(guest);
-            }
-            changed = true;
         }
     }
 
     // New: something started listening, so give it a door on the host.
     for guest in new {
-        if let Some(forward) = add_forward(&api_socket, holder, guest, host_ports).await {
-            if let Some(ns) = lock().get_mut(plan) {
-                ns.forwards.insert(guest, forward);
-                changed = true;
-            }
+        if let Some(forward) = add_forward(holder, guest, host_ports).await {
+            changed |= record_forward(plan, holder, guest, forward, |_| {});
         }
     }
 
@@ -394,8 +381,49 @@ fn watchers() -> &'static Mutex<std::collections::HashSet<PlanId>> {
     WATCHERS.get_or_init(|| Mutex::new(std::collections::HashSet::new()))
 }
 
-/// Picks a free host port, asks slirp to forward it, and puts the relay in
-/// place that lets the forward actually answer.
+impl Forward {
+    /// Closes the host port. Connections already open run to their end.
+    pub(super) fn close(&self) {
+        if let Some(relay) = self.relay {
+            // SAFETY: a signal to a process this module started.
+            unsafe { libc::kill(relay as i32, libc::SIGTERM) };
+        }
+    }
+}
+
+/// Forwards a plan's port to a free port on the host.
+async fn add_forward(holder: u32, guest: u16, host_ports: Option<u16>) -> Option<Forward> {
+    let listener = open_host_port(guest, host_ports)?;
+    start_forward(holder, guest, listener).await
+}
+
+/// Records a forward, along with whatever `also` notes about it. If the
+/// namespace it leads into was closed while it was being made, nothing would
+/// ever end it, so it is ended here instead.
+fn record_forward(
+    plan: &PlanId,
+    holder: u32,
+    guest: u16,
+    forward: Forward,
+    also: impl FnOnce(&mut Namespace),
+) -> bool {
+    let mut registry = lock();
+    match registry.get_mut(plan) {
+        Some(namespace) if namespace.holder == holder => {
+            namespace.forwards.insert(guest, forward);
+            also(namespace);
+            true
+        }
+        _ => {
+            if let Some(relay) = forward.relay {
+                kill(relay);
+            }
+            false
+        }
+    }
+}
+
+/// Opens a port on the host for a plan's port `guest`.
 ///
 /// The retry is the point. A host port is chosen at random rather than
 /// allocated, so two plans can pick the same number; rather than coordinate,
@@ -405,73 +433,43 @@ fn watchers() -> &'static Mutex<std::collections::HashSet<PlanId>> {
 /// A port in the plan's own block (`host_ports`) asks for its own number
 /// first. If something else has taken it since, a random one is still better
 /// than no forward: the user can open the server from the ports badge.
-async fn add_forward(
-    api_socket: &std::path::Path,
-    holder: u32,
-    guest: u16,
-    host_ports: Option<u16>,
-) -> Option<Forward> {
+fn open_host_port(guest: u16, host_ports: Option<u16>) -> Option<std::net::TcpListener> {
     let keeps_number = host_ports.is_some_and(|first| in_block(first, guest));
-    for attempt in 0..PORT_ATTEMPTS {
-        let host_port = if keeps_number && attempt == 0 {
-            guest
-        } else {
-            random_port()
-        };
-        // Bind it ourselves first. slirp would tell us too, but this also
-        // catches a port some *other* program on the machine holds, which is
-        // the collision that matters to the user. Dropped immediately: this is
-        // a test for "is anyone there", and slirp needs the port free to take.
-        if std::net::TcpListener::bind(("127.0.0.1", host_port)).is_err() {
-            continue;
-        }
-        if let Ok(id) = add_hostfwd(api_socket, host_port, guest).await {
-            if keeps_number && host_port != guest {
-                leptos::logging::warn!(
-                    "port {guest} is taken on this machine, so a plan's server on it \
-                     was forwarded to {host_port} instead"
-                );
-            }
-            let relay = spawn_relay(holder, guest).await;
-            return Some(Forward {
-                host_port,
-                id,
-                relay,
-            });
+    if keeps_number {
+        if let Ok(listener) = std::net::TcpListener::bind(("127.0.0.1", guest)) {
+            return Some(listener);
         }
     }
-    None
+    let listener = open_random_port()?;
+    if keeps_number {
+        leptos::logging::warn!(
+            "port {guest} is taken on this machine, so a plan's server on it \
+             was forwarded to {} instead",
+            listener.local_addr().ok()?.port()
+        );
+    }
+    Some(listener)
 }
 
-/// Puts a relay in the namespace that hops `tap0:guest` to `127.0.0.1:guest`,
-/// unless the server is already reachable on `tap0` without one.
-///
-/// **Why this exists at all.** `add_hostfwd` can only ever land traffic on
-/// `tap0` -- that is the interface slirp4netns gave the namespace, and the
-/// only address it knows how to NAT to. Almost everything a plan runs binds
-/// `127.0.0.1` instead, because that is the ordinary default for a dev server,
-/// and `tap0` and `127.0.0.1` are different sockets even inside the same
-/// namespace. Measured directly: a forward to a loopback-bound server accepts
-/// the rule from slirp and then answers nothing. The relay is the missing hop.
-///
-/// **Why the bind conflict is the detector, not a special case.** If the
-/// relay's own attempt to bind `tap0:guest` fails, something is *already*
-/// listening there -- the plan's own server bound `0.0.0.0` or `tap0` itself --
-/// and forwarding straight to it is both correct and simpler than asking first.
-/// One test ("can I bind this address") distinguishes the two cases without
-/// guessing from a project's own configuration.
-///
-/// Spawned as this same binary, re-entered into the namespace by `nsenter`,
-/// rather than `socat`: `socat` is not a listed prerequisite in AGENTS.md, and
-/// this keeps that list from growing by one for a job the binary can do
-/// itself. See `main.rs`'s `--relay` mode.
-async fn spawn_relay(holder: u32, guest: u16) -> Option<u32> {
-    spawn_relay_between(
-        holder,
-        &format!("{GUEST_ADDR}:{guest}"),
-        &format!("127.0.0.1:{guest}"),
-    )
-    .await
+fn open_random_port() -> Option<std::net::TcpListener> {
+    (0..PORT_ATTEMPTS).find_map(|_| std::net::TcpListener::bind(("127.0.0.1", random_port())).ok())
+}
+
+/// Starts the relay that carries connections from `listener`, a socket on the
+/// host, to port `guest` in the plan's network. See [`run_forward`].
+async fn start_forward(
+    holder: u32,
+    guest: u16,
+    listener: std::net::TcpListener,
+) -> Option<Forward> {
+    let host_port = listener.local_addr().ok()?.port();
+    let socket = std::os::fd::OwnedFd::from(listener);
+    let mode = ["--forward", &guest.to_string()];
+    let relay = spawn_relay(holder, &mode, socket.into()).await?;
+    Some(Forward {
+        host_port,
+        relay: Some(relay),
+    })
 }
 
 /// The argv that starts one relay inside a plan's namespace.
@@ -479,61 +477,58 @@ async fn spawn_relay(holder: u32, guest: u16) -> Option<u32> {
 /// Split out from the spawning so the *direction of travel* can be tested
 /// without a kernel, which is worth a test of its own: a relay with its bind
 /// and target the wrong way round starts happily, listens on an address
-/// nothing uses, and does nothing at all. Both callers pass addresses that
-/// look alike, so the mistake would be invisible in review.
-fn relay_argv(holder: u32, exe: &str, bind: &str, target: &str) -> Vec<String> {
-    vec![
+/// nothing uses, and does nothing at all.
+///
+/// This binary rather than `socat`: `socat` is not a listed prerequisite in
+/// AGENTS.md, and the binary can do the job itself.
+fn relay_argv(holder: u32, exe: &str, mode: &[&str]) -> Vec<String> {
+    let mut argv = vec![
         "nsenter".to_string(),
         "--preserve-credentials".to_string(),
         format!("--user=/proc/{holder}/ns/user"),
         format!("--net=/proc/{holder}/ns/net"),
         "--".to_string(),
         exe.to_string(),
-        "--relay".to_string(),
-        bind.to_string(),
-        target.to_string(),
-    ]
+    ];
+    argv.extend(mode.iter().map(|arg| arg.to_string()));
+    argv
 }
 
-/// Spawns one relay inside a plan's namespace, from any address to any other.
+/// Starts this binary inside a plan's network in one of its relay modes.
 ///
-/// The general form of [`spawn_relay`], which travels outwards to `tap0`, and
-/// of [`open_wells`], which travels inwards from the loopback. Returns the pid
-/// only when the process is still alive after its bind: an immediate exit means
-/// the bind was refused, and what that *means* differs between the two callers,
-/// so each interprets `None` for itself.
-async fn spawn_relay_between(holder: u32, bind: &str, target: &str) -> Option<u32> {
-    let exe = std::env::current_exe().ok()?;
-    let argv = relay_argv(holder, &exe.to_string_lossy(), bind, target);
+/// Returns the pid only when the process is still alive a moment later: an
+/// immediate exit means it could not be started or, for a well, that the
+/// address it was to listen on is taken, and the caller must not claim it
+/// works.
+async fn spawn_relay(holder: u32, mode: &[&str], stdin: std::process::Stdio) -> Option<u32> {
+    use crate::tools::inside;
 
-    let mut child = tokio::process::Command::new(&argv[0])
+    // Run from an open file: a rebuild may have replaced this program on disk
+    // since it started, which leaves its old path naming nothing.
+    let program = inside::open_program().ok()?;
+    let argv = relay_argv(holder, &inside::path_of(&program), mode);
+
+    let mut command = tokio::process::Command::new(&argv[0]);
+    command
         .args(&argv[1..])
-        .stdin(std::process::Stdio::null())
+        .stdin(stdin)
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
-        .kill_on_drop(false)
-        .spawn()
-        .ok()?;
+        .kill_on_drop(false);
+    inside::keep_open(&mut command, &program);
+    let mut child = command.spawn().ok()?;
+    // This holds a forward's host port open for as long as it lives.
+    drop(command);
     let pid = child.id()?;
 
-    // Give the relay a moment to either settle into `accept()` or fail its
-    // bind. Short: this only has to outlast the bind syscall, not the
-    // process's whole life, and every forward already waits on this before it
-    // is usable.
+    // Short: this only has to outlast the bind syscall, not the process's
+    // whole life, and every forward already waits on this before it is usable.
     tokio::time::sleep(std::time::Duration::from_millis(150)).await;
 
     match child.try_wait() {
-        // Exited already -- the bind was refused, because something is already
-        // listening there. For a forward that is the server itself on `tap0`
-        // and no relay is wanted; for a well it means the address is taken and
-        // the caller must not claim it works.
         Ok(Some(_)) => None,
-        // Still running: the bind succeeded and it is now relaying.
         Ok(None) => Some(pid),
-        // Could not even ask -- treat as "no relay", the safer default: a
-        // forward with no relay either works already or answers nothing, and
-        // the latter is diagnosable, where a relay pid we cannot account for
-        // is a leak.
+        // Could not even ask. A relay we cannot account for is a leak.
         Err(_) => {
             kill(pid);
             None
@@ -783,9 +778,8 @@ impl Namespace {
         // match against after the kills have started.
         let theirs = std::fs::read_link(format!("/proc/{}/ns/net", self.holder)).ok();
 
-        // Relays first: each is a child of nothing but its own bind, and
-        // killing it before the holder avoids a moment where the relay is
-        // still accepting into a namespace whose holder is already gone.
+        // Relays first: killing each before the holder avoids a moment where it
+        // is still accepting into a namespace whose holder is already gone.
         for forward in self.forwards.values() {
             if let Some(pid) = forward.relay {
                 kill(pid);
@@ -1108,33 +1102,6 @@ async fn wait_for_holder(holder: u32, ready: &str) -> bool {
     false
 }
 
-/// Asks slirp4netns to open a door from the host into the namespace.
-///
-/// The wire is one JSON object in, one JSON object out, over a UNIX socket --
-/// exercised by hand against slirp 1.3.4 before this was written.
-async fn add_hostfwd(
-    api_socket: &std::path::Path,
-    host_port: u16,
-    guest_port: u16,
-) -> Result<i64, String> {
-    let request = serde_json::json!({
-        "execute": "add_hostfwd",
-        "arguments": {
-            "proto": "tcp",
-            "host_addr": "127.0.0.1",
-            "host_port": host_port,
-            "guest_addr": GUEST_ADDR,
-            "guest_port": guest_port,
-        }
-    });
-    let reply = ask(api_socket, &request).await?;
-    reply
-        .get("return")
-        .and_then(|r| r.get("id"))
-        .and_then(serde_json::Value::as_i64)
-        .ok_or_else(|| format!("slirp refused the forward: {reply}"))
-}
-
 async fn remove_hostfwd(api_socket: &std::path::Path, id: i64) -> Result<(), String> {
     let request = serde_json::json!({
         "execute": "remove_hostfwd",
@@ -1143,12 +1110,14 @@ async fn remove_hostfwd(api_socket: &std::path::Path, id: i64) -> Result<(), Str
     ask(api_socket, &request).await.map(|_| ())
 }
 
-/// Makes slirp's forwards and the record of them agree, by dropping whatever
-/// only one of them has. False when slirp does not answer.
+/// Checks that a namespace taken over from the program this one replaced still
+/// has its way out, and that each of its forwards is still carried. False when
+/// slirp does not answer.
 ///
-/// They can differ after a restart: a browser's forward is dropped from the
-/// record, and one being added or removed at that moment is in only one place.
-pub(super) async fn settle_forwards(namespace: &mut Namespace) -> bool {
+/// A version before [`run_forward`] had slirp hold the host ports, with a relay
+/// listening inside the namespace. Those are closed, and opened again on the
+/// same host port the way they are made now.
+pub(super) async fn settle_forwards(namespace: &mut Namespace, network: &std::path::Path) -> bool {
     let request = serde_json::json!({ "execute": "list_hostfwd" });
     let asked = ask(&namespace.api_socket, &request);
     let answered = tokio::time::timeout(std::time::Duration::from_secs(5), asked).await;
@@ -1159,18 +1128,32 @@ pub(super) async fn settle_forwards(namespace: &mut Namespace) -> bool {
     let Some(entries) = entries.or(reply["entries"].as_array()) else {
         return false;
     };
-    let standing: Vec<i64> = entries.iter().filter_map(|e| e["id"].as_i64()).collect();
+    for id in entries.iter().filter_map(|e| e["id"].as_i64()) {
+        let _ = remove_hostfwd(&namespace.api_socket, id).await;
+    }
+    let held_by_slirp = |port: u16| entries.iter().any(|e| e["host_port"] == port);
 
-    namespace.forwards.retain(|_, forward| {
-        let stands = standing.contains(&forward.id);
-        if let (false, Some(relay)) = (stands, forward.relay) {
-            kill(relay);
+    for (guest, forward) in std::mem::take(&mut namespace.forwards) {
+        let host_port = forward.host_port;
+        let settled = if held_by_slirp(host_port) {
+            if let Some(relay) = forward.relay {
+                kill(relay);
+            }
+            match std::net::TcpListener::bind(("127.0.0.1", host_port)) {
+                Ok(listener) => start_forward(namespace.holder, guest, listener).await,
+                Err(_) => None,
+            }
+        } else {
+            let relay = forward.relay.map(|pid| format!("/proc/{pid}/ns/net"));
+            let carried = relay
+                .and_then(|path| std::fs::read_link(path).ok())
+                .is_some_and(|its| its == network);
+            carried.then_some(forward)
+        };
+        // One that is dropped here is made afresh by the watcher.
+        if let Some(forward) = settled {
+            namespace.forwards.insert(guest, forward);
         }
-        stands
-    });
-    let known: Vec<i64> = namespace.forwards.values().map(|f| f.id).collect();
-    for id in standing.iter().filter(|id| !known.contains(id)) {
-        let _ = remove_hostfwd(&namespace.api_socket, *id).await;
     }
     true
 }
@@ -1211,17 +1194,9 @@ async fn ask(
 /// Runs this process as a relay: one TCP splice from `bind` to `target`, and
 /// nothing else.
 ///
-/// This is the whole reason `main.rs` has a `--relay` mode instead of shipping
-/// a second binary or reaching for `socat`: entered via `nsenter` into a plan's
-/// namespace, this binds `tap0` at the forwarded port and pipes every
-/// connection straight through to the loopback address the plan's own server
-/// actually bound. See [`spawn_relay`] for why the hop exists at all -- in
-/// short, `add_hostfwd` can only ever land on `tap0`, and almost nothing binds
-/// that address.
-///
-/// Never returns under ordinary operation: it serves connections until killed,
-/// which is what [`Namespace::tear_down`], `reconcile`'s removal arm and
-/// [`reclaim_previous`] all do to end its life.
+/// This is how a shared service stands on a plan's own loopback; see
+/// [`open_wells`]. Never returns: it serves connections until killed, which is
+/// what [`Namespace::tear_down`] and [`reclaim_previous`] do to end its life.
 pub async fn run_relay(bind: &str, target: &str) {
     let listener = match tokio::net::TcpListener::bind(bind).await {
         Ok(listener) => listener,
@@ -1230,25 +1205,80 @@ pub async fn run_relay(bind: &str, target: &str) {
             std::process::exit(1);
         }
     };
+    relay(listener, vec![target.to_string()], std::future::pending()).await;
+}
 
-    let target = target.to_string();
-    loop {
-        let Ok((mut inbound, _)) = listener.accept().await else {
-            continue;
-        };
-        let target = target.clone();
-        tokio::spawn(async move {
-            let mut outbound = match tokio::net::TcpStream::connect(&target).await {
-                Ok(outbound) => outbound,
-                Err(e) => {
-                    // Closing the client with no word reads, at the far end, as
-                    // a protocol error; say here which address was dead.
-                    eprintln!("relay -> {target}: {e}");
-                    return;
-                }
-            };
-            let _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await;
+/// Runs this process as the relay behind one forward: it accepts from the host
+/// socket it was given as its standard input, and connects to `guest` in the
+/// network it was started in. It listens on nothing itself, so the port stays
+/// the plan's own.
+///
+/// SIGTERM closes the host port and lets the open connections finish; a second
+/// one ends it at once.
+pub async fn run_forward(guest: u16) {
+    use std::os::fd::FromRawFd as _;
+    use tokio::signal::unix::{signal, SignalKind};
+
+    // SAFETY: standard input is open, and nothing else in this process uses it.
+    let listener = unsafe { std::net::TcpListener::from_raw_fd(0) };
+    let ready = listener
+        .set_nonblocking(true)
+        .and_then(|()| tokio::net::TcpListener::from_std(listener))
+        .and_then(|listener| {
+            let term = || signal(SignalKind::terminate());
+            Ok((listener, term()?, term()?))
         });
+    let (listener, mut stop, mut end) = match ready {
+        Ok(ready) => ready,
+        Err(e) => {
+            eprintln!("could not forward to {guest}: {e}");
+            std::process::exit(1);
+        }
+    };
+
+    let targets = ["127.0.0.1", GUEST_ADDR].map(|address| format!("{address}:{guest}"));
+    tokio::select! {
+        () = relay(listener, targets.to_vec(), async { stop.recv().await; }) => {}
+        () = async { end.recv().await; end.recv().await; } => {}
+    }
+}
+
+/// Carries each connection `listener` takes to the first of `targets` that
+/// accepts it. On `stop` it stops listening, and returns when the connections
+/// it already has are done.
+async fn relay(
+    listener: tokio::net::TcpListener,
+    targets: Vec<String>,
+    stop: impl std::future::Future<Output = ()>,
+) {
+    let mut connections = tokio::task::JoinSet::new();
+    tokio::pin!(stop);
+    loop {
+        tokio::select! {
+            () = &mut stop => break,
+            accepted = listener.accept() => {
+                if let Ok((inbound, _)) = accepted {
+                    connections.spawn(carry(inbound, targets.clone()));
+                }
+            }
+            Some(_) = connections.join_next() => {}
+        }
+    }
+    drop(listener);
+    while connections.join_next().await.is_some() {}
+}
+
+async fn carry(mut inbound: tokio::net::TcpStream, targets: Vec<String>) {
+    for target in &targets {
+        match tokio::net::TcpStream::connect(target).await {
+            Ok(mut outbound) => {
+                let _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await;
+                return;
+            }
+            // Closing the client with no word reads, at the far end, as a
+            // protocol error; say here which address was dead.
+            Err(e) => eprintln!("relay -> {target}: {e}"),
+        }
     }
 }
 
@@ -1334,7 +1364,8 @@ pub async fn open_wells(plan: &PlanId, services: &[(String, u16)]) -> Vec<String
             continue;
         }
         let bind = format!("127.0.0.1:{port}");
-        let Some(pid) = spawn_relay_between(holder, &bind, target).await else {
+        let mode = ["--relay", bind.as_str(), target.as_str()];
+        let Some(pid) = spawn_relay(holder, &mode, std::process::Stdio::null()).await else {
             // The bind was refused, so this port is *not* answering on the
             // loopback and must not be recorded as if it were. The caller
             // falls back to the container address, which is what every plan
@@ -1459,10 +1490,9 @@ pub(crate) fn forget_namespace(plan: &PlanId) {
 /// has a namespace: chromiumoxide reads the DevTools URL Chrome prints to its
 /// own stderr and connects to whatever address it says, which is
 /// `127.0.0.1:<port>` -- true inside the namespace and false for the host
-/// client that actually issues CDP calls. A *known* port lets the relay (see
-/// [`spawn_relay`]) put the same number on `tap0`, so the URL Chrome printed is
-/// already correct from the host and chromiumoxide's ordinary `connect()` path
-/// needs no rewriting.
+/// client that actually issues CDP calls. A *known* port can be forwarded to
+/// the same number on the host, so the URL Chrome printed is already correct
+/// there and chromiumoxide's ordinary `connect()` path needs no rewriting.
 ///
 /// Idempotent for a given plan: a session relaunching keeps its previous port
 /// rather than drawing a new one and leaving the old forward stranded.
@@ -1483,37 +1513,15 @@ pub async fn reserve_cdp_port(plan: &PlanId) -> Option<u16> {
         namespace.holder
     };
 
-    let api_socket = api_socket_path(&owner);
-    for _ in 0..PORT_ATTEMPTS {
-        let port = random_port();
-        // Free on the host first, as `add_forward` checks: slirp would refuse
-        // a port another program holds, but this costs nothing and keeps the
-        // number Chrome is handed one that is really ours.
-        if std::net::TcpListener::bind(("127.0.0.1", port)).is_err() {
-            continue;
-        }
-        // Bound directly rather than through the relay's own retry: the port
-        // has to be free on *both* the namespace's tap0 test the relay will
-        // make and the loopback address Chrome will actually bind, and
-        // drawing it here keeps that single choice in one place.
-        if add_hostfwd(&api_socket, port, port).await.is_ok() {
-            let relay = spawn_relay(holder, port).await;
-            let mut registry = lock();
-            if let Some(namespace) = registry.get_mut(&owner) {
-                namespace.cdp_ports.insert(plan.clone(), port);
-                namespace.forwards.insert(
-                    port,
-                    Forward {
-                        host_port: port,
-                        id: 0,
-                        relay,
-                    },
-                );
-            }
-            return Some(port);
-        }
-    }
-    None
+    // Drawn from what is free on the host. Inside, the plan is as unlikely to
+    // hold it as anything on the host was.
+    let listener = open_random_port()?;
+    let port = listener.local_addr().ok()?.port();
+    let forward = start_forward(holder, port, listener).await?;
+    record_forward(&owner, holder, port, forward, |namespace| {
+        namespace.cdp_ports.insert(plan.clone(), port);
+    })
+    .then_some(port)
 }
 
 #[cfg(test)]
@@ -1806,7 +1814,6 @@ mod tests {
             3000,
             Forward {
                 host_port: 40001,
-                id: 1,
                 relay: None,
             },
         );
@@ -1814,7 +1821,6 @@ mod tests {
             9222,
             Forward {
                 host_port: 40002,
-                id: 2,
                 relay: Some(9999),
             },
         );
@@ -1822,7 +1828,6 @@ mod tests {
             9333,
             Forward {
                 host_port: 40003,
-                id: 3,
                 relay: Some(9998),
             },
         );
@@ -1854,12 +1859,11 @@ mod tests {
     #[test]
     fn a_cdp_forward_is_left_alone_while_chrome_starts() {
         let mut known = HashMap::new();
-        for (guest, id) in [(3000, 1), (9222, 2), (4000, 3)] {
+        for guest in [3000, 9222, 4000] {
             known.insert(
                 guest,
                 Forward {
                     host_port: 40000 + guest,
-                    id,
                     relay: None,
                 },
             );
@@ -1916,8 +1920,7 @@ mod tests {
         let argv = relay_argv(
             4242,
             "/usr/bin/kingdom",
-            "127.0.0.1:27017",
-            "172.31.4.10:27017",
+            &["--relay", "127.0.0.1:27017", "172.31.4.10:27017"],
         );
 
         // Entered into the plan's namespace, or it would bind the user's own
@@ -1932,23 +1935,57 @@ mod tests {
         assert_eq!(argv[relay + 2], "172.31.4.10:27017", "reaches the well");
     }
 
-    /// The forwarding relay travels the other way, and still does.
-    ///
-    /// The generalisation that let a well relay exist could have changed this
-    /// one's addresses without any caller noticing, because a forward with a
-    /// backwards relay fails the same way it failed before relays existed: the
-    /// host port accepts and then answers nothing.
-    #[test]
-    fn a_forwarding_relay_still_travels_out_to_tap0() {
-        let argv = relay_argv(
-            7,
-            "/usr/bin/kingdom",
-            &format!("{GUEST_ADDR}:3000"),
-            "127.0.0.1:3000",
-        );
-        let relay = argv.iter().position(|p| p == "--relay").expect("--relay");
-        assert_eq!(argv[relay + 1], format!("{GUEST_ADDR}:3000"));
-        assert_eq!(argv[relay + 2], "127.0.0.1:3000");
+    /// A stopped forward gives its host port up at once, without cutting off
+    /// whoever is still being served through it.
+    #[tokio::test]
+    async fn a_stopped_relay_closes_its_port_and_finishes_what_is_open() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        use tokio::net::{TcpListener, TcpStream};
+
+        let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let host = listener.local_addr().unwrap();
+        let targets = vec![server.local_addr().unwrap().to_string()];
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let relaying = tokio::spawn(relay(listener, targets, async {
+            let _ = stopped.await;
+        }));
+
+        let mut client = TcpStream::connect(host).await.unwrap();
+        let (mut served, _) = server.accept().await.unwrap();
+        stop.send(()).unwrap();
+        let since = std::time::Instant::now();
+        while TcpStream::connect(host).await.is_ok() {
+            assert!(since.elapsed().as_secs() < 5, "still listening");
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+
+        let mut heard = [0; 5];
+        client.write_all(b"hello").await.unwrap();
+        served.read_exact(&mut heard).await.unwrap();
+        assert_eq!(&heard, b"hello");
+        assert!(!relaying.is_finished(), "a connection is still open");
+        drop((client, served));
+        relaying.await.unwrap();
+    }
+
+    /// A server that listens on `tap0` and not on the loopback still answers.
+    #[tokio::test]
+    async fn a_relay_tries_the_next_address_when_one_refuses() {
+        use tokio::io::AsyncReadExt as _;
+        use tokio::net::{TcpListener, TcpStream};
+
+        let server = TcpListener::bind("127.0.0.2:0").await.unwrap();
+        let port = server.local_addr().unwrap().port();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let host = listener.local_addr().unwrap();
+        let targets = ["127.0.0.3", "127.0.0.2"].map(|a| format!("{a}:{port}"));
+        tokio::spawn(relay(listener, targets.to_vec(), std::future::pending()));
+
+        let mut client = TcpStream::connect(host).await.unwrap();
+        let accepted = tokio::time::timeout(std::time::Duration::from_secs(5), server.accept());
+        drop(accepted.await.expect("never reached").unwrap());
+        assert_eq!(client.read(&mut [0; 1]).await.unwrap(), 0);
     }
 
     /// A plan with no namespace gets no well relay at all.
@@ -2080,101 +2117,24 @@ mod tests {
 
     /// A port in the plan's block keeps its number unless it is taken; any
     /// other port never does, or a plan's `:3000` would take the user's.
-    #[tokio::test]
-    async fn only_a_port_in_the_block_keeps_its_number() {
-        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-
-        // Stands in for slirp, agreeing to everything it is asked.
-        let dir = tempfile::tempdir().unwrap();
-        let socket = dir.path().join("slirp.sock");
-        let slirp = tokio::net::UnixListener::bind(&socket).unwrap();
-        tokio::spawn(async move {
-            while let Ok((mut stream, _)) = slirp.accept().await {
-                let mut request = Vec::new();
-                let _ = stream.read_to_end(&mut request).await;
-                let _ = stream.write_all(br#"{"return":{"id":1}}"#).await;
-            }
-        });
+    #[test]
+    fn only_a_port_in_the_block_keeps_its_number() {
         let first = choose_host_ports(&PlanId::new("plan-keeping-numbers"), &[]).unwrap();
-        // No such holder, so no relay is started and no namespace is needed.
-        let forward = |guest, block| {
-            let socket = socket.clone();
-            async move {
-                add_forward(&socket, u32::MAX, guest, block)
-                    .await
-                    .expect("slirp agreed")
-                    .host_port
-            }
+        let opened = |guest, block| {
+            let listener = open_host_port(guest, block).expect("some port is free");
+            listener.local_addr().unwrap().port()
         };
         let elsewhere = HOST_PORT_LOW..=HOST_PORT_HIGH;
 
         let last = first + HOST_BLOCK - 1;
-        assert_eq!(forward(first, Some(first)).await, first);
-        assert_eq!(forward(last, Some(first)).await, last);
-        assert!(elsewhere.contains(&forward(last + 1, Some(first)).await));
-        assert!(elsewhere.contains(&forward(3000, Some(first)).await));
-        assert!(elsewhere.contains(&forward(first, None).await));
+        assert_eq!(opened(first, Some(first)), first);
+        assert_eq!(opened(last, Some(first)), last);
+        assert!(elsewhere.contains(&opened(last + 1, Some(first))));
+        assert!(elsewhere.contains(&opened(3000, Some(first))));
+        assert!(elsewhere.contains(&opened(first, None)));
 
         let _taken = std::net::TcpListener::bind(("127.0.0.1", first)).unwrap();
-        assert!(elsewhere.contains(&forward(first, Some(first)).await));
-    }
-
-    /// The whole path against real namespaces: a command reads the variable,
-    /// serves on that port, and the host reaches it on the same number.
-    ///
-    /// The server binds `0.0.0.0` because the relay a loopback server needs is
-    /// this binary's `--relay` mode, which the test harness does not have.
-    #[tokio::test]
-    #[ignore = "creates real namespaces; needs slirp4netns, python3 and user namespaces"]
-    async fn a_plans_own_port_answers_on_the_same_number_on_the_host() {
-        let plans = ["plan-host-ports-live-a", "plan-host-ports-live-b"].map(PlanId::new);
-        let mut blocks = Vec::new();
-        for plan in &plans {
-            super::super::ensure(plan, &Request::network_only())
-                .await
-                .expect("a network namespace must come up");
-            let mut argv = super::super::enter_prefix(plan);
-            argv.extend(["sh", "-c"].map(String::from));
-            argv.push(
-                "echo $FACTORY_HOST_PORT_BASE; cd /usr/share; \
-                 exec python3 -m http.server $FACTORY_HOST_PORT_BASE --bind 0.0.0.0 \
-                 >/dev/null 2>&1"
-                    .to_string(),
-            );
-            let mut server = std::process::Command::new(&argv[0])
-                .args(&argv[1..])
-                .stdout(std::process::Stdio::piped())
-                .spawn()
-                .expect("the namespace must be enterable");
-            let mut said = String::new();
-            std::io::BufRead::read_line(
-                &mut std::io::BufReader::new(server.stdout.take().unwrap()),
-                &mut said,
-            )
-            .unwrap();
-            blocks.push(said.trim().parse::<u16>().expect("the variable is set"));
-            std::thread::spawn(move || server.wait());
-        }
-
-        let mut answered = Vec::new();
-        for (plan, port) in plans.iter().zip(&blocks) {
-            for _ in 0..50 {
-                reconcile(plan).await;
-                if forwards_of(plan) == [(*port, *port)] {
-                    break;
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-            }
-            answered.push(http_status(*port));
-        }
-        for plan in &plans {
-            super::super::shutdown(plan);
-        }
-
-        assert_ne!(blocks[0], blocks[1], "two plans were given one block");
-        for status in answered {
-            assert!(status.starts_with("HTTP/1.0 200"), "{status:?}");
-        }
+        assert!(elsewhere.contains(&opened(first, Some(first))));
     }
 
     /// A plan clearing up with `pkill` stops its own server and nobody else's.
@@ -2337,21 +2297,5 @@ mod tests {
         assert_eq!(recorded_pids("41\n42\npid:[1]\n", None), (None, None));
         // Written before plans had a table of their own.
         assert_eq!(recorded_pids("41\n42\n", ours), (Some(41), Some(42)));
-    }
-
-    /// The first line a server on the host's loopback answers with.
-    fn http_status(port: u16) -> String {
-        use std::io::{Read as _, Write as _};
-        let Ok(mut stream) = std::net::TcpStream::connect(("127.0.0.1", port)) else {
-            return "refused".to_string();
-        };
-        let _ = stream.write_all(b"GET / HTTP/1.0\r\n\r\n");
-        let mut answer = Vec::new();
-        let _ = stream.read_to_end(&mut answer);
-        String::from_utf8_lossy(&answer)
-            .lines()
-            .next()
-            .unwrap_or_default()
-            .to_string()
     }
 }
