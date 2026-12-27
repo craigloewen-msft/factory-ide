@@ -421,7 +421,9 @@ pub fn remedies(item: &WorkItem) -> Vec<RemedyOption> {
             RemedyKind::AllowOnce,
             "Continue on this machine",
             &format!(
-                "Starts {stage} again without a machine of its own. This order will not ask again."
+                "Starts {stage} again without a machine of its own. This order will not ask \
+                 again. If it stops while its project is on auto run, the investigation and \
+                 its fix run on this machine too, without asking."
             ),
             None,
         )],

@@ -1954,39 +1954,66 @@ async fn assess_request(id: &RequestId) -> Result<Assessment, String> {
         return Ok((report, Decision::NeedsYou { why }, None));
     }
     let line = take(&report.line);
-    let held = decide_request(&request, &report, line);
     // Asked after the model has answered, so a change made meanwhile counts.
-    let on_auto_run = {
+    let (on_auto_run, unsealed) = {
         let k = lock().map_err(|e| e.to_string())?;
-        engine::on_auto_run(Path::new(&k.root), &request.project)
+        (
+            engine::on_auto_run(Path::new(&k.root), &request.project),
+            allowed_unsealed(&request, &k.items),
+        )
     };
-    // An investigation has a rule of its own, and no doubts to pass over.
-    if !on_auto_run || request.investigates.is_some() {
+    // An untrusted request may start once the user has said so, or where its
+    // design is approved before any code changes.
+    let may_start = |unsealed| {
+        request.confirmed || line.is_some_and(|l| request.may_start_unconfirmed(l, unsealed))
+    };
+    let held = decide_request(&request, &report, line, may_start(false));
+    let Decision::NeedsYou { why } = &held else {
         return Ok((report, held, None));
-    }
-    let doubt = match &held {
-        Decision::NeedsYou { why } => Some(why.clone()),
-        _ => None,
     };
-    let decision = decide_on_auto_run(
-        held,
-        &report,
-        line,
-        request.trust,
-        may_start(&request, line),
-    );
-    let passed = doubt.filter(|_| decision == Decision::Dispatch);
-    Ok((report, decision, passed))
+    let doubt = why.clone();
+    let may_start = may_start(unsealed);
+    let on_auto = if request.investigates.is_some() {
+        // An investigation has a rule of its own.
+        decide_request(&request, &report, line, may_start)
+    } else {
+        decide_on_auto_run(held.clone(), &report, line, request.trust, may_start)
+    };
+    let starts = on_auto == Decision::Dispatch;
+    Ok(if on_auto_run {
+        // What still holds it may be another reason than the one passed over.
+        (report, on_auto, starts.then_some(doubt))
+    } else if starts {
+        let why = format!("{doubt} {AUTO_RUN_WAS_OFF}");
+        (report, Decision::NeedsYou { why }, None)
+    } else {
+        (report, held, None)
+    })
 }
 
-/// Whether an untrusted request may start on `line`: the user has said so, or
-/// its design is approved before any code changes.
-fn may_start(request: &Request, line: Option<&Pipeline>) -> bool {
-    request.confirmed || line.is_some_and(|l| request.may_start_unconfirmed(l))
+/// Added to why a request waits, when auto run would have started it.
+const AUTO_RUN_WAS_OFF: &str = "Auto run was off for this project when this was triaged.";
+
+/// Whether the user let the order `request` investigates run unsealed, on a
+/// Windows project, which cannot seal it. On auto run the investigation has
+/// that permission too: it reads no more of a stranger's text than the order.
+fn allowed_unsealed(request: &Request, items: &[WorkItem]) -> bool {
+    request.project.is_windows()
+        && request.investigates.as_ref().is_some_and(|stop| {
+            items.iter().any(|i| {
+                i.id == stop.item
+                    && i.project == request.project
+                    && i.waives(factory_core::stop::WAIVE_SEAL)
+            })
+        })
 }
 
-fn decide_request(request: &Request, report: &TriageReport, line: Option<&Pipeline>) -> Decision {
-    let may_start = may_start(request, line);
+fn decide_request(
+    request: &Request,
+    report: &TriageReport,
+    line: Option<&Pipeline>,
+    may_start: bool,
+) -> Decision {
     if request.investigates.is_some() {
         return decide_investigation(report, request.trust, may_start);
     }
@@ -2207,8 +2234,18 @@ fn dispatch(id: &RequestId, mode: Dispatch) -> Result<WorkItem, String> {
         && decision
             .as_ref()
             .is_some_and(|d| d.action == IntakeAction::AutoDispatch);
-    // The line may have lost its design gate since triage relied on it.
-    if unconfirmed && !request.may_start_unconfirmed(&line) {
+    let unsealed = allowed_unsealed(&request, &k.items)
+        && engine::on_auto_run(Path::new(&k.root), &request.project)
+        && request.may_start_unconfirmed(&line, true);
+    // The line may have lost its design gate since triage relied on it, or the
+    // order it investigates the permission to run unsealed.
+    if unconfirmed && !request.may_start_unconfirmed(&line, unsealed) {
+        if request.design_waits_for_the_user(&line) {
+            return Err(
+                "It comes from an untrusted source, and a Windows project cannot isolate it."
+                    .into(),
+            );
+        }
         return Err(format!(
             "It comes from an untrusted source, and the {} line would change code before a \
              design is approved.",
@@ -2261,6 +2298,17 @@ fn dispatch(id: &RequestId, mode: Dispatch) -> Result<WorkItem, String> {
         // own, with nothing of the user's it was not given.
         if untrusted_work {
             item.isolation = Some(factory_core::Isolation::Sealed);
+        }
+        if let Some(stop) = request.investigates.as_ref().filter(|_| unsealed) {
+            item.waived.push(factory_core::stop::WAIVE_SEAL.into());
+            item.log(
+                item.created_at,
+                factory_core::work::TrailKind::Note,
+                format!(
+                    "Runs on this machine without isolation, as you allowed for {}.",
+                    stop.item
+                ),
+            );
         }
         item.design_needs_user = design_needs_user;
     })?;

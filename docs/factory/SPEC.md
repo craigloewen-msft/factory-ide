@@ -169,8 +169,11 @@ The exception, on auto run or not, is a report an agent or a stop filed while
 working from a stranger's text: on a line with a Design and its QC gate before
 anything builds, it starts in a sealed workspace. Auto run approves its design
 like any other. Without auto run its design waits for him, even when he
-dispatched the report himself.
-If auto run is turned off before the request starts, its doubts hold it again.
+dispatched the report himself. A Windows project cannot seal it, so there it
+waits, except an investigation (§7) of an order he let continue on this machine:
+on auto run it has the same permission, and starts.
+If auto run is turned off before the request starts, its doubts hold it again. A
+request that waits only because auto run was off says so.
 
 Otherwise the request waits in **Needs you** with a drafted action: dispatch,
 merge as a duplicate, decline with a drafted reply, or ask the reporter. When

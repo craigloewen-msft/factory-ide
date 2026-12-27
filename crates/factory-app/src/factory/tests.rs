@@ -4789,6 +4789,140 @@ async fn a_report_from_a_strangers_text_ships_unattended_on_auto_run() {
     );
 }
 
+/// A Windows project cannot seal work, so an order from a stranger's issue runs
+/// there only once the user lets it. What looks into that order when it stops
+/// has his permission too, so on auto run it ships with no input.
+#[tokio::test]
+async fn an_investigation_of_windows_work_allowed_unsealed_ships_unattended_on_auto_run() {
+    let _gate = GLOBAL_KINGDOM.lock().await;
+    let _floor = floor_that_heals().await;
+    let windows = CityId::new(".win-testburg");
+    let root = {
+        let mut k = lock().unwrap();
+        let mut city = k.cities[0].clone();
+        city.id = windows.clone();
+        k.cities.push(city);
+        k.root.clone()
+    };
+    crate::factory_api::set_auto_run(root, windows.to_string(), true)
+        .await
+        .unwrap();
+
+    let (order, _) = with_a_run(windows.as_str(), |i| {
+        i.request = "Do it [[finding:fix]]".into();
+        i.isolation = Some(factory_core::Isolation::Sealed);
+        i.external = Some(factory_core::External {
+            key: "issue:acme/testburg#7".into(),
+            number: 7,
+            url: "u".into(),
+        });
+    });
+    stop(&order, StopKind::CannotSeal, "Windows");
+    remedy(&order, factory_core::RemedyKind::AllowOnce, "");
+    stop(&order, StopKind::ShipRefused, "git refused");
+
+    let filed = requests().pop().expect("the stop is looked into");
+    assert_eq!(filed.project, windows);
+    assert_eq!(filed.trust, factory_core::Trust::Untrusted);
+    assert_eq!(filed.investigates.as_ref().unwrap().item, order);
+    let filed = settled(&filed.id).await;
+    let RequestState::Dispatched { item } = filed.state else {
+        panic!("it did not start by itself: {:#?}", filed.state);
+    };
+    ships_unattended(&item).await;
+}
+
+/// It waits for the user when auto run is off, when he never let the order run
+/// unsealed, and when either changes before it starts.
+#[tokio::test]
+async fn an_investigation_of_windows_work_waits_without_auto_run_or_permission() {
+    use factory_core::stop::WAIVE_SEAL;
+    let _gate = GLOBAL_KINGDOM.lock().await;
+    let _floor = floor_that_heals().await;
+    let windows = CityId::new(".win-testburg");
+    let root = {
+        let mut k = lock().unwrap();
+        let mut city = k.cities[0].clone();
+        city.id = windows.clone();
+        k.cities.push(city);
+        k.root.clone()
+    };
+    let auto_run = async |on| {
+        crate::factory_api::set_auto_run(root.clone(), windows.to_string(), on)
+            .await
+            .unwrap()
+    };
+    let investigated = |allowed: bool, why: &str| {
+        let (order, _) = with_a_run(windows.as_str(), |i| {
+            i.isolation = Some(factory_core::Isolation::Sealed);
+            i.external = Some(factory_core::External {
+                key: "issue:acme/testburg#7".into(),
+                number: 7,
+                url: "u".into(),
+            });
+        });
+        if allowed {
+            stop(&order, StopKind::CannotSeal, "Windows");
+            remedy(&order, factory_core::RemedyKind::AllowOnce, "");
+        }
+        stop(&order, StopKind::ShipRefused, why);
+        let filed = requests().pop().unwrap();
+        assert_eq!(filed.investigates.as_ref().unwrap().item, order);
+        (order, filed.id)
+    };
+    let held = async |id: &RequestId| match settled(id).await.state {
+        RequestState::NeedsYou { why } => why,
+        other => panic!("it should wait for the user: {other:#?}"),
+    };
+    let dispatched = |id: &RequestId| {
+        let r = intake::request(id).unwrap();
+        let estimate = r.triage.as_ref().unwrap().estimate();
+        intake::confirm(id, r.decisions.len(), estimate).unwrap()
+    };
+    let was_off = "Auto run was off for this project";
+
+    let (_, off) = investigated(true, "auto run is off");
+    let (_, off_too) = investigated(true, "auto run is still off");
+    for id in [&off, &off_too] {
+        assert!(held(id).await.contains(was_off));
+    }
+    // Dispatched by hand, it has the permission only on auto run.
+    assert!(!dispatched(&off).waives(WAIVE_SEAL));
+    auto_run(true).await;
+    let item = dispatched(&off_too);
+    assert!(item.waives(WAIVE_SEAL));
+    assert!(item
+        .trail
+        .iter()
+        .any(|t| t.note.contains("as you allowed for")));
+
+    let (_, never) = investigated(false, "never allowed");
+    let why = held(&never).await;
+    assert!(why.contains("untrusted") && !why.contains(was_off), "{why}");
+    assert!(!dispatched(&never).waives(WAIVE_SEAL));
+
+    // Ready to start, and then one of the two goes.
+    for lose_auto_run in [true, false] {
+        intake::switch(false).unwrap();
+        let (order, id) = investigated(true, &format!("changed: {lose_auto_run}"));
+        intake::triage(&id).await;
+        assert_eq!(intake::request(&id).unwrap().state, RequestState::Ready);
+        if lose_auto_run {
+            auto_run(false).await;
+        } else {
+            engine::amend(&order, |i| {
+                let mut next = i.clone();
+                next.waived.clear();
+                Some(next)
+            })
+            .unwrap();
+        }
+        intake::switch(true).unwrap();
+        assert!(held(&id).await.contains("untrusted source"));
+        auto_run(true).await;
+    }
+}
+
 /// With auto run off, that design waits for the user. Pressing Dispatch does not
 /// count as approving it: he has read the report by then, and nobody has written
 /// the design.

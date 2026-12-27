@@ -624,10 +624,10 @@ impl Request {
 
     /// Whether `line` may start on it unasked although a stranger's text shaped
     /// it, because its design is approved first. A stranger's own issue still
-    /// waits in intake, and so does anything on Windows, where such work cannot
-    /// be sealed.
-    pub fn may_start_unconfirmed(&self, line: &Pipeline) -> bool {
-        self.design_waits_for_the_user(line) && !self.project.is_windows()
+    /// waits in intake. So does anything on Windows, where such work cannot be
+    /// sealed, unless the user has already let it run unsealed (`unsealed`).
+    pub fn may_start_unconfirmed(&self, line: &Pipeline, unsealed: bool) -> bool {
+        self.design_waits_for_the_user(line) && (unsealed || !self.project.is_windows())
     }
 
     pub fn decision(&self, action: IntakeAction) -> IntakeDecision {
@@ -1179,16 +1179,21 @@ mod tests {
         }))
         .unwrap();
         let line = Pipeline::bug_fix();
-        assert!(r.design_waits_for_the_user(&line) && r.may_start_unconfirmed(&line));
+        assert!(r.design_waits_for_the_user(&line) && r.may_start_unconfirmed(&line, false));
         let here = std::mem::replace(&mut r.project, CityId::new(".win-1"));
         assert!(r.project.is_windows());
-        assert!(r.design_waits_for_the_user(&line) && !r.may_start_unconfirmed(&line));
+        assert!(r.design_waits_for_the_user(&line) && !r.may_start_unconfirmed(&line, false));
+        assert!(r.may_start_unconfirmed(&line, true), "allowed unsealed");
+        r.kind = SourceKind::GithubIssues;
+        assert!(!r.may_start_unconfirmed(&line, true), "a stranger's own");
+        r.kind = SourceKind::AgentReport;
         r.project = here;
         let mut undesigned = line.clone();
         undesigned
             .stages
             .retain(|s| s.kind != crate::StageKind::Spec);
         assert!(!r.design_waits_for_the_user(&undesigned));
+        assert!(!r.may_start_unconfirmed(&undesigned, true));
         let mut late = line.clone();
         late.stages
             .insert(0, crate::Stage::of(crate::StageKind::Build));

@@ -19,7 +19,7 @@ use factory_core::{
     TestCoverage,
 };
 use leptos::prelude::*;
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 
 #[component]
 pub fn LinesPage() -> impl IntoView {
@@ -37,7 +37,7 @@ pub fn LinesPage() -> impl IntoView {
         Models { options, defaults }
     });
     provide_context(models);
-    let auto_run = RwSignal::new(BTreeSet::<CityId>::new());
+    let auto_run = RwSignal::new(AutoRunNames::new());
     let reload_models = Callback::new(move |note: String| {
         set_notice.set(Some(note));
         models.refetch();
@@ -122,12 +122,17 @@ fn station_blurb(station: Station) -> &'static str {
     }
 }
 
-/// `auto_run` is whether any project's orders pass this line's gates.
-fn policy_label(gate: GatePolicy, auto_run: bool) -> &'static str {
-    match gate {
-        GatePolicy::Always if auto_run => "stops, except auto run",
-        GatePolicy::Always => "stops every item",
-        GatePolicy::Never => "never stops",
+/// The names of the projects on auto run.
+type AutoRunNames = BTreeMap<CityId, String>;
+
+/// `auto_run` names the projects whose orders pass this line's gates.
+fn policy_label(gate: GatePolicy, auto_run: &[String]) -> String {
+    match (gate, auto_run) {
+        (GatePolicy::Never, _) => "never stops".into(),
+        (GatePolicy::Always, []) => "stops every item".into(),
+        (GatePolicy::Always, [one]) => format!("stops, except in {one}"),
+        (GatePolicy::Always, [one, two]) => format!("stops, except in {one} and {two}"),
+        (GatePolicy::Always, many) => format!("stops, except in {} projects", many.len()),
     }
 }
 
@@ -135,7 +140,7 @@ fn policy_label(gate: GatePolicy, auto_run: bool) -> &'static str {
 /// the user.
 /// `on` is the page's copy of the choice, which the lines below read too.
 #[component]
-fn AutoRun(on: RwSignal<BTreeSet<CityId>>) -> impl IntoView {
+fn AutoRun(on: RwSignal<AutoRunNames>) -> impl IntoView {
     let choices = LocalResource::new(crate::factory_api::auto_run_projects);
     let error = RwSignal::new(None::<String>);
     Effect::new(move |_| {
@@ -144,7 +149,7 @@ fn AutoRun(on: RwSignal<BTreeSet<CityId>>) -> impl IntoView {
                 c.projects
                     .into_iter()
                     .filter(|p| p.on)
-                    .map(|p| p.id)
+                    .map(|p| (p.id, p.name))
                     .collect(),
             );
         }
@@ -167,8 +172,10 @@ fn AutoRun(on: RwSignal<BTreeSet<CityId>>) -> impl IntoView {
                 "New requests in these projects start even when triage has doubts, pass Design QC \
                  and Ship QC without you, and ship on their own, even when they weaken tests. That \
                  includes problems agents report and fixes for orders that stopped, even when \
-                 they came from work that read a stranger's text. A stage whose \
-                 agent goes in circles or never reports is started again, up to three times."
+                 they came from work that read a stranger's text. Windows projects cannot isolate \
+                 such work, so there only the fix for an order you let continue on this machine \
+                 starts. A stage whose agent goes in circles or never reports is started again, up \
+                 to three times."
             </p>
             {move || match choices.get() {
                 None => view! { <p class="sub">"Reading the projects\u{2026}"</p> }.into_any(),
@@ -203,15 +210,25 @@ fn AutoRunBox(
     root: String,
     id: CityId,
     name: String,
-    on: RwSignal<BTreeSet<CityId>>,
+    on: RwSignal<AutoRunNames>,
     error: RwSignal<Option<String>>,
 ) -> impl IntoView {
+    let label = name.clone();
     let mark = move |id: CityId, ticked: bool| {
-        on.try_update(|s| if ticked { s.insert(id) } else { s.remove(&id) });
+        let name = name.clone();
+        on.try_update(|s| {
+            if ticked {
+                s.insert(id, name)
+            } else {
+                s.remove(&id)
+            }
+        });
     };
     let project = id.clone();
+    let unmark = mark.clone();
     let save = Action::new(move |ticked: &bool| {
         let (ticked, id) = (*ticked, project.clone());
+        let mark = unmark.clone();
         let request = crate::factory_api::set_auto_run(root.clone(), id.to_string(), ticked);
         async move {
             match request.await {
@@ -229,11 +246,11 @@ fn AutoRunBox(
     let shown = id.clone();
     view! {
         <label>
-            <span>{name}</span>
+            <span>{label}</span>
             <input
                 type="checkbox"
                 role="switch"
-                prop:checked=move || on.with(|s| s.contains(&shown))
+                prop:checked=move || on.with(|s| s.contains_key(&shown))
                 disabled=move || pending.get()
                 on:change=move |ev| {
                     let ticked = event_target_checked(&ev);
@@ -490,7 +507,7 @@ fn EffortPick(
 #[component]
 fn LineView(
     card: LineCard,
-    auto_run: RwSignal<BTreeSet<CityId>>,
+    auto_run: RwSignal<AutoRunNames>,
     reload: Callback<String>,
 ) -> impl IntoView {
     let line = card.line.clone();
@@ -511,13 +528,17 @@ fn LineView(
             // unless auto run passes it.
             let always_stops = investigates && station == Station::DesignQc;
             let note = move || {
-                let auto = own_work && auto_run.with(|s| !s.is_empty());
+                let auto: Vec<String> = if own_work {
+                    auto_run.with(|s| s.values().cloned().collect())
+                } else {
+                    Vec::new()
+                };
                 stages
                     .iter()
                     .map(|s| match s.kind.executor() {
-                        Executor::Gate if always_stops => policy_label(GatePolicy::Always, auto),
-                        Executor::Gate => policy_label(s.gate, auto),
-                        _ => s.kind.label(),
+                        Executor::Gate if always_stops => policy_label(GatePolicy::Always, &auto),
+                        Executor::Gate => policy_label(s.gate, &auto),
+                        _ => s.kind.label().to_string(),
                     })
                     .collect::<Vec<_>>()
                     .join(", ")
@@ -884,5 +905,21 @@ fn RawEditor(card: LineCard, reload: Callback<String>) -> impl IntoView {
                 </button>
             </div>
         </details>
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_gate_names_the_projects_that_pass_it() {
+        let names = ["docs", "site", "tools"].map(String::from);
+        let label = |n: usize| policy_label(GatePolicy::Always, &names[..n]);
+        assert_eq!(label(0), "stops every item");
+        assert_eq!(label(1), "stops, except in docs");
+        assert_eq!(label(2), "stops, except in docs and site");
+        assert_eq!(label(3), "stops, except in 3 projects");
+        assert_eq!(policy_label(GatePolicy::Never, &names), "never stops");
     }
 }
