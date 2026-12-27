@@ -249,15 +249,10 @@
 
 .report-open { text-decoration: none; }
 
-// The findings card's way to act on them. Gold like a proposal's accept,
-// because it is the same weight of decision: it starts work.
-.report-fix { white-space: nowrap; }
-
 // "File comments": the findings' secondary actions, and the editor that
 // replaces them -- one row per comment, ticked to post, its text open to edit.
 .report-open,
 .report-file,
-.report-seen,
 .report-refresh,
 .report-archive,
 .report-back {
@@ -272,24 +267,6 @@
   white-space: nowrap;
 
   &:hover:not(:disabled) { border-color: t.$gold-dim; color: t.$gold; }
-  &:disabled { opacity: 0.5; cursor: default; }
-}
-
-// "Approve and merge": the card's one irreversible action, filled in the
-// colour of a "merge" verdict so it stands apart from the outlined ones.
-.report-merge {
-  padding: 8px 14px;
-  border: 1px solid t.$working;
-  border-radius: t.$radius;
-  background: t.$working;
-  color: t.$panel;
-  font-size: 13px;
-  font-weight: 600;
-  font-family: inherit;
-  cursor: pointer;
-  white-space: nowrap;
-
-  &:hover:not(:disabled) { filter: brightness(1.1); }
   &:disabled { opacity: 0.5; cursor: default; }
 }
 

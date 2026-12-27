@@ -109,9 +109,30 @@ pub async fn create_work_item(
     crate::factory::engine::create_after(&project, &request, line, &chosen(after)).map_err(fail)
 }
 
-/// The user's judgement on an item waiting at QC.
+/// `event`, with the change the user makes to the repro as he sends it.
+#[cfg(feature = "ssr")]
+fn with_repro(
+    event: factory_core::flow::Event,
+    change: Option<factory_core::ReproChange>,
+) -> factory_core::flow::Event {
+    match change {
+        Some(change) => factory_core::flow::Event::ReproChanged {
+            change,
+            then: Box::new(event),
+        },
+        None => event,
+    }
+}
+
+/// The user's judgement on an item waiting at QC. Sending it back can drop or
+/// replace its repro too: this call and [`apply_remedy`] are the only ones that
+/// change one.
 #[server(QcVerdict, "/api")]
-pub async fn qc_verdict(id: String, verdict: Verdict) -> Result<WorkItem, ServerFnError> {
+pub async fn qc_verdict(
+    id: String,
+    verdict: Verdict,
+    #[server(default)] repro: Option<factory_core::ReproChange>,
+) -> Result<WorkItem, ServerFnError> {
     let verdict = match verdict {
         Verdict::Rework { note } if note.trim().is_empty() => {
             return Err(fail("Say what needs to change, so the line knows."))
@@ -123,7 +144,7 @@ pub async fn qc_verdict(id: String, verdict: Verdict) -> Result<WorkItem, Server
     };
     crate::factory::engine::apply(
         &factory_core::WorkItemId::new(id),
-        factory_core::flow::Event::Verdict(verdict),
+        with_repro(factory_core::flow::Event::Verdict(verdict), repro),
     )
     .map_err(fail)
 }
@@ -272,15 +293,9 @@ pub async fn set_aside_item(id: String) -> Result<WorkItem, ServerFnError> {
     let id = factory_core::WorkItemId::new(id);
     let item = crate::factory::engine::item(&id)
         .ok_or_else(|| fail("That work order is not in this factory."))?;
-    if !matches!(&item.state, factory_core::ItemState::Waiting(g) if !g.before) {
-        return Err(fail(format!(
-            "{id} can be set aside only while it waits at quality control."
-        )));
-    }
-    let external = item
-        .external
-        .clone()
-        .ok_or_else(|| fail("Only a pull request or issue can be set aside as seen."))?;
+    let external = factory_core::actions::can_set_aside(&item)
+        .cloned()
+        .ok_or_else(|| fail(format!("{id} cannot be closed as seen where it is now.")))?;
     let mark = crate::factory::intake::seen_mark(&item.project, &external)
         .await
         .map_err(fail)?;
@@ -373,34 +388,23 @@ pub async fn resume_all(ids: Vec<String>) -> Result<Vec<WorkItem>, ServerFnError
 
 /// Answers a stop with one of the remedies it offers (`stop::remedies`). The
 /// kinds that ask for words -- an answer, a note, a reason -- refuse to go on
-/// without them.
+/// without them. One that sends an agent a note can drop or replace the repro
+/// too.
 #[server(ApplyRemedy, "/api")]
 pub async fn apply_remedy(
     id: String,
     kind: factory_core::RemedyKind,
     text: String,
+    #[server(default)] repro: Option<factory_core::ReproChange>,
 ) -> Result<WorkItem, ServerFnError> {
+    let remedy = factory_core::flow::Event::Remedy(factory_core::Remedy::new(kind, text));
     let item = crate::factory::engine::apply(
         &factory_core::WorkItemId::new(id),
-        factory_core::flow::Event::Remedy(factory_core::Remedy::new(kind, text)),
+        with_repro(remedy, repro),
     )
     .map_err(fail)?;
     crate::factory::engine::nudge();
     Ok(item)
-}
-
-/// The user drops or replaces an order's repro. Only this call and the remedy
-/// that approves an agent's request change one.
-#[server(ChangeRepro, "/api")]
-pub async fn change_repro(
-    id: String,
-    change: factory_core::ReproChange,
-) -> Result<WorkItem, ServerFnError> {
-    crate::factory::engine::apply(
-        &factory_core::WorkItemId::new(id),
-        factory_core::flow::Event::ReproChanged { change },
-    )
-    .map_err(fail)
 }
 
 /// The project default for a direct launch, without a line.

@@ -83,6 +83,7 @@ the factory adds):
 | the andon, a stop, a remedy | `ItemState::Stopped`, `StopKind`, `Remedy`, `stop.rs` |
 | blocked, start after, waits for | `Dependency`, `WorkItem::is_blocked`, `factory/dependencies.rs` |
 | a lease, waiting behind someone | `LeaseBook`, `Leased`, `factory/leases.rs` |
+| the action bar | `factory_core::actions`, `ActionBar` |
 | a QC gate that stops every item, or none | `GatePolicy::Always` / `Never` |
 | auto run | `WorkItem::auto_run`, `flow::auto_approvable`, `Event::AutoApproved`, `intake::decide_on_auto_run` |
 | test coverage: full, minimal, custom | `TestCoverage`, `Pipeline::brief_for`, `Event::Covered` |
@@ -107,6 +108,12 @@ not. The same goes for the on-disk names (`~/.factory/kingdoms/`, a project's
 `.kingdom/`, the `KINGDOM_*` fallbacks) and for "realm", which is the proving
 grounds' name in code and on disk. Do not add new code named for the kingdom;
 do not show the user the words king, court, decree, chamber, errand or realm.
+
+**One action bar per order.** Every line has a set list of actions for each place
+an order can wait ([`SPEC.md`](docs/factory/SPEC.md) 5.4). They are all in one
+bar at the top of the order: one main action, and at most one that closes it
+unfinished. Nothing else on the page decides the order. Add an action to
+`factory_core::actions`, never as a button of its own.
 
 When you add a concept, name the type for what it is and let the view call it
 what the user calls it. If you find yourself writing a glossary comment to

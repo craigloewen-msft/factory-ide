@@ -265,8 +265,6 @@ pub struct RemedyOption {
     pub detail: String,
     /// The prompt for the words it needs, if it needs any.
     pub asks: Option<String>,
-    /// The one the andon draws as the obvious choice.
-    pub primary: bool,
 }
 
 fn option(kind: RemedyKind, label: &str, detail: &str, asks: Option<&str>) -> RemedyOption {
@@ -275,9 +273,11 @@ fn option(kind: RemedyKind, label: &str, detail: &str, asks: Option<&str>) -> Re
         label: label.into(),
         detail: detail.into(),
         asks: asks.map(str::to_string),
-        primary: false,
     }
 }
+
+/// What scrapping an item does, wherever it is offered.
+pub(crate) const SCRAP_DETAIL: &str = "Throws the order away; its work is kept as a patch.";
 
 /// The remedies for a stopped item, the likeliest first. Empty for an item
 /// that is not stopped.
@@ -327,14 +327,20 @@ pub fn remedies(item: &WorkItem) -> Vec<RemedyOption> {
     let mut out: Vec<RemedyOption> = match kind {
         StopKind::Question => vec![
             item.repro_change_asked().map(|change| {
-                let does = match change.command() {
-                    Some(cmd) => format!("Replaces the repro with `{cmd}`"),
-                    None => "Drops the repro".to_string(),
+                let (label, does) = match change.command() {
+                    Some(cmd) => (
+                        "Replace the check and start again",
+                        format!("The order must pass `{cmd}` instead"),
+                    ),
+                    None => (
+                        "Drop the check and start again",
+                        "The order no longer has to pass it".to_string(),
+                    ),
                 };
                 option(
                     RemedyKind::ChangeRepro,
-                    "Approve and start again",
-                    &format!("{does}, and starts {stage} again."),
+                    label,
+                    &format!("{does}. Starts {stage} again."),
                     None,
                 )
             }),
@@ -435,13 +441,10 @@ pub fn remedies(item: &WorkItem) -> Vec<RemedyOption> {
     }
     out.push(option(
         RemedyKind::Scrap,
-        "Scrap it",
-        "Throws the order away; its work is kept as a patch.",
+        "Scrap",
+        SCRAP_DETAIL,
         Some("Why scrap it? (kept in the record)"),
     ));
-    if let Some(first) = out.first_mut() {
-        first.primary = true;
-    }
     out
 }
 
@@ -632,12 +635,11 @@ mod tests {
     }
 
     #[test]
-    fn every_stop_can_be_scrapped_and_has_one_primary() {
+    fn every_stop_can_be_scrapped() {
         for kind in StopKind::ALL {
             let item = stopped(kind, StageKind::Build);
             let options = remedies(&item);
             assert_eq!(options.last().unwrap().kind, RemedyKind::Scrap, "{kind:?}");
-            assert_eq!(options.iter().filter(|o| o.primary).count(), 1, "{kind:?}");
         }
     }
 

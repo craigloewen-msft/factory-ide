@@ -239,8 +239,9 @@ impl Page {
         // live, so it is pressed until the box is there.
         let press = case.behind.map_or(String::new(), |label| {
             format!(
-                "if (!({field})) [...document.querySelectorAll('button')]\
-                 .find(b => b.textContent.trim().startsWith({label:?}))?.click();"
+                "if (!({field})) {{ const at = {within}; [...(at?.querySelectorAll('button') ?? [])]\
+                 .find(b => b.textContent.trim().startsWith({label:?}))?.click(); }}",
+                within = case.within,
             )
         });
         self.until(
@@ -319,6 +320,8 @@ struct Case {
     field: &'static str,
     /// The button that brings the box up, if one does.
     behind: Option<&'static str>,
+    /// JavaScript that finds what that button is in.
+    within: &'static str,
     change: Change,
 }
 
@@ -335,7 +338,7 @@ fn waits(id: &'static str) -> Change {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "launches a real browser and needs `cargo leptos build`"]
 async fn typed_text_survives_the_pages_own_updates() {
-    const VERDICT: &str = "document.querySelector('.item-actions textarea')";
+    const WORDS: &str = "document.querySelector('.item-actions textarea')";
     const CARD: &str = "[...document.querySelectorAll('.stop-card')]\
         .find(c => c.querySelector('a.faint')?.textContent === 'WO-160')";
     const CARD_BOX: &str = "[...document.querySelectorAll('.stop-card')]\
@@ -361,29 +364,33 @@ async fn typed_text_survives_the_pages_own_updates() {
         Case {
             name: "stopped order, another plan speaks",
             path: "/order/WO-164",
-            field: VERDICT,
-            behind: None,
+            field: WORDS,
+            behind: Some("Reject the change"),
+            within: "document",
             change: Change::AnotherPlanSpeaks,
         },
         Case {
             name: "order waiting at QC, another plan speaks",
             path: "/order/WO-151",
-            field: VERDICT,
-            behind: None,
+            field: WORDS,
+            behind: Some("Send back"),
+            within: "document",
             change: Change::AnotherPlanSpeaks,
         },
         Case {
             name: "stopped order, its own waits change",
             path: "/order/WO-164",
-            field: VERDICT,
-            behind: None,
+            field: WORDS,
+            behind: Some("Reject the change"),
+            within: "document",
             change: waits("WO-164"),
         },
         Case {
             name: "stopped work page, the order's own waits change",
             path: "/andon",
             field: CARD_BOX,
-            behind: None,
+            behind: Some("Answer it"),
+            within: CARD,
             change: Change::ItsOwnWaits {
                 id: "WO-160",
                 shown: format!(
@@ -394,15 +401,17 @@ async fn typed_text_survives_the_pages_own_updates() {
         Case {
             name: "issue decision, another plan speaks",
             path: "/order/WO-150",
-            field: "document.querySelector('.issue-rework input')",
-            behind: None,
+            field: WORDS,
+            behind: Some("Request changes"),
+            within: "document",
             change: Change::AnotherPlanSpeaks,
         },
         Case {
             name: "issue decision, its own waits change",
             path: "/order/WO-150",
-            field: "document.querySelector('.issue-rework input')",
-            behind: None,
+            field: WORDS,
+            behind: Some("Request changes"),
+            within: "document",
             change: waits("WO-150"),
         },
         Case {
@@ -410,6 +419,7 @@ async fn typed_text_survives_the_pages_own_updates() {
             path: "/order/WO-152",
             field: "document.querySelector('textarea.feedback-reply')",
             behind: None,
+            within: "document",
             change: waits("WO-152"),
         },
         Case {
@@ -417,6 +427,7 @@ async fn typed_text_survives_the_pages_own_updates() {
             path: "/order/WO-120",
             field: "document.querySelector('.report-comment-text')",
             behind: Some("File comments"),
+            within: "document",
             change: waits("WO-120"),
         },
     ];
@@ -797,7 +808,7 @@ async fn a_tab_reloads_into_the_build_that_answers() {
 
     // A comment unticked stays unticked, or it would be posted.
     tab.open("/order/WO-120").await;
-    tab.press("File comments").await;
+    tab.press("File comments\u{2026}").await;
     tab.type_into(COMMENT, "edited").await;
     tab.page.eval(&format!("{TICK}.click()")).await;
     tab.update();
@@ -818,14 +829,23 @@ async fn a_tab_reloads_into_the_build_that_answers() {
     for (path, tick) in [
         (
             "/order/WO-150",
-            "document.querySelector('.issue-choice input[type=checkbox]')",
+            "document.querySelector('.action-panel input[type=checkbox]')",
         ),
         (
             "/order/WO-152",
             "document.querySelector('.feedback-comment input[type=checkbox]')",
         ),
+        (
+            "/order/WO-151",
+            "document.querySelector('.repro-picker label:last-child input')",
+        ),
     ] {
         tab.open(path).await;
+        match path {
+            "/order/WO-150" => tab.press("Reply on the issue\u{2026}").await,
+            "/order/WO-151" => tab.press("Send back\u{2026}").await,
+            _ => {}
+        }
         let before = tab.page.eval(&format!("{tick}.checked")).await;
         tab.page.eval(&format!("{tick}.click()")).await;
         tab.update();

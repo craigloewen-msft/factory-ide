@@ -2,17 +2,17 @@
 //!
 //! A stop waits for the user, unless auto run is due to start its stage again
 //! (`stop::restart_due`). The page shows what pulled the cord and
-//! offers the remedies the stop allows (`stop::remedies`) as buttons; the ones
-//! that need words -- an answer, a note, a reason -- take them from the box
-//! above the buttons. The same bar is on an item's own page.
+//! offers the remedies the stop allows (`stop::remedies`) in the same action
+//! bar as the item's own page.
 
+use super::action_bar::ActionBar;
 use super::items::Decision;
 use super::order::absorb;
 use super::{project_href, rail_clock, since};
 use crate::app::KingdomState;
 use factory_core::{
-    CityId, Finding, ItemState, ProjectFilter, RemedyKind, ReproChange, Request, RequestState,
-    StopKind, Timestamp, TrailEntry, TrailKind, WorkItem, WorkItemId,
+    CityId, Finding, ItemState, ProjectFilter, Request, RequestState, StopKind, Timestamp,
+    TrailEntry, TrailKind, WorkItem, WorkItemId,
 };
 use leptos::prelude::*;
 
@@ -266,10 +266,7 @@ fn StopCard(item: WorkItem, now: Memo<Option<Timestamp>>) -> impl IntoView {
                 {waiting_on}
             </div>
             <ul class="trail-tail tiny">{tail}</ul>
-            <Investigation item=live/>
-            <Restarts item=live/>
-            <ReproControl item=live/>
-            <RemedyBar item=live/>
+            <ActionBar item=live/>
         </div>
     }
     .into_any()
@@ -466,176 +463,6 @@ pub(crate) fn Restarts(item: Memo<Option<WorkItem>>) -> impl IntoView {
                 .then(|| restarts_say(i, now.get()))?
         })
         .map(|says| view! { <p class="investigation small">{says}</p> })
-    }
-}
-
-/// The repro an order waiting for the user must pass, and his say over it: he
-/// can drop it or put another command in its place before he answers or sends
-/// the work back. An agent cannot, so what one asks for is shown here too.
-#[component]
-pub(crate) fn ReproControl(item: Memo<Option<WorkItem>>) -> impl IntoView {
-    let state = expect_context::<KingdomState>();
-    let shown = Memo::new(move |_| {
-        item.with(|i| {
-            let i = i.as_ref().filter(|i| i.repro_can_change())?;
-            Some((
-                i.id.to_string(),
-                i.repro.clone()?,
-                i.repro_by_user,
-                i.repro_change_asked().cloned(),
-            ))
-        })
-    });
-    let (command, set_command) = signal(String::new());
-    let change = Action::new(move |(id, change): &(String, ReproChange)| {
-        let (id, change) = (id.clone(), change.clone());
-        async move {
-            match crate::factory_api::change_repro(id, change).await {
-                Ok(item) => {
-                    state.error.set(None);
-                    set_command.set(String::new());
-                    absorb(state, item);
-                }
-                Err(e) => state.error.set(Some(e.to_string())),
-            }
-        }
-    });
-    let busy = change.pending();
-    move || {
-        let (id, repro, by_user, asked) = shown.get()?;
-        let to_replace = id.clone();
-        Some(view! {
-            <div class="repro-control">
-                <div class="small">
-                    <b>{if by_user { "The check you chose: " } else { "Repro that must pass: " }}</b>
-                    <code>{repro}</code>
-                </div>
-                {asked.map(|asked| view! {
-                    <div class="small repro-asked">
-                        {match asked.command() {
-                            Some(cmd) => view! {
-                                <b>"The agent asks to replace it with: "</b><code>{cmd.to_string()}</code>
-                            }.into_any(),
-                            None => view! { <b>"The agent asks to drop it."</b> }.into_any(),
-                        }}
-                    </div>
-                })}
-                <div class="row">
-                    <input
-                        class="grow mono"
-                        aria-label="Command to replace the repro with"
-                        placeholder="Another command that must pass instead"
-                        prop:value=move || command.get()
-                        on:input=move |ev| set_command.set(event_target_value(&ev))
-                    />
-                    <button
-                        class="btn sm"
-                        title="The order must pass this command instead. Kept in its log as your decision."
-                        disabled=move || busy.get() || command.with(|c| c.trim().is_empty())
-                        on:click=move |_| {
-                            let new = command.with_untracked(|c| c.trim().to_string());
-                            change.dispatch((to_replace.clone(), ReproChange::Replace(new)));
-                        }
-                    >
-                        "Replace it"
-                    </button>
-                    <button
-                        class="btn sm"
-                        title="The order no longer has to pass it. Kept in its log as your decision."
-                        disabled=move || busy.get()
-                        on:click=move |_| { change.dispatch((id.clone(), ReproChange::Drop)); }
-                    >
-                        "Drop it"
-                    </button>
-                </div>
-            </div>
-        })
-    }
-}
-
-/// The ways out of a stop, as buttons, with a box for the words the ones that
-/// ask for them need. One bar is for one stop: the caller draws a new one for
-/// the next, and until then only the buttons follow the item.
-#[component]
-pub(crate) fn RemedyBar(item: Memo<Option<WorkItem>>) -> impl IntoView {
-    let state = expect_context::<KingdomState>();
-    let options = Memo::new(move |_| {
-        item.with(|i| i.as_ref().map(factory_core::stop::remedies))
-            .unwrap_or_default()
-    });
-    let prompts = Memo::new(move |_| {
-        options.with(|all| {
-            all.iter()
-                .filter_map(|o| o.asks.clone())
-                .collect::<Vec<_>>()
-        })
-    });
-    let (text, set_text) = signal(String::new());
-    let act = Action::new(move |kind: &RemedyKind| {
-        let kind = *kind;
-        let id = item.with_untracked(|i| i.as_ref().map(|i| i.id.to_string()).unwrap_or_default());
-        let words = text.get_untracked();
-        async move {
-            match crate::factory_api::apply_remedy(id, kind, words).await {
-                Ok(item) => {
-                    state.error.set(None);
-                    set_text.set(String::new());
-                    absorb(state, item);
-                }
-                Err(e) => state.error.set(Some(e.to_string())),
-            }
-        }
-    });
-
-    let buttons = move || {
-        options
-            .get()
-            .into_iter()
-            .map(|o| {
-                let needs_words = o.asks.is_some();
-                let class = if o.primary {
-                    "btn sm primary"
-                } else if o.kind == RemedyKind::Scrap {
-                    "btn sm danger"
-                } else {
-                    "btn sm"
-                };
-                let kind = o.kind;
-                let title = match &o.asks {
-                    Some(asks) => format!("{} ({asks})", o.detail),
-                    None => o.detail.clone(),
-                };
-                view! {
-                    <button
-                        class=class
-                        title=title
-                        disabled=move || {
-                            act.pending().get() || (needs_words && text.with(|t| t.trim().is_empty()))
-                        }
-                        on:click=move |_| {
-                            act.dispatch(kind);
-                        }
-                    >
-                        {o.label}
-                    </button>
-                }
-            })
-            .collect_view()
-    };
-
-    view! {
-        <div class="remedy-bar">
-            <Show when=move || prompts.with(|p| !p.is_empty())>
-                <textarea
-                    class="verdict-note"
-                    rows="2"
-                    placeholder=move || prompts.with(|p| p.join(" · "))
-                    prop:value=move || text.get()
-                    on:input=move |ev| set_text.set(event_target_value(&ev))
-                ></textarea>
-            </Show>
-            <div class="row wrap">{buttons}</div>
-        </div>
     }
 }
 

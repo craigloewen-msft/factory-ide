@@ -32,7 +32,6 @@ pub use proposal::ProposalCard;
 pub use pull_requests::PullRequestsView;
 pub use review_drawer::ReviewDrawer;
 pub use review_notes::ReviewMargin;
-pub use review_report::ReviewReport;
 
 pub use terminal_view::TerminalView;
 pub use wells::SharedResourcesView;

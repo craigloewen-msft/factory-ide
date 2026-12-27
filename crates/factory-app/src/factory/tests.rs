@@ -2124,32 +2124,49 @@ async fn a_repro_the_user_contradicts_is_replaced_once_he_approves() {
     finish(&id).await;
 }
 
-/// Changing the repro of an order at QC is not a verdict on it: auto run, turned
-/// on since it got there, does not take the change as its cue to approve.
+/// The repro is changed only with the note that sends the work back, in one
+/// step: refused together, and told to the agent together.
 #[tokio::test]
-async fn changing_a_repro_at_qc_does_not_approve_the_order() {
+async fn sending_work_back_can_change_its_repro() {
+    use factory_core::{ReproChange, Verdict};
     let _gate = GLOBAL_KINGDOM.lock().await;
     let _floor = floor();
-    let root = lock().unwrap().root.clone();
     let id = engine::create(&CityId::new("c1"), "The greeting is missing", bug_line())
         .unwrap()
         .id;
-    until(&id, "QC", |i| matches!(i.state, ItemState::Waiting(_))).await;
-    crate::factory_api::set_auto_run(root, "c1".into(), true)
-        .await
-        .unwrap();
-    for item in lock().unwrap().items.iter_mut() {
-        item.auto_run = true;
-    }
-    let changed = crate::factory_api::change_repro(id.to_string(), factory_core::ReproChange::Drop)
-        .await
-        .unwrap();
-    assert_eq!(changed.repro, None);
-    assert!(
-        matches!(changed.state, ItemState::Waiting(_)),
-        "{:?}",
-        changed.state
-    );
+    let at_qc = |i: &WorkItem| matches!(i.state, ItemState::Waiting(_));
+    let old = until(&id, "QC", at_qc).await.repro.unwrap();
+    let send = |verdict, change| crate::factory_api::qc_verdict(id.to_string(), verdict, change);
+    let note = || Verdict::Rework {
+        note: "Say it louder.".into(),
+    };
+
+    let blank = ReproChange::Replace(" ".into());
+    assert!(send(note(), Some(blank)).await.is_err());
+    let drop = || Some(ReproChange::Drop);
+    assert!(send(Verdict::Accept, drop()).await.is_err());
+    // Finished work is not closed as seen, wherever it came from.
+    engine::amend(&id, |i| {
+        let mut next = i.clone();
+        next.external = Some(factory_core::External {
+            key: "issue:o/r#7".into(),
+            number: 7,
+            url: "https://github.com/o/r/issues/7".into(),
+        });
+        Some(next)
+    })
+    .unwrap();
+    let seen = crate::factory_api::set_aside_item(id.to_string()).await;
+    assert!(seen.unwrap_err().to_string().contains("closed as seen"));
+    let still = engine::item(&id).unwrap();
+    assert!(at_qc(&still) && still.repro.as_ref() == Some(&old));
+
+    let sent = send(note(), drop()).await.unwrap();
+    assert_eq!((sent.repro, sent.verdicts.len()), (None, 1));
+    let told = last_prompt(&until(&id, "QC", at_qc).await);
+    assert!(told.contains("Say it louder."), "{told}");
+    let retired = format!("whatever this conversation said before: `{old}`");
+    assert!(told.contains(&retired), "{told}");
     finish(&id).await;
 }
 

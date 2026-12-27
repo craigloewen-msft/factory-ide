@@ -49,6 +49,8 @@ crates/
                     way an item changes. Pure, table-tested
     stop.rs         Why an item stopped (StopKind), the remedies each stop
                     offers, loop detection and the time budget. Pure
+    actions.rs      What the user can do to an item wherever it stands: the
+                    one list the action bar draws. Pure
     guards.rs       Reading a unified diff for weakened tests and new
                     dependencies. Pure
     lease.rs        Who holds a port, a seat or a merge queue, and who
@@ -199,9 +201,10 @@ crates/
 
     app.rs          Shell, routes, shared UI state
     components/     factory/ (the shell: brand, top bar with the project
-                    filter, left nav; the floor; intake; QC; the andon and
-                    its remedy bar; the plant; badges; metrics; the shipped
-                    ledger; lines, with a model picker per station), prompt_bar.rs, conversation.rs
+                    filter, left nav; the floor; intake; QC; the andon; the
+                    action bar an order and its andon card share; the plant;
+                    badges; metrics; the shipped ledger; lines, with a model
+                    picker per station), prompt_bar.rs, conversation.rs
                     (a work order's page),
                     pull_requests.rs (`/pulls`: open pull requests and asking
                     for a review), review_report.rs (the findings card),

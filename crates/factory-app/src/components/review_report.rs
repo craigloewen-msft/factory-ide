@@ -8,13 +8,13 @@
 //! itself never gains any.
 //!
 //! Like the proposal card, **nothing here talks to the server**. Asking a
-//! follow-up is the conversation's composer, closing the review is its Done picker,
-//! and asking for a fix is `on_fix` -- all owned by `ConversationBody`.
+//! follow-up is the conversation's composer and closing the review is its Done
+//! picker, both owned by `ConversationBody`, which passes its [`ReviewControls`].
+//! On a work order there are none: its action bar decides it, and shares the
+//! [`CommentDraft`] this card edits.
 //!
-//! "File comments" swaps the actions for an editor: one row per comment the
-//! agent suggested, each with a checkbox and its text open to edit. Its two
-//! exits both close the review -- `on_post` files the checked ones on GitHub
-//! first, `on_archive` files nothing.
+//! "File comments" brings up an editor: one row per comment the agent
+//! suggested, each with a checkbox and its text open to edit.
 
 use crate::components::Prose;
 use crate::unsent::UnsentBox;
@@ -24,124 +24,131 @@ use factory_core::{
 };
 use leptos::prelude::*;
 
+/// The comments the user is about to file for a review, as he has edited them.
+/// Shared by reference, so it outlives whichever view drops it first.
+#[derive(Clone, PartialEq)]
+pub(crate) struct CommentDraft {
+    /// Whether the editor is up.
+    pub filing: ArcRwSignal<bool>,
+    pub outcome: ArcRwSignal<ReviewEvent>,
+    rows: Vec<CommentRow>,
+}
+
+#[derive(Clone, PartialEq)]
+struct CommentRow {
+    ticked: ArcRwSignal<bool>,
+    text: ArcRwSignal<String>,
+    /// As the agent wrote it.
+    comment: ReviewComment,
+}
+
+impl CommentDraft {
+    pub fn new(review: &PullRequestReview) -> Self {
+        Self {
+            filing: ArcRwSignal::new(false),
+            outcome: ArcRwSignal::new(ReviewEvent::Comment),
+            rows: comments_to_file(review)
+                .into_iter()
+                .map(|comment| CommentRow {
+                    ticked: ArcRwSignal::new(true),
+                    text: ArcRwSignal::new(comment.body.clone()),
+                    comment,
+                })
+                .collect(),
+        }
+    }
+
+    /// The comments to post.
+    pub fn chosen(&self) -> Vec<ReviewComment> {
+        self.rows
+            .iter()
+            .filter(|r| r.ticked.get() && !r.text.with(|t| t.trim().is_empty()))
+            .map(|r| ReviewComment {
+                body: r.text.with(|t| t.trim().to_string()),
+                ..r.comment.clone()
+            })
+            .collect()
+    }
+
+    pub fn can_be_posted(&self) -> bool {
+        self.outcome.get().may_be_empty() || !self.chosen().is_empty()
+    }
+
+    pub fn post_label(&self) -> String {
+        post_label(self.outcome.get(), self.chosen().len())
+    }
+
+    /// The user's changes as text, to outlive a reload. Empty if there are none.
+    fn unsent(&self) -> String {
+        let untouched = self.outcome.get() == ReviewEvent::Comment
+            && self
+                .rows
+                .iter()
+                .all(|r| r.ticked.get() && r.text.with(|t| *t == r.comment.body));
+        if untouched {
+            return String::new();
+        }
+        let edits: Vec<_> = self
+            .rows
+            .iter()
+            .map(|r| (r.ticked.get(), r.text.get()))
+            .collect();
+        serde_json::to_string(&(edits, self.outcome.get())).unwrap_or_default()
+    }
+
+    fn put_back(&self, held: &str) {
+        let Ok((edits, event)) = serde_json::from_str::<(Vec<(bool, String)>, ReviewEvent)>(held)
+        else {
+            return;
+        };
+        if self.rows.len() != edits.len() {
+            return;
+        }
+        for (row, (ticked, text)) in self.rows.iter().zip(edits) {
+            row.ticked.set(ticked);
+            row.text.set(text);
+        }
+        self.outcome.set(event);
+        self.filing.set(true);
+    }
+}
+
+/// What a review outside a work order can be answered with, on the card itself.
+#[derive(Clone, Copy)]
+pub(crate) struct ReviewControls {
+    /// Files the ticked, edited comments on GitHub with the chosen outcome,
+    /// then closes the review.
+    pub on_post: Callback<(Vec<ReviewComment>, ReviewEvent)>,
+    /// Closes the review without filing anything.
+    pub on_archive: Callback<()>,
+    /// True while comments are being filed or the review closed.
+    pub posting: Signal<bool>,
+    /// Reads the thread again and, if anything moved, has the agent re-review.
+    pub on_refresh: Callback<()>,
+    pub refreshing: Signal<bool>,
+}
+
+/// The findings, to read. With `controls` it also carries their buttons; with
+/// `comments` it edits the ones a work order's action bar files.
 #[component]
-pub fn ReviewReport(
+pub(crate) fn ReviewReport(
     review: PullRequestReview,
     /// The reviewing plan, whose browser tests are shown with the findings.
     plan: factory_core::PlanId,
     /// The pull request the findings are about, as it was checked out.
     pull: PullRequestRef,
-    /// Moves this work order onto a line that fixes what was found, on the
-    /// pull request's own branch. No button when absent: only a work order
-    /// can be fixed.
-    #[prop(optional)]
-    on_fix: Option<Callback<()>>,
-    /// True while that is being asked, so it cannot be pressed twice.
-    #[prop(optional, into)]
-    fixing: Signal<bool>,
-    /// Files the checked, edited comments on GitHub with the chosen outcome,
-    /// then closes the review.
-    on_post: Callback<(Vec<ReviewComment>, ReviewEvent)>,
-    /// Closes the review without filing anything. No "Archive" button when
-    /// absent: on a work order, closing is one of the four actions.
-    #[prop(optional)]
-    on_archive: Option<Callback<()>>,
-    /// Approves the pull request and has the line merge it on GitHub. Shown
-    /// only on a work order waiting at quality control.
-    #[prop(optional)]
-    on_merge: Option<Callback<()>>,
-    /// True while that is being asked.
-    #[prop(optional, into)]
-    merging: Signal<bool>,
-    /// Closes the pull request without acting on it ("Seen, no action"); a
-    /// new commit or comment brings it back. Shown only on a work order.
-    #[prop(optional)]
-    on_set_aside: Option<Callback<()>>,
-    /// True while that is being asked.
-    #[prop(optional, into)]
-    setting_aside: Signal<bool>,
-    /// True while comments are being filed or the review closed.
-    #[prop(into)]
-    posting: Signal<bool>,
+    #[prop(optional_no_strip)] controls: Option<ReviewControls>,
+    #[prop(optional_no_strip)] comments: Option<CommentDraft>,
     /// What had been said on the pull request when the review last read it.
     #[prop(into)]
     discussion: Signal<Option<Discussion>>,
     /// Ids of the comments the last read brought.
     #[prop(into)]
     new_ids: Signal<Vec<String>>,
-    /// Reads the thread again and, if anything moved, has the agent re-review.
-    /// Absent on a work order, where intake brings a moved pull request back
-    /// by itself.
-    #[prop(optional)]
-    on_refresh: Option<Callback<()>>,
-    #[prop(optional, into)] refreshing: Signal<bool>,
 ) -> impl IntoView {
-    // The comment editor. Seeded once per card: a revised review is a new
-    // card, so edits never outlive the findings they were made against.
-    let (filing, set_filing) = signal(false);
-    let rows: Vec<(RwSignal<bool>, RwSignal<String>, String)> = comments_to_file(&review)
-        .into_iter()
-        .map(|c| {
-            (
-                RwSignal::new(true),
-                RwSignal::new(c.body.clone()),
-                c.location(),
-            )
-        })
-        .collect();
-    let originals = StoredValue::new(comments_to_file(&review));
-    let rows = StoredValue::new(rows);
-    let chosen = move || {
-        rows.with_value(|rows| {
-            originals.with_value(|orig| {
-                rows.iter()
-                    .zip(orig)
-                    .filter(|((on, text, _), _)| on.get() && !text.get().trim().is_empty())
-                    .map(|((_, text, _), c)| ReviewComment {
-                        body: text.get().trim().to_string(),
-                        ..c.clone()
-                    })
-                    .collect::<Vec<_>>()
-            })
-        })
-    };
-    let count = move || chosen().len();
-    let (outcome, set_outcome) = signal(ReviewEvent::Comment);
-    // The user's changes to all of that: each comment's tick and text, and the
-    // outcome. They outlive the editor being closed, so they are kept from here.
-    let edits = move || {
-        rows.with_value(|rows| {
-            rows.iter()
-                .map(|(on, text, _)| (on.get(), text.get()))
-                .collect::<Vec<_>>()
-        })
-    };
-    let untouched =
-        originals.with_value(|o| o.iter().map(|c| (true, c.body.clone())).collect::<Vec<_>>());
-    let unsent = move || {
-        let now = (edits(), outcome.get());
-        if now.0 == untouched && now.1 == ReviewEvent::Comment {
-            return String::new();
-        }
-        serde_json::to_string(&now).unwrap_or_default()
-    };
-    let put_back = move |held: String| {
-        let Ok((edits, event)) = serde_json::from_str::<(Vec<(bool, String)>, ReviewEvent)>(&held)
-        else {
-            return;
-        };
-        rows.with_value(|rows| {
-            if rows.len() != edits.len() {
-                return;
-            }
-            for ((on, text, _), (was_on, was)) in rows.iter().zip(edits) {
-                on.set(was_on);
-                text.set(was);
-            }
-            set_outcome.set(event);
-            set_filing.set(true);
-        });
-    };
+    // Seeded once per card: a revised review is a new card, so edits never
+    // outlive the findings they were made against.
+    let comments = comments.or_else(|| controls.map(|_| CommentDraft::new(&review)));
     let box_name = format!("review-{}", review.revision);
     // Opens full, for the proposal's reason: reading this is the user's one
     // job at this moment. Collapsible, because the deeds behind it -- the
@@ -181,46 +188,79 @@ pub fn ReviewReport(
                 {format!(" \u{00b7} {} \u{2192} {}", pull.head, pull.base)}
             </p>
 
+            // On a work order the bar above files these, so they come first.
+            {comments.clone().filter(|_| controls.is_none()).map(|comments| {
+                let filing = comments.filing.clone();
+                view! {
+                    <Show when=move || filing.get()>
+                        <div class="report-comments"><CommentRows comments=comments.clone()/></div>
+                    </Show>
+                }
+            })}
+
             <Prose text=without_headline(&review.body) class="proposal-body"/>
 
             <BrowserTests plan=plan/>
 
             <ThreadView discussion=discussion new_ids=new_ids/>
-            <UnsentBox name=box_name held=Signal::derive(unsent) put_back=put_back/>
+            {comments.clone().map(|comments| {
+                let held = comments.clone();
+                view! {
+                    <UnsentBox
+                        name=box_name
+                        held=Signal::derive(move || held.unsent())
+                        put_back=move |held: String| comments.put_back(&held)
+                    />
+                }
+            })}
+            {controls.zip(comments).map(|(controls, comments)| view! {
+                <ReviewButtons controls=controls comments=comments url=url number=number/>
+            })}
+        </div>
+    }
+}
 
-            <Show
-                when=move || filing.get()
-                fallback=move || view! {
+/// The buttons of a review outside a work order, and the editor they give way
+/// to.
+#[component]
+fn ReviewButtons(
+    controls: ReviewControls,
+    comments: CommentDraft,
+    url: String,
+    number: u64,
+) -> impl IntoView {
+    let ReviewControls {
+        on_post,
+        on_archive,
+        posting,
+        on_refresh,
+        refreshing,
+    } = controls;
+    let filing = comments.filing.clone();
+    let file = comments.filing.clone();
+    view! {
+        <Show
+            when=move || filing.get()
+            fallback=move || {
+                let file = file.clone();
+                view! {
                     <div class="proposal-actions">
-                        {on_fix.map(|fix| view! {
-                            <button
-                                class="proposal-accept report-fix"
-                                title="Move this work order onto a Bug fix, Change or Feature line: it \
-                                       designs, builds and ships the fix to the pull request's branch."
-                                disabled=move || fixing.get()
-                                on:click=move |_| fix.run(())
-                            >
-                                {move || if fixing.get() { "Moving\u{2026}" } else { "Fix these changes" }}
-                            </button>
-                        })}
                         <button
                             class="report-file"
                             title="Choose and edit the comments to post on the pull request"
-                            on:click=move |_| set_filing.set(true)
+                            on:click=move |_| file.set(true)
                         >
                             "File comments"
                         </button>
-                        {on_refresh.map(|refresh| view! {
-                            <button
-                                class="report-refresh"
-                                title="Read the pull request's comments, threads and commits again. If \
-                                       anything is new, the agent re-evaluates and revises its review."
-                                disabled=move || refreshing.get()
-                                on:click=move |_| refresh.run(())
-                            >
-                                {move || if refreshing.get() { "Reading\u{2026}" } else { "Fetch latest comments" }}
-                            </button>
-                        })}
+                        <button
+                            class="report-refresh"
+                            title="Read the pull request's comments, threads and commits again. If \
+                                   anything is new, the agent re-evaluates and revises its review."
+                            disabled=move || refreshing.get()
+                            on:click=move |_| on_refresh.run(())
+                        >
+                            {move || if refreshing.get() { "Reading\u{2026}" } else { "Fetch latest comments" }}
+                        </button>
                         <a
                             class="report-open"
                             href=url.clone()
@@ -230,117 +270,125 @@ pub fn ReviewReport(
                         >
                             {format!("Open #{number} on GitHub \u{2197}")}
                         </a>
-                        {on_set_aside.map(|seen| view! {
-                            <button
-                                class="report-seen"
-                                title="Close it without acting; a new commit or comment brings it back"
-                                disabled=move || setting_aside.get()
-                                on:click=move |_| seen.run(())
-                            >
-                                "Seen \u{2014} no action"
-                            </button>
-                        })}
-                        {on_merge.map(|merge| view! {
-                            <button
-                                class="report-merge"
-                                title="Approve the pull request on GitHub and ship it: GitHub merges it \
-                                       (once its checks pass), and your local base is brought up to date."
-                                disabled=move || merging.get()
-                                on:click=move |_| merge.run(())
-                            >
-                                {move || if merging.get() { "Approving\u{2026}" } else { "Approve and merge" }}
-                            </button>
-                        })}
-                        {on_merge.is_none().then(|| view! {
-                            <span class="proposal-hint">
-                                "Nothing has been posted to GitHub. Ask about any of it below, have \
-                                 the agent fix it, file its comments, or close the review with Done."
-                            </span>
-                        })}
+                        <span class="proposal-hint">
+                            "Nothing has been posted to GitHub. Ask about any of it below, have \
+                             the agent fix it, file its comments, or close the review with Done."
+                        </span>
                     </div>
                 }
-            >
-                <div class="report-comments">
-                    <p class="report-comments-lead">
-                        "Comments to file on the pull request. Untick any you do not want \
-                         posted, and edit the rest as you like."
-                    </p>
-                    <div class="report-comment-list">
-                    {rows.get_value().into_iter().map(|(on, text, location)| view! {
-                        <div class="report-comment" class:off=move || !on.get()>
-                            <label class="report-comment-head">
-                                <input
-                                    type="checkbox"
-                                    prop:checked=move || on.get()
-                                    on:change=move |ev| on.set(event_target_checked(&ev))
-                                />
-                                <code class="report-comment-at">{location}</code>
-                            </label>
-                            <textarea
-                                class="report-comment-text"
-                                data-kept=""
-                                rows="4"
-                                prop:value=move || text.get()
-                                disabled=move || !on.get()
-                                on:input=move |ev| text.set(event_target_value(&ev))
-                            ></textarea>
-                        </div>
-                    }).collect_view()}
-                    </div>
-                    <div class="report-outcome" role="radiogroup" aria-label="Outcome">
-                        <span class="report-outcome-lead">"File as"</span>
-                        {ReviewEvent::ALL.into_iter().map(|event| view! {
-                            <label class="report-outcome-choice" class:chosen=move || outcome.get() == event>
-                                <input
-                                    type="radio"
-                                    name="report-outcome"
-                                    prop:checked=move || outcome.get() == event
-                                    disabled=move || posting.get()
-                                    on:change=move |_| set_outcome.set(event)
-                                />
-                                {event.label()}
-                            </label>
-                        }).collect_view()}
-                    </div>
-                    <div class="proposal-actions">
-                        <button
-                            class="proposal-accept report-post"
-                            title="Post the ticked comments as one review on GitHub, then archive this review"
-                            disabled=move || {
-                                posting.get() || (count() == 0 && !outcome.get().may_be_empty())
-                            }
-                            on:click=move |_| on_post.run((chosen(), outcome.get()))
-                        >
-                            {move || if posting.get() {
-                                "Posting\u{2026}".to_string()
-                            } else {
-                                post_label(outcome.get(), count())
-                            }}
-                        </button>
-                        {on_archive.map(|archive| view! {
+            }
+        >
+            {
+                let (ready, label, posted, back) =
+                    (comments.clone(), comments.clone(), comments.clone(), comments.filing.clone());
+                view! {
+                    <div class="report-comments">
+                        <CommentRows comments=comments.clone()/>
+                        <OutcomePicker comments=comments.clone() busy=posting/>
+                        <div class="proposal-actions">
+                            <button
+                                class="proposal-accept report-post"
+                                title="Post the ticked comments as one review on GitHub, then archive this review"
+                                disabled=move || posting.get() || !ready.can_be_posted()
+                                on:click=move |_| on_post.run(untrack(|| (posted.chosen(), posted.outcome.get())))
+                            >
+                                {move || if posting.get() { "Posting\u{2026}".to_string() } else { label.post_label() }}
+                            </button>
                             <button
                                 class="report-archive"
                                 title="Post nothing and archive this review"
                                 disabled=move || posting.get()
-                                on:click=move |_| archive.run(())
+                                on:click=move |_| on_archive.run(())
                             >
                                 "Archive"
                             </button>
-                        })}
-                        <button
-                            class="report-back"
-                            disabled=move || posting.get()
-                            on:click=move |_| set_filing.set(false)
-                        >
-                            "Back"
-                        </button>
-                        <span class="proposal-hint">
-                            "Posted as one review in your name, with the outcome chosen above. \
-                             Either way the review is archived."
-                        </span>
+                            <button
+                                class="report-back"
+                                disabled=move || posting.get()
+                                on:click=move |_| back.set(false)
+                            >
+                                "Back"
+                            </button>
+                            <span class="proposal-hint">
+                                "Posted as one review in your name, with the outcome chosen above. \
+                                 Either way the review is archived."
+                            </span>
+                        </div>
                     </div>
-                </div>
-            </Show>
+                }
+            }
+        </Show>
+    }
+}
+
+/// A row per comment to file: whether it goes, and its text.
+#[component]
+fn CommentRows(comments: CommentDraft) -> impl IntoView {
+    let rows = comments.rows.into_iter().map(|row| {
+        let CommentRow {
+            ticked,
+            text,
+            comment,
+        } = row;
+        let (off, checked, disabled) = (ticked.clone(), ticked.clone(), ticked.clone());
+        let shown = text.clone();
+        view! {
+            <div class="report-comment" class:off=move || !off.get()>
+                <label class="report-comment-head">
+                    <input
+                        type="checkbox"
+                        prop:checked=move || checked.get()
+                        on:change=move |ev| ticked.set(event_target_checked(&ev))
+                    />
+                    <code class="report-comment-at">{comment.location()}</code>
+                </label>
+                <textarea
+                    class="report-comment-text"
+                    data-kept=""
+                    rows="4"
+                    prop:value=move || shown.get()
+                    disabled=move || !disabled.get()
+                    on:input=move |ev| text.set(event_target_value(&ev))
+                ></textarea>
+            </div>
+        }
+    });
+    view! {
+        <p class="report-comments-lead">
+            "Comments to file on the pull request. Untick any you do not want \
+             posted, and edit the rest as you like."
+        </p>
+        <div class="report-comment-list">{rows.collect_view()}</div>
+    }
+}
+
+/// Whether the review is filed as a comment, an approval or a request for
+/// changes.
+#[component]
+pub(crate) fn OutcomePicker(
+    comments: CommentDraft,
+    #[prop(into)] busy: Signal<bool>,
+) -> impl IntoView {
+    let choices = ReviewEvent::ALL.into_iter().map(|event| {
+        let outcome = comments.outcome.clone();
+        let (chosen, checked) = (outcome.clone(), outcome.clone());
+        view! {
+            <label class="report-outcome-choice" class:chosen=move || chosen.get() == event>
+                <input
+                    type="radio"
+                    name="report-outcome"
+                    prop:checked=move || checked.get() == event
+                    disabled=move || busy.get()
+                    on:change=move |_| outcome.set(event)
+                />
+                {event.label()}
+            </label>
+        }
+    });
+    view! {
+        <div class="report-outcome" role="radiogroup" aria-label="Outcome">
+            <span class="report-outcome-lead">"File as"</span>
+            {choices.collect_view()}
         </div>
     }
 }

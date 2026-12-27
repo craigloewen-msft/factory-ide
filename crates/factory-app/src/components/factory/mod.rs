@@ -4,6 +4,7 @@
 //! the shared-resources screen -- is routed *inside* [`Shell`] rather than
 //! rewritten, so every flow that worked before the factory still works.
 
+mod action_bar;
 mod andon;
 mod badges;
 mod dashboard;

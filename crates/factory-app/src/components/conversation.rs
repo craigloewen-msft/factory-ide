@@ -18,6 +18,7 @@ use crate::components::resizer::{restore_flag, restore_width, store_flag, Bounds
 // the same plan from the same three facts, and two matches over them drifted
 // apart once already.
 use crate::components::factory::badge_for;
+use crate::components::review_report::{ReviewControls, ReviewReport};
 use crate::components::BrowserView;
 use crate::components::ChangesRail;
 use crate::components::DiffView;
@@ -25,7 +26,7 @@ use crate::components::PortsBadge;
 use crate::components::Prose;
 use crate::components::ReviewMargin;
 use crate::components::TerminalView;
-use crate::components::{DraftCard, ProposalCard, ReviewReport};
+use crate::components::{DraftCard, ProposalCard};
 use factory_core::{
     Disposition, Entry, Permissions, Plan, PlanId, PlanStatus, Speaker, Timestamp, ToolCall,
 };
@@ -733,6 +734,14 @@ fn ConversationBody(
     let on_refresh = Callback::new(move |_: ()| {
         refresh.dispatch(id.get_value());
     });
+    // A work order's review is decided from its action bar; here it is only read.
+    let controls = (!managed).then_some(ReviewControls {
+        on_post,
+        on_archive,
+        posting,
+        on_refresh,
+        refreshing: refreshing.into(),
+    });
     let discussion = Memo::new(move |_| {
         live.with(|p| {
             p.as_ref()
@@ -1353,13 +1362,9 @@ fn ConversationBody(
                                 review=review
                                 plan=id.get_value()
                                 pull=pull
-                                on_post=on_post
-                                on_archive=on_archive
-                                posting=posting
+                                controls=controls
                                 discussion=Signal::derive(move || discussion.get().and_then(|d| d.0))
                                 new_ids=Signal::derive(move || discussion.get().map(|d| d.1).unwrap_or_default())
-                                on_refresh=on_refresh
-                                refreshing=refreshing
                             />
                         })}
                     </Show>

@@ -135,24 +135,6 @@ details.card.direct {
   margin: 4px 0 8px;
 }
 
-.verdict {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  margin-top: 10px;
-
-  .verdict-note {
-    width: 100%;
-    resize: vertical;
-    font: inherit;
-    color: var(--text);
-    background: var(--panel-2, var(--panel));
-    border: 1px solid var(--line);
-    border-radius: 6px;
-    padding: 8px 10px;
-  }
-}
-
 .item-actions { margin-bottom: 14px; }
 .card.logbook { margin-top: 14px; }
 // A <details> wraps its content in a box of its own, so the bounded column

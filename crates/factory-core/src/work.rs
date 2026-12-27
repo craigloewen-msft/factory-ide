@@ -397,6 +397,14 @@ pub enum IssueRecommendation {
 }
 
 impl IssueRecommendation {
+    /// What it advises, as the user reads it.
+    pub fn advice(&self) -> &'static str {
+        match self {
+            IssueRecommendation::Fix => "fix it",
+            IssueRecommendation::Comment => "reply without building a fix",
+        }
+    }
+
     pub fn key(&self) -> &'static str {
         match self {
             IssueRecommendation::Fix => "fix",
@@ -935,6 +943,31 @@ impl WorkItem {
         self.feedback.as_ref().is_some_and(|f| !f.plan.is_empty())
             && matches!(self.state, ItemState::Waiting(_))
             && self.line.spec_before_gate(self.stage).is_some()
+    }
+
+    /// Whether it waits at QC, before or after the build, with a plan for the
+    /// feedback on the user's own pull request.
+    pub fn is_feedback_at_gate(&self) -> bool {
+        self.feedback.as_ref().is_some_and(|f| !f.plan.is_empty()) && self.is_at_qc()
+    }
+
+    /// Whether it is a pull request's review waiting at QC for the user's
+    /// verdict.
+    pub fn is_review_at_gate(&self) -> bool {
+        self.line.reviews_pull_request() && self.is_at_qc()
+    }
+
+    fn is_at_qc(&self) -> bool {
+        matches!(&self.state, ItemState::Waiting(g) if !g.before)
+            && self.stage_kind() == Some(StageKind::Qc)
+    }
+
+    /// The pull request it reviews, if this item can become the work that
+    /// fixes it: only the built-in review line hands its findings on.
+    pub fn reviewed_pull_request(&self) -> Option<&crate::intake::External> {
+        self.external
+            .as_ref()
+            .filter(|_| self.line.id == "pr-review")
     }
 
     /// A new item at the first stage of `line`.

@@ -10,6 +10,7 @@
 //! project is a [`City`] inside the opened folder, a [`Kingdom`]. The full
 //! translation is the naming table in `AGENTS.md` at the repository root.
 
+pub mod actions;
 pub mod charter;
 pub mod dependency;
 pub mod discussion;

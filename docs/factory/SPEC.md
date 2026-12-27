@@ -32,7 +32,7 @@
 > against weakened tests (§8) stays on.
 >
 > **Changing a repro (WO-405):** only the user can drop or replace an order's repro,
-> while it waits at QC or is stopped. An agent whose instructions contradict it
+> as he sends it back or answers its stop. An agent whose instructions contradict it
 > reports `blocked` and asks for the change (`repro_change`); auto run never approves
 > that.
 
@@ -300,11 +300,43 @@ QC is **evidence first and diff last** (mock: Quality control). A packet shows:
 4. Diff summary (files, +/−), with the full diff one click away.
 5. Why it's here (sampled, the line always stops, risk rule …) with a link to
    change that policy.
-6. Actions: **Accept & ship** (A), **Rework** with a note (R), **Split** (S),
-   **Scrap** with a reason (X).
+
+What the user can do about it is in the action bar (§5.4), not in the packet.
 
 The inbox is ranked by risk, then age. Low-risk all-green items can be
 batch-accepted. Every verdict is recorded and feeds yield.
+
+### 5.4 The action bar
+
+Every line has a set list of actions for each place an order can wait. They are
+all in one bar at the top of the order, and the same bar is on its andon card.
+The bar scrolls away with the rest of the header (WO-430).
+One is the main action, and at most one closes the order without finishing it.
+Nothing else on the page decides the order.
+
+| Where the order is | Main action | Other actions | Closes it |
+|---|---|---|---|
+| Design QC | Approve proposal | Request changes… | Scrap… |
+| Design QC, GitHub issue or security advisory | Approve fix, or Reply on the issue… (or advisory), as the agent recommends | The other one, Request changes… | Seen — no action |
+| Ship QC | Accept and ship | Send back… | Scrap… |
+| PR review | Approve and merge, Fix these changes, or File comments…, as the agent recommends | The other two, Open on GitHub | Seen — no action |
+| PR review with no findings | Approve and merge | Open on GitHub | Seen — no action |
+| PR feedback, Design QC | Build the fixes, or Post the answers and finish | Request changes… | Scrap… |
+| PR feedback, Ship QC | Ship the fixes and post the answers | Request changes… | Scrap… |
+| Stopped | The likeliest remedy for that stop (§7) | Its other remedies | Scrap… |
+| Running or queued | none | Stop | none |
+
+- A line the user wrote follows the same table. Send back is there only if the
+  line has a build stage to go back to.
+- An action that ends in "…" opens one panel that asks only its own question.
+- The panel that sends an agent a note also says what becomes of the repro: keep
+  it, use another command, or drop it.
+- What the user edits where he reads it (a review's comments, answers to
+  feedback) stays in the packet. The button that sends it is in the bar.
+- Restart from intake and what the order waits for stand under the bar. They
+  move an order without deciding it.
+
+`factory_core::actions` is this table in code, and its tests hold it to it.
 
 ## 6. Flow control: WIP, dispatch and what needs review
 

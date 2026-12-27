@@ -41,9 +41,11 @@ pub enum Event {
     Covered {
         coverage: TestCoverage,
     },
-    /// The user dropped or replaced the repro, while the item waits for him.
+    /// The user dropped or replaced the repro as he sent an agent back to work:
+    /// `then` is what he sent it with. Both happen, or neither.
     ReproChanged {
         change: ReproChange,
+        then: Box<Event>,
     },
     /// The user judged it at QC.
     Verdict(Verdict),
@@ -327,7 +329,9 @@ pub fn advance(item: &WorkItem, event: Event, at: Option<Timestamp>) -> Result<W
             next.test_coverage = coverage.clone();
         }
 
-        (_, Event::ReproChanged { change }) if item.repro_can_change() => {
+        (_, Event::ReproChanged { change, then })
+            if item.repro_can_change() && gives_a_note(then) =>
+        {
             check_repro_change(change)?;
             let what = change_repro(&mut next, change);
             next.log(at, TrailKind::Note, format!("{what} by you."));
@@ -335,6 +339,7 @@ pub fn advance(item: &WorkItem, event: Event, at: Option<Timestamp>) -> Result<W
             if let Some(report) = next.report.as_mut() {
                 report.repro_change = None;
             }
+            return advance(&next, *then.clone(), at);
         }
 
         (ItemState::Running, Event::Reported(report)) => {
@@ -837,11 +842,7 @@ fn reroute(
     note: &str,
     at: Option<Timestamp>,
 ) -> Result<(), Refused> {
-    let Some(pr) = item
-        .external
-        .clone()
-        .filter(|_| item.line.id == "pr-review")
-    else {
+    let Some(pr) = item.reviewed_pull_request().cloned() else {
         return Err(Refused(
             "Only a pull request's review can be turned into its fix.".into(),
         ));
@@ -1207,6 +1208,15 @@ fn apply_remedy(
         }
     }
     Ok(())
+}
+
+/// Whether `event` is the user sending an agent back to work with his words.
+fn gives_a_note(event: &Event) -> bool {
+    match event {
+        Event::Verdict(Verdict::Rework { .. }) => true,
+        Event::Remedy(r) => matches!(r.kind, RemedyKind::Answer | RemedyKind::SendBack),
+        _ => false,
+    }
 }
 
 fn check_repro_change(change: &ReproChange) -> Result<(), Refused> {
@@ -2645,44 +2655,67 @@ mod tests {
         }
     }
 
-    fn change(to: Option<&str>) -> Event {
+    /// The user changes the repro as he does `then`.
+    fn change(to: Option<&str>, then: Event) -> Event {
         Event::ReproChanged {
             change: match to {
                 Some(cmd) => ReproChange::Replace(cmd.into()),
                 None => ReproChange::Drop,
             },
+            then: Box::new(then),
         }
     }
 
     #[test]
-    fn the_user_can_drop_or_replace_the_repro_while_it_waits_for_him() {
+    fn the_user_can_drop_or_replace_the_repro_as_he_sends_work_back() {
         let running = go(
             &reproduced(&item(Pipeline::bug_fix(), 1)),
             Event::Dispatched,
         );
-        assert!(advance(&running, change(None), AT).is_err(), "at work");
+        let note = || "Do it this way.".to_string();
+        let back = || Event::Verdict(Verdict::Rework { note: note() });
+        let answer = || Event::Remedy(Remedy::new(RemedyKind::Answer, note()));
+        assert!(
+            advance(&running, change(None, back()), AT).is_err(),
+            "at work"
+        );
 
         let stopped = go(&running, report(&running, ReportStatus::Blocked));
-        for i in [to_qc(1), stopped] {
-            let dropped = go(&i, change(None));
-            assert_eq!((dropped.stage, &dropped.state), (i.stage, &i.state));
+        for (i, then) in [(to_qc(1), back()), (stopped, answer())] {
+            let kept = go(&i, then.clone());
+            assert_eq!(kept.repro.as_deref(), Some(REPRO));
+
+            let dropped = go(&i, change(None, then.clone()));
+            assert_eq!((dropped.stage, &dropped.state), (kept.stage, &kept.state));
+            assert_eq!(dropped.stage_kind(), Some(StageKind::Build));
+            assert_eq!(dropped.rework, Some(note()));
+            assert_eq!(dropped.verdicts, kept.verdicts);
             assert_eq!(
                 (dropped.repro.as_ref(), dropped.repro_by_user),
                 (None, false)
             );
             assert_eq!(dropped.retired_repros, [REPRO]);
-            assert!(advance(&dropped, change(None), AT).is_err(), "none to drop");
 
-            assert!(advance(&i, change(Some(" ")), AT).is_err());
-            let replaced = go(&i, change(Some(" cargo build ")));
+            assert!(advance(&i, change(Some(" "), then.clone()), AT).is_err());
+            let replaced = go(&i, change(Some(" cargo build "), then.clone()));
             assert_eq!(replaced.repro.as_deref(), Some("cargo build"));
             assert!(replaced.repro_by_user);
-            let said = &replaced.trail.last().unwrap().note;
-            for part in [REPRO, "cargo build", "by you"] {
-                assert!(said.contains(part), "{said}");
+            let said = |part: &str| replaced.trail.iter().any(|t| t.note.contains(part));
+            for part in [REPRO, "cargo build", "by you", &note()] {
+                assert!(said(part), "{part}: {:?}", replaced.trail);
             }
-            let back = go(&replaced, change(Some(REPRO)));
+
+            let mut again = i.clone();
+            again.repro = replaced.repro.clone();
+            again.retired_repros = replaced.retired_repros.clone();
+            let back = go(&again, change(Some(REPRO), then.clone()));
             assert_eq!(back.retired_repros, ["cargo build"]);
+
+            again.repro = None;
+            assert!(
+                advance(&again, change(None, then), AT).is_err(),
+                "none to drop"
+            );
         }
     }
 
@@ -2728,14 +2761,16 @@ mod tests {
         assert_eq!(stop::restart_due(&i), None);
         let offered = stop::remedies(&i);
         assert_eq!(offered[0].kind, RemedyKind::ChangeRepro);
-        assert!(offered[0].primary && offered[0].detail.contains("`cargo build`"));
+        assert!(offered[0].detail.contains("`cargo build`"));
 
         // Answered instead: the command stands.
         let answered = remedy(&i, RemedyKind::Answer, "Keep it.");
         assert_eq!(answered.repro.as_deref(), Some(REPRO));
 
         // Decided by hand: there is nothing left to approve.
-        let decided = go(&i, change(Some("make check")));
+        let answer = Event::Remedy(Remedy::new(RemedyKind::Answer, "Use this."));
+        let mut decided = go(&i, change(Some("make check"), answer));
+        stop(&mut decided, "again".into(), StopKind::Question, AT);
         assert!(!stop::remedies(&decided)
             .iter()
             .any(|o| o.kind == RemedyKind::ChangeRepro));
