@@ -732,6 +732,45 @@ async fn a_landing_with_pending_cleanup_is_recorded_once_with_a_warning() {
     assert!(saved.transcript.iter().any(|entry| matches!(entry,
         factory_core::Entry::Note(note) if note.body.contains("Cleanup is incomplete") && note.body.contains(&ws.path)
     )));
+    let told = |t: &&factory_core::TrailEntry| t.note.contains("Cleanup is incomplete");
+    assert_eq!(item.trail.iter().filter(told).count(), 1, "on the order");
+}
+
+#[tokio::test]
+async fn a_landing_over_the_users_conflicting_edit_stops_the_order_and_names_the_file() {
+    let _gate = GLOBAL_KINGDOM.lock().await;
+    let floor = floor();
+    let id = engine::create(&CityId::new("c1"), "Add a greeting", line())
+        .unwrap()
+        .id;
+    let waiting = until(&id, "QC", |i| matches!(i.state, ItemState::Waiting(_))).await;
+    let ws = crate::api::snapshot(&waiting.run.unwrap())
+        .unwrap()
+        .workspace;
+    // The user has a file of his own where the order adds one.
+    let tree = Path::new(&ws.path);
+    git(tree, &["add", "-A"]);
+    let base = git(&floor.project, &["rev-parse", "HEAD"]);
+    let changed = git(tree, &["diff", "--cached", "--name-only", &base]);
+    let file = changed.lines().next().expect("the build changed a file");
+    let mine = floor.project.join(file);
+    std::fs::create_dir_all(mine.parent().unwrap()).unwrap();
+    std::fs::write(&mine, "the user's own\n").unwrap();
+    git(&floor.project, &["add", file]);
+
+    engine::apply(&id, Event::Verdict(factory_core::Verdict::Accept)).unwrap();
+    let item = until(&id, "a stop", |i| {
+        matches!(i.state, ItemState::Stopped { .. })
+    })
+    .await;
+    let ItemState::Stopped { kind, why, .. } = &item.state else {
+        unreachable!()
+    };
+    assert_eq!(*kind, StopKind::ShipRefused);
+    assert!(why.contains(file), "names the file: {why}");
+    assert_eq!(git(&floor.project, &["rev-parse", "HEAD"]), base);
+    assert_eq!(std::fs::read_to_string(&mine).unwrap(), "the user's own\n");
+    assert_eq!(git(&floor.project, &["stash", "list"]), "");
 }
 
 /// Nothing opens a discussion any more, but a record from before can still

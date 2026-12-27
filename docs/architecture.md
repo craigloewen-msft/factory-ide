@@ -952,6 +952,13 @@ local branch over upstream's commits to the plan's one commit. If the local
 branch has meanwhile gained commits of its own, that one commit has two parents,
 the local branch and the upstream commit (`worktree::join`).
 
+**Landing over uncommitted edits.** The landing sets the user's own edits aside
+and puts them back (`git merge --autostash`). Git exits 0 even when that
+conflicts, so `worktree::land` first merges the edits with the incoming commit in
+memory, and refuses without touching the checkout if they collide or if files
+are already unmerged. It reads the checkout again afterwards: an edit saved in
+between still lands, with a warning on the order naming the files and the stash.
+
 **Rust build output stays in the project.** Each plan builds in a target
 directory of its own, `<city>/target/plans/<id>`, which goes when the plan ends.
 When a plan *lands*, the third-party crates it compiled move to

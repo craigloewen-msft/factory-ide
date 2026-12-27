@@ -172,6 +172,7 @@ pub async fn ship(item: &WorkItem, resumed: bool) -> Event {
         crate::worktree::Finish::Refused(w) | crate::worktree::Finish::Diverged(w) => w.clone(),
         _ => String::new(),
     };
+    note_warning(id, &finish);
     let _ = crate::api::conclude(&run, &workspace, &root, None, finish).await;
 
     match landed {
@@ -427,6 +428,7 @@ async fn ship_pull_request(item: &WorkItem, number: u64) -> Event {
         );
         match pushed {
             Ok(finish @ (Finish::Settled(_) | Finish::CleanupPending(..))) => {
+                note_warning(id, &finish);
                 let _ = crate::api::conclude(&run, &workspace, &root, None, finish).await;
             }
             Ok(Finish::Diverged(why)) => {
@@ -668,6 +670,14 @@ async fn ship_pull_request(item: &WorkItem, number: u64) -> Event {
         note_on_review(item, fixes, number);
     }
     Event::Shipped { commit, into }
+}
+
+/// Puts what a finished landing left for the user on `id`'s trail. The run's
+/// own log has it too, but the order is what he reads.
+fn note_warning(id: &factory_core::WorkItemId, finish: &crate::worktree::Finish) {
+    if let crate::worktree::Finish::CleanupPending(_, why) = finish {
+        note(id, why.clone());
+    }
 }
 
 /// Adds a note to `id`'s trail.

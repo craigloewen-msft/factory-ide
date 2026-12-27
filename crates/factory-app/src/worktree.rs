@@ -606,7 +606,9 @@ pub async fn advance_review(
 pub enum Finish {
     /// It is done. The plan settles with this outcome.
     Settled(Outcome),
-    /// Work was landed or preserved, but cleanup could not finish.
+    /// Work was landed or preserved, but something after it needs the user:
+    /// cleanup could not finish, or git could not put his uncommitted edits
+    /// back over what landed.
     CleanupPending(Outcome, String),
     /// It could not be done, in words worth showing verbatim. The plan keeps
     /// whatever status it had, because nothing about it has changed.
@@ -785,54 +787,39 @@ pub async fn land(
             "The order changed during verification. Verify it again before landing.".into(),
         ));
     }
-    keep_dependencies(city_root, workspace).await;
-    reclaim_plan_target(city_root, workspace).await?;
 
     // Verification can take minutes. Git merges into the current checkout,
     // not necessarily the branch we saw when preparing the order.
     let destination = format!("refs/heads/{base}");
-    if git(city_root, &["rev-parse", "--symbolic-full-name", "HEAD"])
-        .await?
-        .trim()
-        != destination
-    {
+    let on_base = async || -> Result<bool, WorktreeError> {
+        let head = git(city_root, &["rev-parse", "--symbolic-full-name", "HEAD"]).await?;
+        Ok(head.trim() == destination)
+    };
+    if on_base().await? {
+        if let Some(why) = checkout_in_the_way(city_root, base, expected).await? {
+            return Ok(Finish::Refused(why));
+        }
+    }
+    keep_dependencies(city_root, workspace).await;
+    reclaim_plan_target(city_root, workspace).await?;
+
+    if !on_base().await? {
         return Ok(Finish::Refused(format!(
             "The project is no longer on {base}. Switch back to {base} and try again."
         )));
     }
 
-    // Only ever a fast-forward: `ready_to_land` put the plan's one commit on
-    // top of `base`. `--autostash` sets the user's own uncommitted edits aside and
-    // puts them back, so an edit elsewhere in a file the plan touched does not
-    // stop the landing. If they truly collide, git refuses (or keeps them in
-    // the stash) and that is a plain refusal in git's words.
-    if let Err(e) = git(
-        city_root,
-        &["merge", "--ff-only", "--autostash", "--quiet", expected],
-    )
-    .await
-    {
-        return Ok(Finish::Refused(format!(
-            "The work is ready to land on {base}, but git would not move {base} \
-             forward in your checkout: {e}"
-        )));
-    }
-
-    // Check the named ref, not HEAD: it may now identify a different branch.
-    let commit = git(city_root, &["rev-parse", "--verify", &destination])
-        .await?
-        .trim()
-        .to_string();
-    if commit != expected {
-        return Ok(Finish::Refused(format!("Git completed but {base} is not at {expected}. Check the project history before retrying. The order worktree was kept.")));
-    }
+    let unrestored = match fast_forward(city_root, base, expected).await? {
+        Forward::Moved { unrestored } => unrestored,
+        Forward::Refused(why) => return Ok(Finish::Refused(why)),
+    };
 
     // The fast-forward has already happened. A file held open on Windows,
     // for example, can still prevent Git from removing the checkout. Never
     // report this as a refused merge or retry the landing. Keep the branch
     // if its worktree could not be removed, and only ever delete with -d.
     let outcome = Outcome::Merged {
-        commit,
+        commit: expected.to_string(),
         into: base.to_string(),
     };
     let cleanup = async {
@@ -840,13 +827,203 @@ pub async fn land(
         git(city_root, &["branch", "-d", branch]).await
     }
     .await;
-    Ok(match cleanup {
-        Ok(_) => Finish::Settled(outcome),
-        Err(e) => Finish::CleanupPending(outcome, format!(
-            "The commit landed on {base}. Cleanup is incomplete for {} (branch {branch}): {e}. Check the worktree and branch before removing either. Do not merge again.",
-            workspace.path
-        )),
+    let unclean = cleanup.err().map(|e| format!(
+        "The commit landed on {base}. Cleanup is incomplete for {} (branch {branch}): {e}. Check the worktree and branch before removing either. Do not merge again.",
+        workspace.path
+    ));
+    let warnings: Vec<String> = unrestored.into_iter().chain(unclean).collect();
+    Ok(if warnings.is_empty() {
+        Finish::Settled(outcome)
+    } else {
+        Finish::CleanupPending(outcome, warnings.join("\n\n"))
     })
+}
+
+/// What [`fast_forward`] did to the base.
+enum Forward {
+    /// It is at the plan's commit. `unrestored` says which of the user's edits
+    /// git could not put back, and where it kept them.
+    Moved {
+        unrestored: Option<String>,
+    },
+    Refused(String),
+}
+
+/// Moves `base`, which is checked out, forward to `expected`.
+///
+/// Only ever a fast-forward: [`ready_to_land`] put the plan's one commit on
+/// top of `base`. `--autostash` sets the user's own uncommitted edits aside and
+/// puts them back, so an edit elsewhere in a file the plan touched does not
+/// stop the landing. Git exits 0 even when putting them back conflicts, so the
+/// checkout is read afterwards. [`checkout_in_the_way`] refuses that before it
+/// happens; this catches an edit saved in between, or a git too old to ask.
+async fn fast_forward(
+    city_root: &Path,
+    base: &str,
+    expected: &str,
+) -> Result<Forward, WorktreeError> {
+    let before = autostashes(city_root).await;
+    let merged = git(
+        city_root,
+        &["merge", "--ff-only", "--autostash", "--quiet", expected],
+    )
+    .await;
+
+    let files = unmerged_files(city_root).await.unwrap_or_default();
+    let kept: Vec<String> = autostashes(city_root)
+        .await
+        .into_iter()
+        .filter(|a| !before.iter().any(|b| b.commit == a.commit))
+        .map(|a| a.shown)
+        .collect();
+    let mut unrestored = String::new();
+    if !files.is_empty() || !kept.is_empty() {
+        unrestored.push_str("Git could not put your uncommitted edits back cleanly.");
+        if !files.is_empty() {
+            unrestored.push_str(&format!(" Files left in conflict: {}.", files.join(", ")));
+        }
+        if !kept.is_empty() {
+            unrestored.push_str(&format!(" Your edits are kept in {}.", kept.join(", ")));
+        }
+        unrestored.push_str(" Sort them out before the next order lands.");
+    }
+
+    // Check the named ref, not HEAD: it may now identify a different branch.
+    let destination = format!("refs/heads/{base}");
+    let at = git(city_root, &["rev-parse", "--verify", &destination]).await?;
+    if at.trim() == expected {
+        return Ok(Forward::Moved {
+            unrestored: (!unrestored.is_empty())
+                .then(|| format!("The commit landed on {base}. {unrestored}")),
+        });
+    }
+    let why = match merged {
+        Err(e) => format!(
+            "The work is ready to land on {base}, but git would not move {base} \
+             forward in your checkout: {e}"
+        ),
+        Ok(_) => format!("Git completed but {base} is not at {expected}. Check the project history before retrying. The order worktree was kept."),
+    };
+    Ok(Forward::Refused(
+        format!("{why}\n\n{unrestored}").trim_end().to_string(),
+    ))
+}
+
+/// Why landing `expected` would leave the user's checkout conflicted, if it
+/// would. Nothing in the checkout or its stash list changes to find out.
+///
+/// `None` is not a promise: where git cannot say, [`fast_forward`] still looks
+/// at what it left behind.
+async fn checkout_in_the_way(
+    city_root: &Path,
+    base: &str,
+    expected: &str,
+) -> Result<Option<String>, WorktreeError> {
+    let files = unmerged_files(city_root).await?;
+    if !files.is_empty() {
+        let mut why = format!(
+            "The work is ready to land on {base}, but your checkout has files with \
+             unresolved conflicts: {}. An earlier landing or merge may have left them.",
+            files.join(", ")
+        );
+        let kept: Vec<String> = autostashes(city_root)
+            .await
+            .into_iter()
+            .map(|a| a.shown)
+            .collect();
+        if !kept.is_empty() {
+            why.push_str(&format!(
+                " Edits git set aside and did not put back are in {}.",
+                kept.join(", ")
+            ));
+        }
+        why.push_str(" Resolve the files, then ship again.");
+        return Ok(Some(why));
+    }
+
+    // A base that has moved on is refused by the merge itself, and the user's
+    // commits there must not be reported as uncommitted edits.
+    if git(
+        city_root,
+        &["merge-base", "--is-ancestor", "HEAD", expected],
+    )
+    .await
+    .is_err()
+    {
+        return Ok(None);
+    }
+    // The user's edits as a commit nothing points at, or nothing when there
+    // are none. Git refuses for a state the merge refuses too.
+    let edits = git(city_root, &["stash", "create"])
+        .await
+        .unwrap_or_default();
+    let edits = edits.trim();
+    if edits.is_empty() {
+        return Ok(None);
+    }
+    // Exits 1 for a conflict, which is the answer wanted here: the tree, then
+    // each conflicting file. A failure prints nothing.
+    let merged = crate::disk::git(
+        city_root,
+        &[
+            "merge-tree",
+            "--write-tree",
+            "--name-only",
+            "--no-messages",
+            "-z",
+            expected,
+            edits,
+        ],
+    )
+    .await
+    .map_err(|e| WorktreeError::Spawn(e.to_string()))?;
+    let files: Vec<String> = nul_separated(&merged.text()).skip(1).collect();
+    if merged.success || files.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(format!(
+        "The work is ready to land on {base}, but it conflicts with your uncommitted \
+         edits in {}. Nothing in your checkout was touched. Commit, stash \
+         or undo those edits, then ship again.",
+        files.join(", ")
+    )))
+}
+
+fn nul_separated(out: &str) -> impl Iterator<Item = String> + '_ {
+    out.split('\0').filter(|s| !s.is_empty()).map(String::from)
+}
+
+/// The files a checkout holds unresolved conflicts in.
+async fn unmerged_files(repo: &Path) -> Result<Vec<String>, WorktreeError> {
+    let out = git(repo, &["diff", "--name-only", "--diff-filter=U", "-z"]).await?;
+    Ok(nul_separated(&out).collect())
+}
+
+/// Edits an earlier `--autostash` could not put back.
+struct Autostash {
+    commit: String,
+    /// Its stash name and when it was made.
+    shown: String,
+}
+
+/// The autostashes in a repository's stash list, newest first.
+async fn autostashes(repo: &Path) -> Vec<Autostash> {
+    let list = git(repo, &["stash", "list", "--format=%H %ci %gs"])
+        .await
+        .unwrap_or_default();
+    // Counted here because `%gd` shows a date under some users' `log.date`.
+    list.lines()
+        .enumerate()
+        .filter_map(|(n, line)| {
+            let (commit, rest) = line.split_once(' ')?;
+            let made = rest.strip_suffix("autostash")?.trim_end();
+            let made = made.get(.."2026-01-01 00:00:00 +0000".len())?;
+            Some(Autostash {
+                commit: commit.to_string(),
+                shown: format!("stash@{{{n}}} ({made})"),
+            })
+        })
+        .collect()
 }
 
 /// What [`squash_onto`] left behind.
@@ -3008,6 +3185,104 @@ mod tests {
             text.contains("user's line"),
             "the user's edit is kept: {text}"
         );
+    }
+
+    /// An order that changes the only line of `a.rs`, ready to land.
+    async fn order_changing_a_file(root: &Path) -> Workspace {
+        std::fs::write(root.join("a.rs"), "original\n").unwrap();
+        git(root, &["add", "."]).await.unwrap();
+        git(root, &["commit", "-m", "a"]).await.unwrap();
+        let workspace = fresh(root).await;
+        std::fs::write(Path::new(&workspace.path).join("a.rs"), "plan's line\n").unwrap();
+        workspace
+    }
+
+    /// Git exits 0 when putting autostashed edits back conflicts, so a landing
+    /// must find the collision itself, before it touches the checkout.
+    #[tokio::test]
+    async fn unsafe_landing_over_a_colliding_edit_is_refused_untouched() {
+        for staged in [false, true] {
+            let dir = repo().await;
+            let root = dir.path();
+            let workspace = order_changing_a_file(root).await;
+            std::fs::write(root.join("a.rs"), "user's line\n").unwrap();
+            if staged {
+                git(root, &["add", "a.rs"]).await.unwrap();
+            }
+            let head = head_of(root).await.unwrap();
+            let status = git(root, &["status", "--porcelain"]).await.unwrap();
+
+            let finish = merge(root, &workspace, "Edit a").await.unwrap();
+
+            let text = std::fs::read_to_string(root.join("a.rs")).unwrap();
+            assert_eq!(text, "user's line\n", "the user's file is untouched");
+            assert_eq!(git(root, &["status", "--porcelain"]).await.unwrap(), status);
+            assert_eq!(git(root, &["stash", "list"]).await.unwrap().trim(), "");
+            assert_eq!(head_of(root).await.unwrap(), head, "main did not move");
+            let Finish::Refused(why) = finish else {
+                panic!("a landing over a colliding edit must be refused");
+            };
+            assert!(why.contains("a.rs"), "names the file: {why}");
+
+            // Nothing was lost: with the edit gone, the same order lands.
+            git(root, &["checkout", "HEAD", "--", "a.rs"])
+                .await
+                .unwrap();
+            landed(merge(root, &workspace, "Edit a").await.unwrap());
+        }
+    }
+
+    /// A checkout an earlier landing left conflicted: the refusal has to say
+    /// which file is in the way and where the user's edits went.
+    #[tokio::test]
+    async fn unsafe_landing_over_unmerged_files_names_them_and_the_autostash() {
+        let dir = repo().await;
+        let root = dir.path();
+        let earlier = order_changing_a_file(root).await;
+        let next = fresh(root).await;
+        std::fs::write(Path::new(&next.path).join("b.rs"), "next\n").unwrap();
+
+        // Git's own doing, not `land`'s, so this holds however `land` behaves.
+        git(Path::new(&earlier.path), &["commit", "-am", "earlier"])
+            .await
+            .unwrap();
+        let tip = head_of(Path::new(&earlier.path)).await.unwrap();
+        std::fs::write(root.join("a.rs"), "user's line\n").unwrap();
+        git(root, &["merge", "--ff-only", "--autostash", &tip])
+            .await
+            .expect("git reports success although the edits conflict");
+        let unmerged = git(root, &["diff", "--name-only", "--diff-filter=U"]).await;
+        assert_eq!(unmerged.unwrap().trim(), "a.rs");
+
+        let Finish::Refused(why) = merge(root, &next, "Add b").await.unwrap() else {
+            panic!("a conflicted checkout cannot take a landing");
+        };
+        assert!(why.contains("a.rs"), "names the unmerged file: {why}");
+        assert!(why.contains("stash@{0}"), "names the autostash: {why}");
+        assert_eq!(head_of(root).await.unwrap(), tip, "main did not move");
+    }
+
+    /// An edit saved after the check: the work has landed, so it is reported
+    /// as landed, and the user is told what git did to his edits.
+    #[tokio::test]
+    async fn a_conflict_putting_edits_back_is_reported_with_the_landing() {
+        let dir = repo().await;
+        let root = dir.path();
+        let workspace = order_changing_a_file(root).await;
+        let tree = Path::new(&workspace.path);
+        git(tree, &["commit", "-am", "Edit a"]).await.unwrap();
+        let tip = head_of(tree).await.unwrap();
+        std::fs::write(root.join("a.rs"), "user's line\n").unwrap();
+
+        let Forward::Moved {
+            unrestored: Some(warning),
+        } = fast_forward(root, "main", &tip).await.unwrap()
+        else {
+            panic!("main moved, and the edits did not go back");
+        };
+        assert_eq!(head_of(root).await.unwrap(), tip);
+        assert!(warning.contains("a.rs"), "names the file: {warning}");
+        assert!(warning.contains("stash@{0}"), "names the stash: {warning}");
     }
 
     #[tokio::test]
