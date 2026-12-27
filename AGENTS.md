@@ -79,6 +79,7 @@ the factory adds):
 | a shared service | `ServiceSpec`, `RunningService`, `SharedService` |
 | the plant (the screen) | `PlantStatus`, `components/factory/plant.rs` |
 | shared resources (the screen) | `SharedResource`, `ResourceInventory`, `wells.rs` |
+| a security advisory taken in | `ExternalKind::Advisory`, `WorkItem::advisory`, `SourceSpec::advisories` |
 | the andon, a stop, a remedy | `ItemState::Stopped`, `StopKind`, `Remedy`, `stop.rs` |
 | blocked, start after, waits for | `Dependency`, `WorkItem::is_blocked`, `factory/dependencies.rs` |
 | a lease, waiting behind someone | `LeaseBook`, `Leased`, `factory/leases.rs` |
@@ -316,8 +317,8 @@ is invisible until a plan is halfway through a job:
   project refuses to run rather than starting an agent that cannot reach its own
   database. Almost no project needs this and no test does.
 - **The GitHub CLI (`gh`), logged in**, but only for the pull requests screen,
-  issue intake and watching shipped work for a reopened issue or red CI (a
-  `gh` that fails there is no signal, never an escape).
+  issue and security advisory intake and watching shipped work for a reopened
+  issue or red CI (a `gh` that fails there is no signal, never an escape).
   The factory reads open pull requests through it and holds no token of its own;
   without it the screen says how to install it. `FACTORY_GH` overrides which
   `gh` runs. A review plan's own commands run with `gh` logged out and
@@ -328,6 +329,8 @@ is invisible until a plan is halfway through a job:
   "File comments" → "Post" files the comments he ticked and edited as one
   review -- a comment, an approval or a request for changes, as he picks --
   through his `gh` (`github::post_review`).
+  A security advisory's fix is never pushed: `WorkItem::advisory` lands it
+  locally only, so a private flaw is not revealed before he publishes it.
 - **Git for Windows, and Rust on Windows**, but only for a registered Windows
   project. Its work runs on Windows through `crates/windows-helper`, which the
   factory builds there. So touch a project's own files with `crate::disk`, not

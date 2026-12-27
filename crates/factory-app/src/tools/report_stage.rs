@@ -32,7 +32,7 @@ impl Tool for ReportStage {
          the problem is fixed. At a Review stage, also pass `fixes`: each blocking or \
          should-fix finding, one per entry with its `path:line` (leave out nits); they are \
          sent back to be fixed and reviewed again before the user sees the work. At a \
-         Design stage for a GitHub issue, also pass `issue`: whether to `fix` it or \
+         Design stage for a GitHub issue or security advisory, also pass `issue`: whether to `fix` it or \
          `comment` on it, why, the comment to its author, and whether to close it. \
          At a Design stage for feedback on the user's own pull request, also pass \
          `feedback`: one entry per open comment, with its `id`, an `action` (`reply`, \
@@ -112,7 +112,7 @@ impl Tool for ReportStage {
                 },
                 "issue": {
                     "type": "object",
-                    "description": "Design, for a GitHub issue only: fix it or answer it. Draft the comment either way.",
+                    "description": "Design, for a GitHub issue or security advisory only: fix it or answer it. Draft the comment either way.",
                     "properties": {
                         "recommendation": { "type": "string", "enum": ["fix", "comment"] },
                         "reason": { "type": "string", "description": "Why, in a sentence or two, for the user." },

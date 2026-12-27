@@ -229,9 +229,12 @@ pub fn stage_prompt(
         }
     }
     if s.kind == factory_core::StageKind::Spec {
-        if let Some(n) = item.issue_number() {
-            out.push_str(&format!("\n\n{}", issue_brief(n)));
+        if let Some(from) = item.answerable() {
+            out.push_str(&format!("\n\n{}", issue_brief(from)));
         }
+    }
+    if item.advisory().is_some() {
+        out.push_str(&format!("\n\n{ADVISORY_IS_PRIVATE}"));
     }
     if let Some(feedback) = &item.feedback {
         if s.kind.builds() && feedback.needs_build() {
@@ -314,19 +317,29 @@ fn repro_brief(item: &WorkItem, kind: factory_core::StageKind) -> String {
     out
 }
 
-/// What Design is told about an item that came from GitHub issue `number`:
-/// a fix is one answer, a reply is the other, and the user picks.
-pub fn issue_brief(number: u64) -> String {
+/// What every stage is told about an item that came from a security advisory.
+const ADVISORY_IS_PRIVATE: &str =
+    "This is a security advisory that may not be public yet. Do not push, and do not mention \
+     the vulnerability in an issue, a pull request, a commit message, the title of a filed \
+     request or anywhere else outside this workspace and your report. The user publishes the \
+     fix and the advisory himself.";
+
+/// What Design is told about an item that came from a GitHub issue or
+/// security advisory: a fix is one answer, a reply is the other, and the user
+/// picks.
+fn issue_brief(from: &factory_core::External) -> String {
+    let noun = from.kind().noun();
     format!(
-        "This came from GitHub issue #{number}. Fixing it in code is one answer; a reply is \
-         the other. Recommend a reply when the issue is in the wrong place, asks for \
+        "This came from GitHub {}. Fixing it in code is one answer; a reply is \
+         the other. Recommend a reply when the {noun} is in the wrong place, asks for \
          something out of scope, needs more information before anyone can act, repeats \
-         another issue, or is already fixed. Either way, pass `issue` to report_stage: \
+         another {noun}, or is already fixed. Either way, pass `issue` to report_stage: \
          `recommendation` (`fix` or `comment`), `reason` (a sentence for the user), \
-         `comment` (the reply to the issue's author -- draft one even when you recommend \
-         a fix, so the user can choose it) and `close` (whether to close the issue with \
+         `comment` (the reply to the {noun}'s author -- draft one even when you recommend \
+         a fix, so the user can choose it) and `close` (whether to close the {noun} with \
          it). Nothing is posted until the user approves it; do not promise anything in \
-         the comment the project has not decided."
+         the comment the project has not decided.",
+        from.label()
     )
 }
 

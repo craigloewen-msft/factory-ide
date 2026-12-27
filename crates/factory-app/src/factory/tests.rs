@@ -2782,6 +2782,361 @@ async fn shipping_an_issue_fix_pushes_and_closes_the_issue() {
     assert!(log.contains("issue close 9"), "issue closed: {log}");
 }
 
+/// A fake `gh` for security advisories, each a file in `dir` the test edits:
+/// `draft.json` and `triage.json` list them, with a second page in
+/// `draft-2.json` and `triage-2.json` that only `--paginate` reads, as on
+/// GitHub; `<ghsa>.json` is one, and `comments.json` its comments. What it is asked goes to `calls`, and what is
+/// posted to `posted`.
+fn advisory_gh(dir: &Path) -> FakeGh {
+    std::fs::create_dir_all(dir).unwrap();
+    let fake = FakeGh::install(dir);
+    let script = dir.join("gh");
+    let original = std::fs::read_to_string(&script).unwrap();
+    let d = dir.display();
+    std::fs::write(
+        &script,
+        original.replacen(
+            "case \"$1 $2\" in\n",
+            &format!(
+                "echo \"$*\" >> {d}/calls\n\
+                 a=repos/acme/testburg/security-advisories\n\
+                 case \"$*\" in\n\
+                 \"api $a?state=draft\"*--paginate) cat {d}/draft.json {d}/draft-2.json; exit ;;\n\
+                 \"api $a?state=triage\"*--paginate) cat {d}/triage.json {d}/triage-2.json; exit ;;\n\
+                 \"api $a?state=draft\"*) cat {d}/draft.json; exit ;;\n\
+                 \"api $a?state=triage\"*) cat {d}/triage.json; exit ;;\n\
+                 \"api $a/\"*\"/comments --method POST --input -\") cat > {d}/posted; \
+                 echo '{{\"html_url\":\"https://github.com/c/1\"}}'; exit ;;\n\
+                 \"api $a/\"*\"/comments?\"*) cat {d}/comments.json; exit ;;\n\
+                 \"api $a/\"*\" --method PATCH -f state=closed\") echo '{{}}'; exit ;;\n\
+                 \"api $a/\"*) cat \"{d}/${{2##*/}}.json\"; exit ;;\n\
+                 esac\ncase \"$1 $2\" in\n"
+            ),
+            1,
+        ),
+    )
+    .unwrap();
+    for f in [
+        "draft.json",
+        "draft-2.json",
+        "triage.json",
+        "triage-2.json",
+        "comments.json",
+    ] {
+        std::fs::write(dir.join(f), "[]").unwrap();
+    }
+    fake
+}
+
+fn advisory(ghsa: &str, state: &str, day: u32) -> serde_json::Value {
+    serde_json::json!({
+        "ghsa_id": ghsa, "summary": format!("Crash in {ghsa}"), "description": "It panics.",
+        "html_url": format!("https://github.com/acme/testburg/security/advisories/{ghsa}"),
+        "author": { "login": "reporter" }, "state": state, "severity": "high",
+        "created_at": format!("2026-01-{day:02}T00:00:00Z"),
+    })
+}
+
+fn write_json(path: PathBuf, value: serde_json::Value) {
+    std::fs::write(path, value.to_string()).unwrap();
+}
+
+fn keys() -> Vec<String> {
+    requests()
+        .into_iter()
+        .filter_map(|r| r.external.map(|e| e.key))
+        .collect()
+}
+
+/// An issue source brings in the repository's open advisories beside its
+/// issues: once each, never mixed up though none has a number, and with one
+/// kind failing the other still arrives. Labels leave advisories out.
+#[tokio::test]
+async fn an_issue_source_takes_in_security_advisories_too() {
+    let _gate = GLOBAL_KINGDOM.lock().await;
+    let floor = floor();
+    let gh = floor._dir.path().join("gh-advisories");
+    let _fake = advisory_gh(&gh);
+    let source = "[[source]]\nname = \"Issues\"\nkind = \"github-issues\"\n";
+    write_json(
+        gh.join("draft.json"),
+        serde_json::json!([advisory("GHSA-bbbb", "draft", 2)]),
+    );
+    write_json(
+        gh.join("triage.json"),
+        serde_json::json!([advisory("GHSA-aaaa", "triage", 1)]),
+    );
+    write_json(
+        gh.join("issues.json"),
+        serde_json::json!([issue(12, "Crash when the list is empty", "It panics.")]),
+    );
+
+    sources(&floor, &format!("{source}labels = [\"factory\"]\n"));
+    assert_eq!(intake::poll().await, Ok(1));
+    assert_eq!(keys(), ["issue:acme/testburg#12"]);
+
+    sources(&floor, source);
+    assert_eq!(intake::poll().await, Ok(2));
+    assert_eq!(
+        keys()[1..],
+        [
+            "advisory:acme/testburg#GHSA-aaaa",
+            "advisory:acme/testburg#GHSA-bbbb"
+        ],
+        "oldest first"
+    );
+    let r = requests().pop().unwrap();
+    assert_eq!(r.trust, factory_core::Trust::Untrusted);
+    assert!(r.body.contains("Severity: high"), "{}", r.body);
+    assert_eq!(intake::poll().await, Ok(0), "none is taken in twice");
+
+    // Unreadable advisories are said, and hold up no issue.
+    std::fs::write(gh.join("draft.json"), "not json").unwrap();
+    write_json(
+        gh.join("issues.json"),
+        serde_json::json!([issue(13, "Another", "b")]),
+    );
+    assert_eq!(intake::poll().await, Ok(1));
+    let trouble = intake::overview().sources[0].trouble.clone().unwrap();
+    assert!(trouble.contains("security advisories"), "{trouble}");
+}
+
+/// A shipped advisory stays a draft until the user publishes it, so finished
+/// ones can fill the first page. New ones on the next page still arrive.
+#[tokio::test]
+async fn advisories_past_the_first_page_still_arrive() {
+    let _gate = GLOBAL_KINGDOM.lock().await;
+    let floor = floor();
+    let gh = floor._dir.path().join("gh-advisories");
+    let _fake = advisory_gh(&gh);
+    sources(
+        &floor,
+        "[[source]]\nname = \"Issues\"\nkind = \"github-issues\"\n",
+    );
+    let shipped: Vec<String> = (0..50).map(|n| format!("GHSA-old{n:02}")).collect();
+    for (n, ghsa) in (100..).zip(&shipped) {
+        let mut item = WorkItem::new(
+            WorkItemId::new(format!("WO-{n}")),
+            CityId::new("c1"),
+            "Crash",
+            Pipeline::feature(),
+            None,
+        );
+        item.external = advisory_external(ghsa);
+        item.state = ItemState::Shipped {
+            commit: "abc".into(),
+            into: "main".into(),
+        };
+        lock().unwrap().items.push(item);
+    }
+    let first: Vec<_> = shipped.iter().map(|g| advisory(g, "draft", 1)).collect();
+    write_json(gh.join("draft.json"), serde_json::json!(first));
+    write_json(
+        gh.join("draft-2.json"),
+        serde_json::json!([advisory("GHSA-aaaa", "draft", 2)]),
+    );
+    write_json(
+        gh.join("triage-2.json"),
+        serde_json::json!([advisory("GHSA-bbbb", "triage", 3)]),
+    );
+
+    assert_eq!(intake::poll().await, Ok(2));
+    assert_eq!(
+        keys(),
+        [
+            "advisory:acme/testburg#GHSA-aaaa",
+            "advisory:acme/testburg#GHSA-bbbb"
+        ]
+    );
+}
+
+/// Closing one advisory on GitHub declines that one and no other; publishing
+/// one ends nothing. One set aside as seen returns on a new comment.
+#[tokio::test]
+async fn an_advisory_follows_github_like_an_issue() {
+    let _gate = GLOBAL_KINGDOM.lock().await;
+    let floor = floor();
+    let gh = floor._dir.path().join("gh-advisories");
+    let _fake = advisory_gh(&gh);
+    sources(
+        &floor,
+        "[[source]]\nname = \"Issues\"\nkind = \"github-issues\"\n",
+    );
+    let names = ["GHSA-aaaa", "GHSA-bbbb", "GHSA-cccc"];
+    let open: Vec<_> = (1..)
+        .zip(names)
+        .map(|(n, g)| advisory(g, "draft", n))
+        .collect();
+    write_json(gh.join("draft.json"), serde_json::json!(open));
+    assert_eq!(intake::poll().await, Ok(3));
+    let ids: Vec<RequestId> = requests().into_iter().map(|r| r.id).collect();
+    for id in &ids {
+        settled(id).await;
+    }
+
+    write_json(
+        gh.join("GHSA-aaaa.json"),
+        advisory("GHSA-aaaa", "closed", 1),
+    );
+    write_json(
+        gh.join("GHSA-bbbb.json"),
+        advisory("GHSA-bbbb", "published", 2),
+    );
+    write_json(gh.join("draft.json"), serde_json::json!([open[2]]));
+    assert_eq!(intake::poll().await, Ok(0));
+    let state = |n: usize| intake::request(&ids[n]).unwrap().state;
+    assert!(matches!(state(0), RequestState::Declined { .. }), "closed");
+    assert!(state(1).is_open(), "published: {:?}", state(1));
+    assert!(state(2).is_open(), "untouched: {:?}", state(2));
+
+    write_json(gh.join("GHSA-cccc.json"), open[2].clone());
+    intake::set_aside(&ids[2]).await.unwrap();
+    assert_eq!(intake::poll().await, Ok(0), "seen, and nothing new");
+    write_json(gh.join("comments.json"), serde_json::json!([{ "id": 1 }]));
+    assert_eq!(intake::poll().await, Ok(1), "a comment brings it back");
+    assert_eq!(
+        keys().last().unwrap(),
+        "advisory:acme/testburg#GHSA-cccc@+1"
+    );
+    assert_eq!(intake::poll().await, Ok(0), "once");
+}
+
+/// An advisory closed on GitHub ends its order, and reopening it there brings
+/// it back.
+#[tokio::test]
+async fn an_advisory_order_closes_and_reopens_with_github() {
+    let _gate = GLOBAL_KINGDOM.lock().await;
+    let floor = floor();
+    let gh = floor._dir.path().join("gh-advisories");
+    let _fake = advisory_gh(&gh);
+    sources(
+        &floor,
+        "[[source]]\nname = \"Issues\"\nkind = \"github-issues\"\n",
+    );
+    let mut item = WorkItem::new(
+        WorkItemId::new("WO-91"),
+        CityId::new("c1"),
+        "Crash",
+        Pipeline::feature(),
+        None,
+    );
+    item.external = advisory_external("GHSA-aaaa");
+    item.stage = 2;
+    item.state = ItemState::Waiting(Default::default());
+    lock().unwrap().items.push(item.clone());
+
+    write_json(
+        gh.join("GHSA-aaaa.json"),
+        advisory("GHSA-aaaa", "closed", 1),
+    );
+    assert_eq!(intake::poll().await, Ok(0));
+    assert!(engine::item(&item.id).unwrap().state.is_settled());
+
+    write_json(
+        gh.join("draft.json"),
+        serde_json::json!([advisory("GHSA-aaaa", "draft", 1)]),
+    );
+    assert_eq!(intake::poll().await, Ok(1));
+    assert_eq!(keys(), ["advisory:acme/testburg#GHSA-aaaa~91"]);
+}
+
+fn advisory_external(ghsa: &str) -> Option<factory_core::External> {
+    Some(factory_core::External {
+        key: format!("advisory:acme/testburg#{ghsa}"),
+        number: 0,
+        url: format!("https://github.com/acme/testburg/security/advisories/{ghsa}"),
+    })
+}
+
+/// A shipped advisory fix stays on the local branch: nothing is pushed,
+/// GitHub is not told, and the commit does not name the advisory.
+#[tokio::test]
+async fn shipping_an_advisory_fix_never_reaches_github() {
+    let _gate = GLOBAL_KINGDOM.lock().await;
+    let floor = floor();
+    let gh = floor._dir.path().join("gh-advisories");
+    let _fake = advisory_gh(&gh);
+    let origin = floor._dir.path().join("origin-advisory.git");
+    let origin = origin.to_str().unwrap();
+    git(
+        floor._dir.path(),
+        &["init", "-q", "--bare", "--initial-branch=main", origin],
+    );
+    git(&floor.project, &["remote", "add", "origin", origin]);
+    git(&floor.project, &["push", "-q", "origin", "main"]);
+    let refs = || git(&floor.project, &["--git-dir", origin, "show-ref"]);
+    let before = refs();
+
+    let id = engine::create_with(&CityId::new("c1"), "Add a greeting", line(), |i| {
+        i.external = advisory_external("GHSA-aaaa");
+    })
+    .unwrap()
+    .id;
+    until(&id, "QC", |i| matches!(i.state, ItemState::Waiting(_))).await;
+    engine::apply(&id, Event::Verdict(factory_core::Verdict::Accept)).unwrap();
+    let shipped = until(&id, "shipped", |i| i.state.is_settled()).await;
+    let ItemState::Shipped { commit, .. } = &shipped.state else {
+        panic!("{:?}", shipped.state)
+    };
+
+    assert_eq!(refs(), before, "origin has no new commit or branch");
+    let message = git(&floor.project, &["log", "-1", "--format=%B", commit]);
+    assert!(!message.contains("GHSA"), "{message}");
+    assert!(shipped
+        .trail
+        .iter()
+        .any(|t| t.note.starts_with("Not pushed to GitHub")));
+    let calls = std::fs::read_to_string(gh.join("calls")).unwrap_or_default();
+    assert!(
+        !calls.contains("--method") && !calls.contains("issue ") && !calls.contains("pr create"),
+        "nothing was written to GitHub: {calls}"
+    );
+}
+
+/// "Post comment" on an advisory's decision goes to that advisory, and closes
+/// it only when ticked.
+#[tokio::test]
+async fn answering_an_advisory_comments_there_and_closes_only_when_asked() {
+    let _gate = GLOBAL_KINGDOM.lock().await;
+    let floor = floor();
+    let gh = floor._dir.path().join("gh-advisories");
+    let _fake = advisory_gh(&gh);
+    let closing = "security-advisories/GHSA-aaaa --method PATCH -f state=closed";
+    for (id, close) in [("WO-91", false), ("WO-92", true)] {
+        let mut item = WorkItem::new(
+            WorkItemId::new(id),
+            CityId::new("c1"),
+            "Crash",
+            Pipeline::feature(),
+            None,
+        );
+        item.external = advisory_external("GHSA-aaaa");
+        item.issue_verdict = Some(factory_core::IssueVerdict {
+            recommendation: factory_core::IssueRecommendation::Comment,
+            reason: "Not a flaw.".into(),
+            comment: "draft".into(),
+            close,
+        });
+        item.stage = 2;
+        item.state = ItemState::Waiting(Default::default());
+        lock().unwrap().items.push(item.clone());
+
+        let done = engine::answer_issue(&item.id, "This is \"expected\".", close)
+            .await
+            .unwrap();
+        let ItemState::Done { note } = &done.state else {
+            panic!("{:?}", done.state)
+        };
+        assert!(note.contains("advisory GHSA-aaaa"), "{note}");
+        assert!(note.contains("https://github.com/c/1"), "{note}");
+        let posted = std::fs::read_to_string(gh.join("posted")).unwrap();
+        assert_eq!(posted, r#"{"body":"This is \"expected\"."}"#);
+        let calls = std::fs::read_to_string(gh.join("calls")).unwrap();
+        assert!(calls.contains("security-advisories/GHSA-aaaa/comments --method POST"));
+        assert_eq!(calls.contains(closing), close, "{calls}");
+    }
+}
+
 /// WO-269: the project was checked out on an old side branch that origin no
 /// longer has, and origin's main had moved on. Only the fix must be published,
 /// onto origin's main, and the side branch and its history must stay local.
@@ -3709,6 +4064,18 @@ fn designs_prompt_offers_a_comment_only_for_an_issue() {
         p.contains("GitHub issue #4") && p.contains("`comment`"),
         "{p}"
     );
+    assert!(!p.contains("security advisory"), "{p}");
+
+    item.external = advisory_external("GHSA-aaaa");
+    let p = super::runs::stage_prompt(&item, design, 1, None, true);
+    assert!(
+        p.contains("GitHub advisory GHSA-aaaa") && p.contains("`comment`"),
+        "{p}"
+    );
+    for stage in 0..item.line.stages.len() {
+        let p = super::runs::stage_prompt(&item, stage, 1, None, true);
+        assert!(p.contains("Do not push"), "every stage is told: {p}");
+    }
 }
 
 /// Design on an issue must say Fix or Comment: a report without the choice

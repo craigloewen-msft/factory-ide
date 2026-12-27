@@ -448,6 +448,44 @@ pub async fn close_issue(city_root: &Path, number: u64) -> Result<(), String> {
         .map(|_| ())
 }
 
+/// Posts `body` as a comment on security advisory `ghsa` with the user's own
+/// `gh`. Returns the comment's address.
+pub async fn comment_advisory(city_root: &Path, ghsa: &str, body: &str) -> Result<String, String> {
+    let path = format!("{}/comments", advisory_path(city_root, ghsa).await?);
+    let input = serde_json::json!({ "body": body }).to_string();
+    let answer = gh_with(
+        city_root,
+        &["api", &path, "--method", "POST", "--input", "-"],
+        Some(input.as_bytes()),
+    )
+    .await?;
+    let url = serde_json::from_str::<Value>(&answer)
+        .map(|v| text(&v, &["html_url"]))
+        .unwrap_or_default();
+    Ok(if url.is_empty() {
+        format!("advisory {ghsa}")
+    } else {
+        url
+    })
+}
+
+/// Closes security advisory `ghsa` with the user's own `gh`.
+pub async fn close_advisory(city_root: &Path, ghsa: &str) -> Result<(), String> {
+    let path = advisory_path(city_root, ghsa).await?;
+    gh(
+        city_root,
+        &["api", &path, "--method", "PATCH", "-f", "state=closed"],
+    )
+    .await
+    .map(|_| ())
+}
+
+/// Security advisory `ghsa` of the project's repository, in the REST API.
+async fn advisory_path(city_root: &Path, ghsa: &str) -> Result<String, String> {
+    let repository = repository(city_root).await?;
+    Ok(format!("repos/{repository}/security-advisories/{ghsa}"))
+}
+
 /// Whether `gh api` failed because GitHub would not process the request --
 /// for a review, almost always a comment on a line outside the diff.
 fn is_unprocessable(error: &str) -> bool {
@@ -828,9 +866,12 @@ pub(crate) mod testing {
     pub(crate) static GH: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 }
 
-/// An issue or pull request as intake reads it.
+/// An issue, pull request or security advisory as intake reads it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Listed {
+    /// What names it in its repository: its number, or an advisory's GHSA id.
+    pub reference: String,
+    /// Zero for an advisory.
     pub number: u64,
     pub title: String,
     pub body: String,
@@ -839,9 +880,11 @@ pub struct Listed {
     pub url: String,
     /// A pull request's head commit. Empty for an issue.
     pub head: String,
-    /// How many comments and reviews a pull request has. Zero for an issue.
+    /// How many comments and reviews it has. Zero for an advisory:
+    /// [`advisory_comments`] counts those.
     pub comments: u64,
-    /// `OPEN`, `CLOSED` or `MERGED`; empty when unread, which counts as open.
+    /// `OPEN`, `CLOSED` or `MERGED`, or [`PUBLISHED`] for an advisory; empty
+    /// when unread, which counts as open.
     pub state: String,
     pub draft: bool,
     /// GitHub's aggregate `reviewDecision`; empty when unread or none.
@@ -915,6 +958,113 @@ pub async fn one(city_root: &Path, pull: bool, number: u64) -> Result<Listed, St
         .ok_or_else(|| "gh answered, but not with what was asked.".to_string())
 }
 
+/// The state of an advisory that is out: no longer work to take in, and not
+/// closed either.
+pub const PUBLISHED: &str = "PUBLISHED";
+
+/// The project's security advisories that still need work: drafts, and those
+/// reported privately and not yet accepted. Oldest first, with the
+/// repository's name. Every page is read: one whose fix has shipped stays a
+/// draft until the user publishes it, so finished ones would otherwise crowd
+/// out new ones. GitHub lists none, rather than refusing, for a
+/// repository whose advisories the user may not see.
+pub async fn advisories(city_root: &Path) -> Result<(String, Vec<Listed>), String> {
+    let repository = repository(city_root).await?;
+    let mut rows = Vec::new();
+    for state in ["draft", "triage"] {
+        let path = format!(
+            "repos/{repository}/security-advisories?state={state}&direction=asc&per_page=100"
+        );
+        let json = gh(city_root, &["api", &path, "--paginate"]).await?;
+        rows.extend(parse_pages(&json)?);
+    }
+    // GitHub writes every time in one format, so they compare as text.
+    rows.sort_by_key(|v| text(v, &["created_at"]));
+    let listed = rows.iter().filter_map(advisory).collect();
+    Ok((repository, listed))
+}
+
+/// One security advisory, whatever its state: [`one`], for an advisory.
+pub async fn one_advisory(city_root: &Path, ghsa: &str) -> Result<Listed, String> {
+    let path = advisory_path(city_root, ghsa).await?;
+    let json = gh(city_root, &["api", &path]).await?;
+    serde_json::from_str::<Value>(&json)
+        .ok()
+        .as_ref()
+        .and_then(advisory)
+        .ok_or_else(|| "gh answered, but not with what was asked.".to_string())
+}
+
+/// How many comments security advisory `ghsa` has.
+pub async fn advisory_comments(city_root: &Path, ghsa: &str) -> Result<u64, String> {
+    let path = format!(
+        "{}/comments?per_page=100",
+        advisory_path(city_root, ghsa).await?
+    );
+    let json = gh(city_root, &["api", &path, "--paginate"]).await?;
+    Ok(parse_pages(&json)?.len() as u64)
+}
+
+/// The rows `gh api` prints: one array per page, back to back.
+fn parse_pages(json: &str) -> Result<Vec<Value>, String> {
+    let mut rows = Vec::new();
+    for page in serde_json::Deserializer::from_str(json).into_iter::<Vec<Value>>() {
+        rows.extend(page.map_err(|e| format!("gh answered with something unreadable: {e}"))?);
+    }
+    Ok(rows)
+}
+
+/// A security advisory out of GitHub's JSON. What it says about severity and
+/// versions goes below its description, so triage and the agent read it too.
+fn advisory(v: &Value) -> Option<Listed> {
+    let mut facts = Vec::new();
+    let mut fact = |name: &str, value: String| {
+        if !value.is_empty() {
+            facts.push(format!("{name}: {value}"));
+        }
+    };
+    fact("Severity", text(v, &["severity"]));
+    for row in each(v, "vulnerabilities") {
+        let package = [
+            text(row, &["package", "ecosystem"]),
+            text(row, &["package", "name"]),
+            text(row, &["vulnerable_version_range"]),
+        ];
+        let mut affected = package.join(" ").trim().to_string();
+        let patched = text(row, &["patched_versions"]);
+        if !patched.is_empty() {
+            affected.push_str(&format!(" (patched in {patched})"));
+        }
+        fact("Affected", affected);
+    }
+    fact("CVE", text(v, &["cve_id"]));
+    let cwes: Vec<&str> = each(v, "cwe_ids").filter_map(Value::as_str).collect();
+    fact("CWE", cwes.join(", "));
+    let body = [text(v, &["description"]), facts.join("\n")].join("\n\n");
+
+    Some(Listed {
+        reference: v.get("ghsa_id")?.as_str()?.to_string(),
+        number: 0,
+        title: text(v, &["summary"]),
+        body: body.trim().to_string(),
+        author: text(v, &["author", "login"]),
+        labels: Vec::new(),
+        url: text(v, &["html_url"]),
+        head: String::new(),
+        comments: 0,
+        state: match text(v, &["state"]).as_str() {
+            "closed" | "withdrawn" => "CLOSED",
+            "published" => PUBLISHED,
+            _ => "OPEN",
+        }
+        .to_string(),
+        draft: false,
+        decision: String::new(),
+        reviews: Vec::new(),
+        said: Vec::new(),
+    })
+}
+
 /// How many issues or pull requests one poll asks for.
 const MOST_POLLED: &str = "50";
 
@@ -974,8 +1124,10 @@ pub(crate) fn parse_listed(json: &str) -> Result<Vec<Listed>, String> {
     Ok(rows
         .iter()
         .filter_map(|v| {
+            let number = v.get("number")?.as_u64()?;
             Some(Listed {
-                number: v.get("number")?.as_u64()?,
+                reference: number.to_string(),
+                number,
                 title: v.get("title")?.as_str()?.to_string(),
                 body: v
                     .get("body")
@@ -1285,6 +1437,41 @@ fn slug_of(url: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn an_advisory_reads_with_its_severity_and_versions() {
+        let l = advisory(&serde_json::json!({
+            "ghsa_id": "GHSA-9qgv-qcqj-rh6p", "cve_id": null, "severity": "high",
+            "summary": "The registry policy is not applied", "description": "What happens",
+            "html_url": "https://github.com/o/r/security/advisories/GHSA-9qgv-qcqj-rh6p",
+            "author": { "login": "reporter" }, "state": "triage", "cwe_ids": ["CWE-20"],
+            "vulnerabilities": [{
+                "package": { "ecosystem": "other", "name": "tool" },
+                "vulnerable_version_range": "<= 1.1.0", "patched_versions": null,
+            }],
+        }))
+        .unwrap();
+        assert_eq!(l.reference, "GHSA-9qgv-qcqj-rh6p");
+        assert_eq!((l.author.as_str(), l.state.as_str()), ("reporter", "OPEN"));
+        assert_eq!(
+            l.body,
+            "What happens\n\nSeverity: high\nAffected: other tool <= 1.1.0\nCWE: CWE-20"
+        );
+
+        // A bare draft, as GitHub lets one be saved, still reads.
+        let state = |s: &str| {
+            let v = serde_json::json!({ "ghsa_id": "GHSA-a", "summary": "t", "state": s,
+                "description": null, "severity": null, "author": null });
+            let l = advisory(&v).unwrap();
+            assert_eq!(l.body, "");
+            l.state
+        };
+        assert_eq!(state("draft"), "OPEN");
+        assert_eq!(state("closed"), "CLOSED");
+        assert_eq!(state("withdrawn"), "CLOSED");
+        assert_eq!(state("published"), PUBLISHED);
+        assert!(advisory(&serde_json::json!({ "summary": "no id" })).is_none());
+    }
+
     #[test]
     fn only_a_pull_request_whose_head_is_final_is_approved() {
         use super::{should_approve, Blocked, PullState};

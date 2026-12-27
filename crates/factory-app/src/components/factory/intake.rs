@@ -593,7 +593,7 @@ fn NotTakenIn(added: Callback<()>) -> impl IntoView {
                         disabled=move || take.pending().get()
                         on:click=move |_| { take.dispatch(id.clone()); }
                     >
-                        "Take in issues"
+                        "Take in issues and advisories"
                     </button>
                 </td>
             }
@@ -610,8 +610,8 @@ fn NotTakenIn(added: Callback<()>) -> impl IntoView {
                     <section class="not-taken-in">
                         <h2>"Not taken in"</h2>
                         <p class="muted small">
-                            "Issues filed on these projects never reach intake, because no source \
-                             reads them."
+                            "Issues and security advisories filed on these projects never reach \
+                             intake, because no source reads them."
                         </p>
                         <table class="t">
                             <tbody>{found.into_iter().map(row).collect_view()}</tbody>
@@ -651,8 +651,15 @@ fn Sources(overview: IntakeOverview) -> impl IntoView {
                 s.projects.join(", ")
             };
             let filter = match s.kind {
-                SourceKind::GithubIssues if !s.labels.is_empty() => {
-                    format!(" \u{b7} label {}", s.labels.join(" + "))
+                SourceKind::GithubIssues => {
+                    let mut said = String::new();
+                    if !s.labels.is_empty() {
+                        said = format!(" \u{b7} label {}", s.labels.join(" + "));
+                    }
+                    if s.advisories {
+                        said.push_str(" \u{b7} with security advisories");
+                    }
+                    said
                 }
                 SourceKind::ReviewRequests => " \u{b7} review requested from you".into(),
                 SourceKind::PullRequests => " \u{b7} every open pull request".into(),
@@ -817,7 +824,7 @@ fn RequestDetail(request: Request, draft: RwSignal<Option<Estimate>>) -> impl In
                     .map(|e| {
                         view! {
                             " \u{b7} "
-                            <a href=e.url target="_blank" rel="noopener">{format!("#{}", e.number)}</a>
+                            <a href=e.url target="_blank" rel="noopener">{e.label()}</a>
                         }
                     })}
                 " \u{b7} "
@@ -1102,6 +1109,7 @@ mod source_summary_tests {
             kind: SourceKind::GithubIssues,
             projects: vec![],
             labels: vec![],
+            advisories: true,
             line: None,
             trust: Trust::Trusted,
             enabled,

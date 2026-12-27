@@ -49,9 +49,9 @@ pub use feedback::{CommentPlan, Feedback, FeedbackAction, OpenComment};
 pub use gate::ReviewReason;
 pub use ids::*;
 pub use intake::{
-    Decision, External, IntakeOverview, InvestigatedStop, Request, RequestId, RequestState,
-    ReviewedMark, SourceCard, SourceKind, SourceSpec, SourcesFile, TriageReport, Trust,
-    UncoveredProject,
+    Decision, External, ExternalKind, IntakeOverview, InvestigatedStop, Request, RequestId,
+    RequestState, ReviewedMark, SourceCard, SourceKind, SourceSpec, SourcesFile, TriageReport,
+    Trust, UncoveredProject,
 };
 pub use lease::{Grant, Held, LeaseBook, LeaseMode, Leased};
 pub use model::*;

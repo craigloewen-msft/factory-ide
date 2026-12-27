@@ -1118,16 +1118,17 @@ pub fn accept_report(
         }
     }
     if item.line.stages.get(stage).map(|s| s.kind) == Some(StageKind::Spec)
-        && item.issue_number().is_some()
         && matches!(report.status, factory_core::ReportStatus::Done)
         && report.issue.is_none()
     {
-        return Err(
-            "This work is about a GitHub issue. Pass `issue` with your recommendation (`fix` \
-             or `comment`), why, the comment to its author and whether to close it, then \
-             report again."
-                .into(),
-        );
+        if let Some(from) = item.answerable() {
+            return Err(format!(
+                "This work is about GitHub {}. Pass `issue` with your recommendation (`fix` \
+                 or `comment`), why, the comment to its author and whether to close it, then \
+                 report again.",
+                from.label()
+            ));
+        }
     }
     if item.line.stages.get(stage).map(|s| s.kind) == Some(StageKind::Spec)
         && item.line.investigates()
@@ -1167,8 +1168,8 @@ pub fn accept_report(
     Ok(())
 }
 
-/// "Post comment" on an issue's decision: posts `comment` on the issue with
-/// the user's own `gh`, closes it if `close`, and finishes the item without
+/// "Post comment" on an issue's or advisory's decision: posts `comment` there
+/// with the user's own `gh`, closes it if `close`, and finishes the item without
 /// building anything. Only while it waits at the gate after Design with a
 /// recommendation; the agent never posts.
 pub async fn answer_issue(id: &WorkItemId, comment: &str, close: bool) -> Result<WorkItem, String> {
@@ -1180,19 +1181,26 @@ pub async fn answer_issue(id: &WorkItemId, comment: &str, close: bool) -> Result
     if !item.awaits_issue_decision() {
         return Err(format!("{id} is not waiting for a decision on its issue."));
     }
-    let number = item.issue_number().unwrap_or_default();
+    let from = item
+        .answerable()
+        .ok_or("It is not about an issue or advisory.")?;
+    let label = from.label();
+    let advisory = item.advisory().map(|e| e.reference());
     let root = project_root(&item.project).ok_or_else(|| format!("{id}'s project is gone."))?;
     let _whole = crate::self_update::unbreakable().await;
-    let url = crate::github::comment_issue(&root, number, comment).await?;
+    let url = match advisory {
+        Some(ghsa) => crate::github::comment_advisory(&root, ghsa, comment).await?,
+        None => crate::github::comment_issue(&root, from.number, comment).await?,
+    };
     let note = if close {
-        crate::github::close_issue(&root, number)
-            .await
-            .map_err(|e| {
-                format!("The comment is posted ({url}), but closing issue #{number} failed: {e}")
-            })?;
-        format!("Commented on issue #{number} and closed it: {url}")
+        match advisory {
+            Some(ghsa) => crate::github::close_advisory(&root, ghsa).await,
+            None => crate::github::close_issue(&root, from.number).await,
+        }
+        .map_err(|e| format!("The comment is posted ({url}), but closing {label} failed: {e}"))?;
+        format!("Commented on {label} and closed it: {url}")
     } else {
-        format!("Commented on issue #{number}: {url}")
+        format!("Commented on {label}: {url}")
     };
     apply(id, Event::Answered { note })
 }

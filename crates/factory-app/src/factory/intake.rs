@@ -27,9 +27,9 @@ use factory_core::intake::{
 };
 use factory_core::risk::{assess, RiskSignals};
 use factory_core::{
-    CityId, External, IntakeOverview, ModelChoice, Pipeline, PlanId, Request, RequestId,
-    RequestState, Size, SourceCard, SourceKind, SourceSpec, SourcesFile, Speaker, Timestamp,
-    TriageReport, Trust, Turn, UncoveredProject, WorkItem, WorkItemId,
+    CityId, External, ExternalKind, IntakeOverview, ModelChoice, Pipeline, PlanId, Request,
+    RequestId, RequestState, Size, SourceCard, SourceKind, SourceSpec, SourcesFile, Speaker,
+    Timestamp, TriageReport, Trust, Turn, UncoveredProject, WorkItem, WorkItemId,
 };
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -357,6 +357,7 @@ pub fn overview() -> IntakeOverview {
                     kind: s.kind,
                     projects: s.projects.clone(),
                     labels: s.labels.clone(),
+                    advisories: s.reads_advisories(),
                     line: s.line().map(str::to_string),
                     trust: s.trust(),
                     enabled: s.enabled,
@@ -1375,18 +1376,26 @@ async fn poll_all() -> Result<usize, String> {
                 }
                 continue;
             }
-            match poll_source(source, id, path, file.most_open()).await {
-                Ok((n, held)) => {
-                    arrived += n;
-                    if held > 0 {
-                        trouble.push(format!(
-                            "{name}: holding {held} new at the limit of {} open; \
-                             more come in as open ones finish.",
-                            file.most_open()
-                        ));
+            let mut held = 0;
+            // One failing says nothing about the other: each is read on its own.
+            for kind in polled_kinds(source) {
+                match poll_source(source, *kind, id, path, file.most_open()).await {
+                    Ok((n, h)) => {
+                        arrived += n;
+                        held += h;
                     }
+                    Err(e) if *kind == ExternalKind::Advisory => {
+                        trouble.push(format!("{name} security advisories: {e}"))
+                    }
+                    Err(e) => trouble.push(format!("{name}: {e}")),
                 }
-                Err(e) => trouble.push(format!("{name}: {e}")),
+            }
+            if held > 0 {
+                trouble.push(format!(
+                    "{name}: holding {held} new at the limit of {} open; \
+                     more come in as open ones finish.",
+                    file.most_open()
+                ));
             }
         }
         desk().polls.insert(
@@ -1407,36 +1416,51 @@ async fn poll_all() -> Result<usize, String> {
 /// is a `gh` call; the rest wait for the next poll.
 const MOST_LOOKED_UP: usize = 20;
 
+/// What `source` takes in, in the order it is polled: advisories ahead of
+/// issues, so they get the room first.
+fn polled_kinds(source: &SourceSpec) -> &'static [ExternalKind] {
+    match source.kind {
+        SourceKind::GithubIssues if source.reads_advisories() => {
+            &[ExternalKind::Advisory, ExternalKind::Issue]
+        }
+        SourceKind::GithubIssues => &[ExternalKind::Issue],
+        SourceKind::ReviewRequests | SourceKind::PullRequests => &[ExternalKind::PullRequest],
+        SourceKind::Manual | SourceKind::AgentReport => &[],
+    }
+}
+
 /// Brings the factory into line with what GitHub says about the source's
-/// pull requests or issues: [`factory_core::sync::reconcile`] decides, this
-/// reads and does. Returns how many requests arrived.
-/// Polls one source for one project. Returns how many arrived and how many
-/// new ones were held back because `most_open` were already open.
+/// pull requests, issues or advisories, whichever `kind` is:
+/// [`factory_core::sync::reconcile`] decides, this reads and does. Returns
+/// how many requests arrived, and how many new ones were held back because
+/// `most_open` were already open.
 async fn poll_source(
     source: &SourceSpec,
+    kind: ExternalKind,
     project: &CityId,
     path: &Path,
     most_open: usize,
 ) -> Result<(usize, usize), String> {
-    let (listed, key) = match source.kind {
-        SourceKind::GithubIssues => (github::issues(path, &source.labels).await?, "issue"),
-        SourceKind::ReviewRequests => (github::review_requests(path, true).await?, "pr"),
-        SourceKind::PullRequests => (github::review_requests(path, false).await?, "pr"),
-        SourceKind::Manual | SourceKind::AgentReport => return Ok((0, 0)),
+    let pull = kind == ExternalKind::PullRequest;
+    let (repository, mut listed) = match kind {
+        ExternalKind::Issue => github::issues(path, &source.labels).await?,
+        ExternalKind::Advisory => github::advisories(path).await?,
+        ExternalKind::PullRequest => {
+            github::review_requests(path, source.kind == SourceKind::ReviewRequests).await?
+        }
     };
-    let (repository, mut listed) = listed;
-    // Oldest first, so a backlog held at the limit drains in order.
+    // Oldest first, so a backlog held at the limit drains in order. Advisories
+    // have no number, and come in that order already.
     listed.sort_by_key(|l| l.number);
-    let pull = key == "pr";
-    let prefix = format!("{key}:{repository}#");
+    let prefix = format!("{}:{repository}#", kind.prefix());
 
     // What the listing no longer shows -- reviewed, closed, merged -- is
     // read one by one, while the factory still has a stake in it.
-    let shown: HashSet<u64> = listed.iter().map(|l| l.number).collect();
+    let shown: HashSet<String> = listed.iter().map(|l| l.reference.clone()).collect();
     let stale = unlisted(project, &prefix, &shown);
-    for number in stale.into_iter().take(MOST_LOOKED_UP) {
+    for reference in stale.into_iter().take(MOST_LOOKED_UP) {
         // Unread is no news: nothing is closed because `gh` failed.
-        if let Ok(l) = github::one(path, pull, number).await {
+        if let Ok(l) = read_one(path, kind, &reference).await {
             listed.push(l);
         }
     }
@@ -1449,7 +1473,12 @@ async fn poll_source(
     let mut arrived = 0;
     let mut held = 0;
     for mut l in listed {
-        let base = format!("{prefix}{}", l.number);
+        // Published is an advisory's proper end, not its closing: it starts
+        // nothing, and leaves an order under way to finish.
+        if l.state == github::PUBLISHED {
+            continue;
+        }
+        let base = format!("{prefix}{}", l.reference);
         // The listing's reviews do not say which commit each was of; the
         // REST API does. Asked only where the user has reviewed at all, or
         // anyone has requested changes.
@@ -1463,6 +1492,14 @@ async fn poll_source(
                 Ok(rows) => l.reviews = rows,
                 // Unread is no news: without the commits the reviews were
                 // of, nothing about this one is decided until a later poll.
+                Err(_) => continue,
+            }
+        }
+        // Only an advisory set aside as seen comes back on a new comment, so
+        // only then are they counted.
+        if kind == ExternalKind::Advisory && watched_as_seen(project, &base) {
+            match github::advisory_comments(path, &l.reference).await {
+                Ok(n) => l.comments = n,
                 Err(_) => continue,
             }
         }
@@ -1541,26 +1578,46 @@ fn may_take_in(project: &CityId, most_open: usize) -> bool {
         .unwrap_or(false)
 }
 
-/// The numbers of pull requests or issues under `prefix` the factory still
-/// has a stake in -- a request in intake, an open item, or a reviewed one it
-/// watches -- that `shown` does not list. Oldest first.
-fn unlisted(project: &CityId, prefix: &str, shown: &HashSet<u64>) -> Vec<u64> {
+/// Whether the newest item about `base` was set aside as seen.
+fn watched_as_seen(project: &CityId, base: &str) -> bool {
+    lock().is_ok_and(|k| {
+        factory_core::sync::Local::of(&k.items, project, base)
+            .is_some_and(|(_, l)| l.mark.is_some())
+    })
+}
+
+/// One pull request, issue or advisory, read whatever its state.
+async fn read_one(
+    path: &Path,
+    kind: ExternalKind,
+    reference: &str,
+) -> Result<github::Listed, String> {
+    if kind == ExternalKind::Advisory {
+        return github::one_advisory(path, reference).await;
+    }
+    let number = reference
+        .parse()
+        .map_err(|_| format!("\"{reference}\" is not a number."))?;
+    github::one(path, kind == ExternalKind::PullRequest, number).await
+}
+
+/// The references of pull requests, issues or advisories under `prefix` the
+/// factory still has a stake in -- a request in intake, an open item, or a
+/// reviewed one it watches -- that `shown` does not list. Lowest number first.
+fn unlisted(project: &CityId, prefix: &str, shown: &HashSet<String>) -> Vec<String> {
     let Ok(k) = lock() else { return Vec::new() };
-    let number = |e: &External| {
-        let base = format!("{prefix}{}", e.number);
-        factory_core::sync::about(&base, &e.key).then_some(e.number)
-    };
-    let waiting: Vec<u64> = k
+    let reference = |e: &External| e.key.starts_with(prefix).then(|| e.reference().to_string());
+    let waiting: Vec<String> = k
         .requests
         .iter()
         .filter(|r| &r.project == project && r.state.is_open())
-        .filter_map(|r| number(r.external.as_ref()?))
+        .filter_map(|r| reference(r.external.as_ref()?))
         .collect();
-    let mut numbers: Vec<u64> = k
+    let mut found: Vec<String> = k
         .items
         .iter()
         .filter(|i| &i.project == project)
-        .filter_map(|i| number(i.external.as_ref()?))
+        .filter_map(|i| reference(i.external.as_ref()?))
         .filter(|n| {
             let base = format!("{prefix}{n}");
             factory_core::sync::Local::of(&k.items, project, &base)
@@ -1569,9 +1626,10 @@ fn unlisted(project: &CityId, prefix: &str, shown: &HashSet<u64>) -> Vec<u64> {
         .chain(waiting)
         .filter(|n| !shown.contains(n))
         .collect();
-    numbers.sort_unstable();
-    numbers.dedup();
-    numbers
+    // Shorter first, so that numbers sort as numbers.
+    found.sort_unstable_by(|a, b| (a.len(), a).cmp(&(b.len(), b)));
+    found.dedup();
+    found
 }
 
 /// Declines every request still in intake about `base`, for `reason`.
@@ -2353,7 +2411,7 @@ fn record_dispatch(root: &Path, request: &mut Request, item: &WorkItem, receipt:
     }
 }
 
-/// What a pull request or issue set aside as seen is closed with.
+/// What a pull request, issue or advisory set aside as seen is closed with.
 pub const SEEN_NOTE: &str = "Seen, no action. A new commit or comment brings it back.";
 
 /// The base key (`pr:o/r#4`) an external key is about, without any
@@ -2374,10 +2432,15 @@ pub async fn seen_mark(
             .map(|c| c.checkout(&k.root))
             .ok_or("No such project in this factory.")?
     };
-    let pull = external.key.starts_with("pr:");
-    let l = github::one(&root, pull, external.number)
+    let unread = |e| format!("Could not read it from GitHub, so it is not set aside: {e}");
+    let mut l = read_one(&root, external.kind(), external.reference())
         .await
-        .map_err(|e| format!("Could not read it from GitHub, so it is not set aside: {e}"))?;
+        .map_err(unread)?;
+    if external.kind() == ExternalKind::Advisory {
+        l.comments = github::advisory_comments(&root, &l.reference)
+            .await
+            .map_err(unread)?;
+    }
     Ok(factory_core::ReviewedMark {
         head: l.head,
         comments: l.comments,
@@ -2397,7 +2460,7 @@ pub async fn set_aside(id: &RequestId) -> Result<Request, String> {
     let ext = r
         .external
         .clone()
-        .ok_or("Only a pull request or issue can be set aside as seen.")?;
+        .ok_or("Only a pull request, issue or advisory can be set aside as seen.")?;
     let mark = seen_mark(&r.project, &ext).await?;
     let pull = ext.key.starts_with("pr:");
     let watched = External {

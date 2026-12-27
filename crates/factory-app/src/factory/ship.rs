@@ -188,7 +188,8 @@ pub async fn ship(item: &WorkItem, resumed: bool) -> Event {
     }
 }
 
-/// The one commit an item lands as.
+/// The one commit an item lands as. It never names a security advisory: the
+/// user may push it before he publishes that.
 fn commit_message(item: &WorkItem) -> String {
     let title = item.title.trim();
     let title = if title.is_empty() { "Update" } else { title };

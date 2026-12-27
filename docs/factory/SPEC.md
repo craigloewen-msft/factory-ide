@@ -138,6 +138,7 @@ every signal into a `Request` and keeps the raw payload.
 |---|---|---|---|
 | Manual "+ Work order" | P1 | trusted | chosen by triage |
 | GitHub issues (label filter) | P2 | untrusted body, trusted metadata | Bug / Feature |
+| GitHub security advisories, draft or privately reported, read by the issue source unless it filters by label (`advisories = true` or `false` overrides) | built | untrusted | as an issue, but the fix lands locally and is never pushed |
 | PR review requested from you | P2 | untrusted | PR review (today's flow) |
 | Filed by a project's agent, about its own project or the factory | built | trusted; untrusted when the agent was working from a stranger's text | chosen by triage |
 | CI failure on main | P5 | trusted | Bug fix, held for the integrator's bisect |

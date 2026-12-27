@@ -147,6 +147,11 @@ pub struct SourceSpec {
     /// For issues: only those carrying every one of these labels.
     #[serde(default)]
     pub labels: Vec<String>,
+    /// For issues: whether the repository's security advisories come in too.
+    /// Absent means yes, unless `labels` narrows the source: an advisory has
+    /// no labels, so none could match.
+    #[serde(default)]
+    pub advisories: Option<bool>,
     /// The line its requests go to. Absent lets triage choose.
     #[serde(default)]
     pub line: Option<String>,
@@ -167,6 +172,11 @@ impl SourceSpec {
 
     pub fn line(&self) -> Option<&str> {
         self.line.as_deref().or(self.kind.default_line())
+    }
+
+    /// Whether it takes in security advisories beside its issues.
+    pub fn reads_advisories(&self) -> bool {
+        self.kind == SourceKind::GithubIssues && self.advisories.unwrap_or(self.labels.is_empty())
     }
 
     pub fn covers(&self, project: &str) -> bool {
@@ -244,24 +254,70 @@ impl SourcesFile {
     }
 }
 
+/// What on GitHub a request came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExternalKind {
+    PullRequest,
+    Issue,
+    /// A repository security advisory. It has a GHSA id and no number.
+    Advisory,
+}
+
+impl ExternalKind {
+    /// What its keys start with, before the `:`.
+    pub fn prefix(self) -> &'static str {
+        match self {
+            ExternalKind::PullRequest => "pr",
+            ExternalKind::Issue => "issue",
+            ExternalKind::Advisory => "advisory",
+        }
+    }
+
+    /// What it is called in a sentence.
+    pub fn noun(self) -> &'static str {
+        match self {
+            ExternalKind::PullRequest => "PR",
+            ExternalKind::Issue => "issue",
+            ExternalKind::Advisory => "advisory",
+        }
+    }
+}
+
 /// Where a request lives outside the factory.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct External {
-    /// What de-duplicates it: `issue:owner/repo#12`, `pr:owner/repo#40`.
+    /// What de-duplicates it: `issue:owner/repo#12`, `pr:owner/repo#40`,
+    /// `advisory:owner/repo#GHSA-9qgv-qcqj-rh6p`.
     pub key: String,
+    /// Zero for an advisory, which has none: [`External::reference`] names it.
     pub number: u64,
     pub url: String,
 }
 
 impl External {
-    /// How a link to it reads: "PR #40", "issue #12".
+    pub fn kind(&self) -> ExternalKind {
+        match self.key.split(':').next() {
+            Some("pr") => ExternalKind::PullRequest,
+            Some("advisory") => ExternalKind::Advisory,
+            _ => ExternalKind::Issue,
+        }
+    }
+
+    /// What names it within its repository, without any re-review or
+    /// reopening suffix: `12`, or `GHSA-9qgv-qcqj-rh6p`.
+    pub fn reference(&self) -> &str {
+        let after = self.key.split_once('#').map_or("", |(_, r)| r);
+        after.split(['@', '~']).next().unwrap_or(after)
+    }
+
+    /// How a link to it reads: "PR #40", "issue #12",
+    /// "advisory GHSA-9qgv-qcqj-rh6p".
     pub fn label(&self) -> String {
-        let kind = if self.key.starts_with("pr:") {
-            "PR"
-        } else {
-            "issue"
-        };
-        format!("{kind} #{}", self.number)
+        let noun = self.kind().noun();
+        match self.kind() {
+            ExternalKind::Advisory => format!("{noun} {}", self.reference()),
+            _ => format!("{noun} #{}", self.number),
+        }
     }
 }
 
@@ -708,6 +764,8 @@ pub struct SourceCard {
     pub kind: SourceKind,
     pub projects: Vec<String>,
     pub labels: Vec<String>,
+    /// Whether it takes in security advisories beside its issues.
+    pub advisories: bool,
     pub line: Option<String>,
     pub trust: Trust,
     pub enabled: bool,
@@ -902,6 +960,33 @@ mod tests {
         };
         assert_eq!(pr.label(), "PR #40");
         assert_eq!(issue.label(), "issue #12");
+        assert_eq!((pr.reference(), issue.reference()), ("40", "12"));
+
+        for suffix in ["", "~31", "@+2"] {
+            let advisory = External {
+                key: format!("advisory:o/r#GHSA-9qgv-qcqj-rh6p{suffix}"),
+                number: 0,
+                url: "u".into(),
+            };
+            assert_eq!(advisory.kind(), ExternalKind::Advisory);
+            assert_eq!(advisory.reference(), "GHSA-9qgv-qcqj-rh6p");
+            assert_eq!(advisory.label(), "advisory GHSA-9qgv-qcqj-rh6p");
+        }
+    }
+
+    #[test]
+    fn an_issue_source_reads_advisories_unless_labels_narrow_it() {
+        let reads = |rest: &str| {
+            let text = format!("[[source]]\nname = \"s\"\n{rest}");
+            SourcesFile::parse(&text).unwrap().sources[0].reads_advisories()
+        };
+        assert!(reads("kind = \"github-issues\""));
+        assert!(!reads("kind = \"github-issues\"\nadvisories = false"));
+        assert!(!reads("kind = \"github-issues\"\nlabels = [\"factory\"]"));
+        assert!(reads(
+            "kind = \"github-issues\"\nlabels = [\"factory\"]\nadvisories = true"
+        ));
+        assert!(!reads("kind = \"pull-requests\"\nadvisories = true"));
     }
 
     #[test]

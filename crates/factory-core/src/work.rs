@@ -385,7 +385,8 @@ impl Finding {
     }
 }
 
-/// What Design recommends for a GitHub issue: build a fix, or answer it.
+/// What Design recommends for a GitHub issue or security advisory: build a
+/// fix, or answer it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum IssueRecommendation {
@@ -412,7 +413,7 @@ impl IssueRecommendation {
     }
 }
 
-/// Design's verdict on a GitHub issue, which the user decides at the gate
+/// Design's verdict on a GitHub issue or security advisory, which the user decides at the gate
 /// after it: approve the fix, or post the comment (edited if he likes) and
 /// close the issue or not.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -902,11 +903,28 @@ impl WorkItem {
             .map(|e| e.number)
     }
 
+    /// The GitHub issue or security advisory it came from, which can be
+    /// answered with a comment instead of a fix.
+    pub fn answerable(&self) -> Option<&crate::intake::External> {
+        use crate::intake::ExternalKind;
+        self.external
+            .as_ref()
+            .filter(|e| matches!(e.kind(), ExternalKind::Issue | ExternalKind::Advisory))
+    }
+
+    /// The security advisory it came from, if it came from one. Its fix is
+    /// never pushed: that could reveal the problem before the user publishes.
+    pub fn advisory(&self) -> Option<&crate::intake::External> {
+        self.external
+            .as_ref()
+            .filter(|e| e.kind() == crate::intake::ExternalKind::Advisory)
+    }
+
     /// Whether it waits at the gate after Design with a choice to make about
-    /// a GitHub issue: fix it, or answer it with a comment.
+    /// a GitHub issue or advisory: fix it, or answer it with a comment.
     pub fn awaits_issue_decision(&self) -> bool {
         self.issue_verdict.is_some()
-            && self.issue_number().is_some()
+            && self.answerable().is_some()
             && matches!(self.state, ItemState::Waiting(_))
             && self.line.spec_before_gate(self.stage).is_some()
     }

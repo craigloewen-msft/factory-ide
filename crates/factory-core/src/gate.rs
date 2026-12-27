@@ -50,7 +50,7 @@ impl ReviewReason {
 pub enum AutoRunHold {
     /// Approving it merges or pushes to a pull request, or posts there.
     PullRequest,
-    /// Design advises answering its issue instead of building.
+    /// Design advises answering its issue or advisory instead of building.
     AnswerIssue,
     /// It was created while its project was not on auto run.
     CreatedBefore,
@@ -64,7 +64,7 @@ impl AutoRunHold {
                 "Auto run leaves this to you: it acts on a pull request in your name.".into()
             }
             AutoRunHold::AnswerIssue => "Auto run leaves this to you: Design advises answering \
-                                         this issue instead of fixing it."
+                                         this instead of fixing it."
                 .into(),
             AutoRunHold::CreatedBefore => {
                 "Auto run is on, but this order was created before that.".into()

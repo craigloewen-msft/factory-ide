@@ -678,7 +678,7 @@ fn CommandOutput(
     }
 }
 
-/// "Seen, no action": closes a pull request or issue without acting on it.
+/// "Seen, no action": closes a pull request, issue or advisory without acting on it.
 /// A new commit or comment brings it back through intake.
 #[component]
 fn SetAside(id: Signal<String>) -> impl IntoView {
@@ -1396,8 +1396,8 @@ fn Packet(item: Memo<Option<WorkItem>>) -> impl IntoView {
                 settled_note.get().map(|note| view! { <p class="muted small review-settled">{note}</p> })
             }}
             {move || item.get().map(|i| view! { <PacketFacts item=i/> })}
-            {move || issue.get().map(|(_, verdict, url)| view! {
-                <IssueDecision item=id verdict=verdict url=url/>
+            {move || issue.get().map(|(_, verdict, from)| view! {
+                <IssueDecision item=id verdict=verdict from=from/>
             })}
             {move || feedback.get().and_then(|(_, design)| {
                 let feedback = item.with_untracked(|i| i.as_ref()?.feedback.clone())?;
@@ -1422,17 +1422,18 @@ fn review_card(
     })
 }
 
-/// The issue decision an item waits for: the verdict, and the issue's address.
+/// The issue decision an item waits for: the verdict, and the issue or
+/// advisory it is about.
 fn issue_card(
     item: Memo<Option<WorkItem>>,
-) -> Memo<Option<(Decision, factory_core::IssueVerdict, String)>> {
+) -> Memo<Option<(Decision, factory_core::IssueVerdict, factory_core::External)>> {
     Memo::new(move |_| {
         item.with(|i| {
             let i = i.as_ref().filter(|i| i.awaits_issue_decision())?;
             Some((
                 Decision::of(i),
                 i.issue_verdict.clone()?,
-                i.external.as_ref()?.url.clone(),
+                i.answerable()?.clone(),
             ))
         })
     })
@@ -1648,7 +1649,7 @@ fn PacketFacts(item: WorkItem) -> impl IntoView {
     }
 }
 
-/// An issue waiting at the gate after Design: the two ways to settle it,
+/// An issue or advisory waiting at the gate after Design: the two ways to settle it,
 /// with the one the agent recommends marked and open first. The sibling of
 /// [`ReviewPacket`] for an issue, and like it the item's whole verdict.
 ///
@@ -1660,9 +1661,17 @@ fn PacketFacts(item: WorkItem) -> impl IntoView {
 fn IssueDecision(
     item: Signal<String>,
     verdict: factory_core::IssueVerdict,
-    url: String,
+    from: factory_core::External,
 ) -> impl IntoView {
     use factory_core::IssueRecommendation as Rec;
+    let noun = from.kind().noun();
+    let fix_means = match from.kind() {
+        factory_core::ExternalKind::Advisory => {
+            "Approve the proposal above; the line builds the fix and lands it on your local \
+             branch. It is not pushed to GitHub: you do that when you publish the advisory."
+        }
+        _ => "Approve the proposal above; the line builds the fix and ships it.",
+    };
     let state = expect_context::<KingdomState>();
     let recommended = verdict.recommendation;
     let comment = RwSignal::new(verdict.comment.clone());
@@ -1711,11 +1720,11 @@ fn IssueDecision(
     };
     view! {
         <section class="issue-decision">
-            <h3>"Decide this issue"</h3>
+            <h3>{format!("Decide this {noun}")}</h3>
             {(!verdict.reason.is_empty()).then(|| view! { <p class="small">{verdict.reason.clone()}</p> })}
             <details class="issue-choice" open=recommended == Rec::Fix>
                 <summary><b>"1. Fix"</b>" " {pill(Rec::Fix)}</summary>
-                <p class="muted small">"Approve the proposal above; the line builds the fix and ships it."</p>
+                <p class="muted small">{fix_means}</p>
                 <button
                     class="btn primary"
                     disabled=busy
@@ -1726,7 +1735,9 @@ fn IssueDecision(
             </details>
             <details class="issue-choice" open=recommended == Rec::Comment>
                 <summary><b>"2. Comment"</b>" " {pill(Rec::Comment)}</summary>
-                <p class="muted small">"Posted on the issue as you, with your GitHub login. Nothing is built."</p>
+                <p class="muted small">
+                    {format!("Posted on the {noun} as you, with your GitHub login. Nothing is built.")}
+                </p>
                 <textarea
                     class="issue-comment"
                     rows="6"
@@ -1740,7 +1751,7 @@ fn IssueDecision(
                             prop:checked=move || close.get()
                             on:change=move |ev| close.set(event_target_checked(&ev))
                         />
-                        " Close the issue"
+                        {format!(" Close the {noun}")}
                     </label>
                     <UnsentBox name="close-issue" held=unsent_close put_back=move |held: String| {
                         if let Ok(was) = held.parse() {
@@ -1748,7 +1759,7 @@ fn IssueDecision(
                         }
                     }/>
                     <span class="right"></span>
-                    <a class="btn" href=url target="_blank" rel="noopener">"Open on GitHub"</a>
+                    <a class="btn" href=from.url target="_blank" rel="noopener">"Open on GitHub"</a>
                     <button
                         class="btn primary"
                         disabled=move || busy() || comment.with(|c| c.trim().is_empty())

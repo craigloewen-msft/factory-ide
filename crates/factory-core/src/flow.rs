@@ -357,7 +357,7 @@ pub fn advance(item: &WorkItem, event: Event, at: Option<Timestamp>) -> Result<W
             match report.status {
                 ReportStatus::Done => {
                     next.log(at, TrailKind::Reported, report.summary.clone());
-                    if item.stage_kind() == Some(StageKind::Spec) && item.issue_number().is_some() {
+                    if item.stage_kind() == Some(StageKind::Spec) && item.answerable().is_some() {
                         next.issue_verdict = report.issue.clone();
                     }
                     if item.stage_kind() == Some(StageKind::Spec) {
@@ -714,6 +714,17 @@ pub fn advance(item: &WorkItem, event: Event, at: Option<Timestamp>) -> Result<W
                 TrailKind::Shipped,
                 format!("Landed on {into} at {}.", short(commit)),
             );
+            if let Some(advisory) = item.advisory() {
+                next.log(
+                    at,
+                    TrailKind::Note,
+                    format!(
+                        "Not pushed to GitHub: that could reveal {} before it is published. \
+                         Push it yourself when you are ready.",
+                        advisory.reference()
+                    ),
+                );
+            }
             enter(&mut next, item.stage + 1, at);
         }
 
@@ -936,7 +947,7 @@ pub fn enter(item: &mut WorkItem, s: usize, at: Option<Timestamp>) {
                 let users_choice = item.line.spec_before_gate(item.stage).is_some()
                     && (item.line.investigates()
                         || item.design_needs_user
-                        || (item.issue_verdict.is_some() && item.issue_number().is_some()));
+                        || (item.issue_verdict.is_some() && item.answerable().is_some()));
                 if stage.gate == GatePolicy::Always || users_choice {
                     let reasons: Vec<String> = gate::review_reasons(item)
                         .iter()
@@ -1719,6 +1730,44 @@ mod tests {
         });
         enter(&mut i, 0, AT);
         go(&i, Event::Dispatched)
+    }
+
+    fn advisory_item(line: Pipeline) -> WorkItem {
+        let mut i = issue_item(line);
+        i.external = Some(crate::intake::External {
+            key: "advisory:o/docs#GHSA-9qgv-qcqj-rh6p".into(),
+            number: 0,
+            url: "https://github.com/o/docs/security/advisories/GHSA-9qgv-qcqj-rh6p".into(),
+        });
+        i
+    }
+
+    /// An advisory gets the same choice an issue does, and its fix is said to
+    /// have stayed off GitHub.
+    #[test]
+    fn an_advisory_is_decided_like_an_issue_and_its_fix_is_not_pushed() {
+        let mut line = unreviewed_line();
+        line.stages[2].gate = GatePolicy::Never;
+        let i = advisory_item(line);
+        assert_eq!(i.issue_number(), None, "nothing that pushes may see it");
+        let mut i = go(
+            &i,
+            Event::Reported(StageReport {
+                issue: Some(answer(IssueRecommendation::Comment)),
+                ..report_of(&i)
+            }),
+        );
+        assert!(i.awaits_issue_decision());
+        i.auto_run = true;
+        assert!(!auto_approvable(&i), "auto run leaves the answer to him");
+
+        let mut i = to_qc(1);
+        i.external = advisory_item(unreviewed_line()).external;
+        let i = shipped(&go(&i, Event::Verdict(Verdict::Accept)));
+        assert!(i
+            .trail
+            .iter()
+            .any(|t| t.note.starts_with("Not pushed to GitHub") && t.note.contains("GHSA-9qgv")));
     }
 
     fn answer(recommendation: IssueRecommendation) -> IssueVerdict {
