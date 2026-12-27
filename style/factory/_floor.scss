@@ -169,8 +169,9 @@ details.card.direct {
 }
 
 // The work item page: the packet in the main column, history in a rail
-// beside it. The header and rail are pinned only on a screen big enough to
-// spare the room; anywhere smaller the page scrolls as one.
+// beside it. The header always scrolls away: it holds the whole action box, too
+// tall to pin over the evidence. The rail is pinned only on a screen big enough
+// to spare the room; anywhere smaller the page scrolls as one.
 .item-top {
   padding-bottom: 8px;
   .page-head { margin-bottom: 6px; }
@@ -195,15 +196,10 @@ details.card.direct {
   .rail-tab.on { border-color: var(--accent, #4a9eff); color: var(--accent, #4a9eff); }
 }
 @media (min-width: 1101px) and (min-height: 900px) {
-  .item-top {
-    position: sticky; top: -20px; z-index: 5;
-    background: var(--bg, #111);
-    margin-top: -20px; padding-top: 20px;
-  }
   .item-rail {
-    // Sticks below the pinned header; tall headers simply push it on.
-    position: sticky; top: 210px;
-    max-height: calc(100vh - 300px); max-height: calc(100dvh - 300px);
+    // The 228px is the shell around the page: top bar and padding.
+    position: sticky; top: 0;
+    max-height: calc(100vh - 228px); max-height: calc(100dvh - 228px);
     overflow-y: auto;
     .rail-tabs { position: sticky; top: 0; z-index: 1; }
   }

@@ -1255,7 +1255,7 @@ mod tests {
         assert_eq!(state.text(), tail(101, false).text);
     }
 
-    /// On a screen with room to spare, the header stays pinned and the
+    /// On a screen with room to spare, the header scrolls away and the
     /// activity rail is bounded and scrolls inside; smaller screens scroll
     /// as one page (see `tests/item_page_small_screens.rs`).
     #[test]
@@ -1268,8 +1268,7 @@ mod tests {
         let rail = &big[big.find(".item-rail {").expect("rail rule")..];
         assert!(rail.contains("max-height"), "rail has no height cap");
         assert!(rail.contains("overflow-y: auto"), "rail does not scroll");
-        let top = &big[big.find(".item-top {").expect("top rule")..];
-        assert!(top[..top.find("\n  }").unwrap()].contains("position: sticky"));
+        assert!(!big.contains(".item-top"), "the header must not be pinned");
     }
 
     /// The packet's action rows wrap inside the narrower main column.
