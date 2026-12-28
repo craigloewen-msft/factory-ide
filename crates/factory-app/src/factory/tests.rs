@@ -3321,6 +3321,101 @@ async fn answering_an_advisory_comments_there_and_closes_only_when_asked() {
     }
 }
 
+/// WO-473: local main held a commit that must not be pushed (a security
+/// advisory's fix), so an issue fix was published as a copy, under another
+/// hash. Local main never got the copy, and so had diverged from origin.
+#[tokio::test]
+async fn an_issue_fix_published_as_a_copy_leaves_main_joined_to_origin() {
+    let _gate = GLOBAL_KINGDOM.lock().await;
+    let floor = floor();
+    let gh = floor._dir.path().join("gh-issue");
+    std::fs::create_dir_all(&gh).unwrap();
+    let _fake = FakeGh::install(&gh);
+
+    let origin = floor._dir.path().join("origin-issue.git");
+    let g = origin.to_str().unwrap();
+    git(
+        floor._dir.path(),
+        &["init", "-q", "--bare", "--initial-branch=main", g],
+    );
+    git(&floor.project, &["remote", "add", "origin", g]);
+    git(&floor.project, &["push", "-q", "-u", "origin", "main"]);
+    std::fs::write(floor.project.join("PRIVATE.md"), "private\n").unwrap();
+    git(&floor.project, &["add", "."]);
+    git(&floor.project, &["commit", "-qm", "unpublished fix"]);
+
+    let id = engine::create_with(&CityId::new("c1"), "Add a greeting", line(), |i| {
+        i.external = Some(factory_core::External {
+            key: "issue:acme/testburg#9".into(),
+            number: 9,
+            url: "https://github.com/acme/testburg/issues/9".into(),
+        });
+    })
+    .unwrap()
+    .id;
+    until(&id, "QC", |i| matches!(i.state, ItemState::Waiting(_))).await;
+    engine::apply(&id, Event::Verdict(factory_core::Verdict::Accept)).unwrap();
+    let shipped = until(&id, "shipped", |i| i.state.is_settled()).await;
+    assert!(
+        matches!(shipped.state, ItemState::Shipped { .. }),
+        "{:?}",
+        shipped.state
+    );
+
+    let published = git(
+        &floor.project,
+        &["--git-dir", g, "log", "--format=%B", "main"],
+    );
+    assert!(published.contains("Fixes #9"), "{published}");
+    assert!(
+        !published.contains("unpublished fix"),
+        "the unpublished commit stayed local: {published}"
+    );
+    git(&floor.project, &["fetch", "-q", "origin"]);
+    let missing = git(
+        &floor.project,
+        &["log", "--format=%h %s", "main..origin/main"],
+    );
+    assert!(
+        missing.trim().is_empty(),
+        "local main has diverged from origin/main, which has: {missing}"
+    );
+    let trail = format!("{:?}", shipped.trail);
+    assert!(trail.contains("Joined origin/main into main."), "{trail}");
+}
+
+/// An issue fix that cannot reach GitHub has still shipped, and the order says
+/// that it only landed locally.
+#[tokio::test]
+async fn an_issue_fix_that_cannot_be_published_says_so_on_the_order() {
+    let _gate = GLOBAL_KINGDOM.lock().await;
+    let floor = floor();
+    let gh = floor._dir.path().join("gh-issue");
+    std::fs::create_dir_all(&gh).unwrap();
+    let _fake = FakeGh::install(&gh);
+    let nowhere = floor._dir.path().join("nowhere.git");
+    git(
+        &floor.project,
+        &["remote", "add", "origin", nowhere.to_str().unwrap()],
+    );
+
+    let id = engine::create_with(&CityId::new("c1"), "Add a greeting", line(), |i| {
+        i.external = Some(factory_core::External {
+            key: "issue:acme/testburg#9".into(),
+            number: 9,
+            url: "https://github.com/acme/testburg/issues/9".into(),
+        });
+    })
+    .unwrap()
+    .id;
+    until(&id, "QC", |i| matches!(i.state, ItemState::Waiting(_))).await;
+    engine::apply(&id, Event::Verdict(factory_core::Verdict::Accept)).unwrap();
+    let shipped = until(&id, "shipped", |i| i.state.is_settled()).await;
+    assert!(matches!(shipped.state, ItemState::Shipped { .. }));
+    let trail = format!("{:?}", shipped.trail);
+    assert!(trail.contains("could not be published"), "{trail}");
+}
+
 /// WO-269: the project was checked out on an old side branch that origin no
 /// longer has, and origin's main had moved on. Only the fix must be published,
 /// onto origin's main, and the side branch and its history must stay local.

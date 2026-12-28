@@ -1515,9 +1515,121 @@ async fn default_branch(city_root: &Path) -> Result<String, String> {
         .ok_or_else(|| "origin has no default branch".to_string())
 }
 
-/// Cherry-picks `commit` onto `onto` in a throwaway worktree and returns the
-/// new commit. The project's own checkout is not touched.
-async fn rebase_one(city_root: &Path, commit: &str, onto: &str) -> Result<String, String> {
+/// Joins a fix [`publish_commit`] pushed as a copy back into the project's own
+/// `base`, which it landed on as `commit`. Without this `base` lacks the copy,
+/// and so has diverged from origin. Nothing is pushed.
+///
+/// The merge is made in a throwaway worktree. A `base` that does not track
+/// origin's branch of that name is left alone, and so is one the merge
+/// conflicts with. Returns what was done, for the record, or `None` when there
+/// was nothing to join.
+pub async fn join_published(
+    city_root: &Path,
+    base: &str,
+    commit: &str,
+    published: &str,
+) -> Option<String> {
+    let local = format!("refs/heads/{base}");
+    let tracks = git(city_root, &["for-each-ref", "--format=%(upstream)", &local])
+        .await
+        .unwrap_or_default();
+    if tracks.trim() != format!("refs/remotes/origin/{base}")
+        || is_ancestor(city_root, published, &local).await
+    {
+        return None;
+    }
+    Some(match try_join(city_root, base, commit, published).await {
+        Ok(None) => format!("Joined origin/{base} into {base}."),
+        Ok(Some(unrestored)) => format!("Joined origin/{base} into {base}. {unrestored}"),
+        Err(why) => format!(
+            "{base} has diverged from origin/{base}, because it could not be joined to it: {why}"
+        ),
+    })
+}
+
+/// The work of [`join_published`]. `Ok` carries what [`fast_forward`] could not
+/// put back of the user's edits.
+async fn try_join(
+    city_root: &Path,
+    base: &str,
+    commit: &str,
+    published: &str,
+) -> Result<Option<String>, String> {
+    let e = |e: WorktreeError| e.to_string();
+    let local = format!("refs/heads/{base}");
+    let at = git(city_root, &["rev-parse", "--verify", &local])
+        .await
+        .map_err(e)?;
+    let at = at.trim();
+
+    // What origin had before this fix that `base` lacks even under another
+    // hash. When that is nothing, `base` already holds everything, so its files
+    // stay exactly as they are and the merge cannot conflict.
+    let range = format!("{at}...{published}^");
+    let args = [
+        "rev-list",
+        "--count",
+        "--right-only",
+        "--cherry-pick",
+        &range,
+    ];
+    let unknown = git(city_root, &args).await.map_err(e)?;
+    let holds_all = unknown.trim() == "0" && is_ancestor(city_root, commit, at).await;
+
+    let tree = throwaway(city_root, at).await?;
+    let message = format!("Merge origin/{base}");
+    let mut args = vec!["merge", "--quiet", "--no-ff", "-m", &message];
+    if holds_all {
+        args.extend(["-s", "ours"]);
+    }
+    args.push(published);
+    let merged = match git(&tree, &args).await {
+        Ok(_) => head_of(&tree).await.map_err(e),
+        Err(said) => {
+            let files = unmerged_files(&tree).await.unwrap_or_default();
+            Err(if files.is_empty() {
+                said.to_string()
+            } else {
+                format!("the two conflict in {}.", files.join(", "))
+            })
+        }
+    };
+    let _ = remove_worktree(city_root, &tree.display().to_string()).await;
+    let merged = merged?;
+
+    if holds_all {
+        // The same files, so only the branch moves, and only if nobody else
+        // has moved it. The user's index and edits are not touched.
+        let args = ["update-ref", "-m", &message, &local, &merged, at];
+        git(city_root, &args).await.map_err(e)?;
+        return Ok(None);
+    }
+    let on = git(city_root, &["rev-parse", "--symbolic-full-name", "HEAD"])
+        .await
+        .map_err(e)?;
+    if on.trim() != local {
+        return Err(format!("{base} is no longer checked out."));
+    }
+    if checkout_in_the_way(city_root, base, &merged)
+        .await
+        .map_err(e)?
+        .is_some()
+    {
+        return Err(
+            "your checkout has unresolved conflicts, or uncommitted edits to the \
+             same lines. Nothing in it was touched."
+                .to_string(),
+        );
+    }
+    match fast_forward(city_root, base, &merged).await.map_err(e)? {
+        Forward::Moved { unrestored } => Ok(unrestored),
+        Forward::Refused(why) => Err(why),
+    }
+}
+
+/// A worktree at `at` for one step of publishing, which the caller removes.
+/// The project's own checkout is not touched.
+async fn throwaway(city_root: &Path, at: &str) -> Result<PathBuf, String> {
     let git_dir = git(city_root, &["rev-parse", "--absolute-git-dir"])
         .await
         .map_err(|e| e.to_string())?;
@@ -1527,10 +1639,17 @@ async fn rebase_one(city_root: &Path, commit: &str, onto: &str) -> Result<String
     let tree_s = tree.display().to_string();
     git(
         city_root,
-        &["worktree", "add", "-q", "--detach", &tree_s, onto],
+        &["worktree", "add", "-q", "--detach", &tree_s, at],
     )
     .await
     .map_err(|e| e.to_string())?;
+    Ok(tree)
+}
+
+/// Cherry-picks `commit` onto `onto` in a throwaway worktree and returns the
+/// new commit. The project's own checkout is not touched.
+async fn rebase_one(city_root: &Path, commit: &str, onto: &str) -> Result<String, String> {
+    let tree = throwaway(city_root, onto).await?;
     // Against its first parent, the project's own branch, when it has two (see
     // `join`): what came from upstream is in origin already.
     let picked = git(&tree, &["cherry-pick", "--allow-empty", "-m", "1", commit]).await;
@@ -1540,7 +1659,7 @@ async fn rebase_one(city_root: &Path, commit: &str, onto: &str) -> Result<String
             .map_err(|e| e.to_string()),
         Err(e) => Err(format!("the fix does not apply to origin's latest: {e}")),
     };
-    let _ = remove_worktree(city_root, &tree_s).await;
+    let _ = remove_worktree(city_root, &tree.display().to_string()).await;
     head.map(|h| h.trim().to_string())
 }
 
@@ -2343,6 +2462,143 @@ mod tests {
         };
         assert_eq!(parents(root, &commit).await, [upstream]);
         assert_eq!(files_in(root, &commit).await, ["work"]);
+    }
+
+    /// A project tracking origin, whose `main` has a commit origin must not get.
+    async fn repo_with_a_private_commit() -> (tempfile::TempDir, tempfile::TempDir) {
+        let (dir, remote, _) = repo_behind_its_upstream(true).await;
+        let root = dir.path();
+        git(root, &["merge", "--ff-only", "origin/main"])
+            .await
+            .unwrap();
+        save(root, "private", "private").await;
+        (dir, remote)
+    }
+
+    /// Publishes `commit`, which landed on `main`, and joins what was pushed.
+    async fn publish_and_join(root: &Path, commit: &str) -> Option<String> {
+        let published = publish_commit(root, commit, "fallback").await.unwrap();
+        let Published::Default {
+            branch,
+            commit: copy,
+        } = published
+        else {
+            panic!("a bare remote takes a direct push");
+        };
+        join_published(root, &branch, commit, &copy).await
+    }
+
+    /// Someone else pushes `name` to origin's main.
+    async fn someone_pushes(remote: &Path, name: &str, text: &str) {
+        let other = tempfile::tempdir().unwrap();
+        let url = remote.to_string_lossy().to_string();
+        let to = other.path();
+        git(to, &["clone", "-q", &url, "."]).await.unwrap();
+        git(to, &["config", "user.email", "o@o"]).await.unwrap();
+        git(to, &["config", "user.name", "o"]).await.unwrap();
+        save(to, name, text).await;
+        git(to, &["push", "-q", "origin", "main"]).await.unwrap();
+    }
+
+    async fn missing_from_main(root: &Path) -> String {
+        git(root, &["log", "--format=%s", "main..origin/main"])
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn published_copies_are_joined_without_touching_the_users_edits() {
+        let (dir, _remote) = repo_with_a_private_commit().await;
+        let root = dir.path();
+        for name in ["issue-one", "issue-two"] {
+            let fix = save(root, name, name).await;
+            std::fs::write(root.join("README.md"), "unsaved").unwrap();
+            std::fs::write(root.join("staged"), "staged").unwrap();
+            git(root, &["add", "staged"]).await.unwrap();
+            let before = git(root, &["status", "--porcelain"]).await.unwrap();
+
+            let said = publish_and_join(root, &fix).await;
+            assert_eq!(said.as_deref(), Some("Joined origin/main into main."));
+            assert_eq!(missing_from_main(root).await, "");
+            assert_eq!(git(root, &["status", "--porcelain"]).await.unwrap(), before);
+            let changed = git(root, &["diff", "--name-only", &fix, "HEAD"]).await;
+            assert_eq!(changed.unwrap(), "", "the join changed main's files");
+            git(root, &["reset", "-q", "--hard"]).await.unwrap();
+        }
+        let origin = git(root, &["ls-tree", "--name-only", "origin/main"]).await;
+        let origin = origin.unwrap();
+        assert!(origin.contains("issue-two"), "{origin}");
+        assert!(!origin.contains("private"), "{origin}");
+    }
+
+    #[tokio::test]
+    async fn a_published_fix_that_is_the_same_commit_needs_no_join() {
+        let (dir, _remote, _) = repo_behind_its_upstream(true).await;
+        let root = dir.path();
+        git(root, &["merge", "--ff-only", "origin/main"])
+            .await
+            .unwrap();
+        let fix = save(root, "issue", "issue").await;
+        assert_eq!(publish_and_join(root, &fix).await, None);
+        assert_eq!(head_of(root).await.unwrap(), fix);
+    }
+
+    #[tokio::test]
+    async fn joining_brings_in_what_someone_else_pushed() {
+        let (dir, remote) = repo_with_a_private_commit().await;
+        let root = dir.path();
+        someone_pushes(remote.path(), "theirs", "theirs").await;
+        let fix = save(root, "issue", "issue").await;
+        std::fs::write(root.join("README.md"), "unsaved").unwrap();
+
+        let said = publish_and_join(root, &fix).await;
+        assert_eq!(said.as_deref(), Some("Joined origin/main into main."));
+        assert_eq!(missing_from_main(root).await, "");
+        for name in ["theirs", "issue", "private"] {
+            assert!(root.join(name).exists(), "{name} is missing");
+        }
+        let edit = std::fs::read_to_string(root.join("README.md")).unwrap();
+        assert_eq!(edit, "unsaved");
+    }
+
+    #[tokio::test]
+    async fn a_join_that_conflicts_leaves_main_alone_and_says_so() {
+        let (dir, remote) = repo_with_a_private_commit().await;
+        let root = dir.path();
+        someone_pushes(remote.path(), "private", "theirs").await;
+        let fix = save(root, "issue", "issue").await;
+
+        let said = publish_and_join(root, &fix).await.unwrap();
+        assert!(said.contains("conflict in private"), "{said}");
+        assert_eq!(head_of(root).await.unwrap(), fix);
+        assert_eq!(git(root, &["status", "--porcelain"]).await.unwrap(), "");
+        let trees = git(root, &["worktree", "list"]).await.unwrap();
+        assert_eq!(trees.lines().count(), 1, "{trees}");
+    }
+
+    #[tokio::test]
+    async fn edits_in_the_way_of_a_join_are_left_alone() {
+        let (dir, remote) = repo_with_a_private_commit().await;
+        let root = dir.path();
+        someone_pushes(remote.path(), "README.md", "theirs").await;
+        let fix = save(root, "issue", "issue").await;
+        std::fs::write(root.join("README.md"), "unsaved").unwrap();
+
+        let said = publish_and_join(root, &fix).await.unwrap();
+        assert!(said.contains("uncommitted edits"), "{said}");
+        assert_eq!(head_of(root).await.unwrap(), fix);
+        let edit = std::fs::read_to_string(root.join("README.md")).unwrap();
+        assert_eq!(edit, "unsaved");
+    }
+
+    #[tokio::test]
+    async fn a_branch_that_does_not_track_origin_is_not_joined() {
+        let (dir, _remote) = repo_with_a_private_commit().await;
+        let root = dir.path();
+        git(root, &["branch", "--unset-upstream"]).await.unwrap();
+        let fix = save(root, "issue", "issue").await;
+        assert_eq!(publish_and_join(root, &fix).await, None);
+        assert_eq!(head_of(root).await.unwrap(), fix);
     }
 
     #[tokio::test]

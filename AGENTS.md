@@ -330,12 +330,17 @@ is invisible until a plan is halfway through a job:
   without it the screen says how to install it. `FACTORY_GH` overrides which
   `gh` runs. A review plan's own commands run with `gh` logged out and
   `git push` refused (see `tools::child_environment`), so no model ever writes
-  to GitHub. The factory writes twice, each only on the user's press: finishing a
+  to GitHub. The factory writes twice on the user's press: finishing a
   plan that *fixes* a review's findings pushes one commit to the pull request's
   branch with plain `git push`, never forced (`worktree::push_fix`); and
   "File comments" → "Post" files the comments he ticked and edited as one
   review -- a comment, an approval or a request for changes, as he picks --
   through his `gh` (`github::post_review`).
+  It also writes when a GitHub issue's fix ships: that one commit is pushed to
+  `origin`'s default branch, never forced, or put in a pull request if that is
+  refused, and the issue is told (`ship::publish_issue_fix`). Other unpushed
+  commits stay local, so what is pushed may be a copy, which is then merged
+  back so that local main does not diverge (`worktree::join_published`).
   A security advisory's fix is never pushed: `WorkItem::advisory` lands it
   locally only, so a private flaw is not revealed before he publishes it.
 - **Git for Windows, and Rust on Windows**, but only for a registered Windows

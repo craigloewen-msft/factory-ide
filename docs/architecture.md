@@ -115,7 +115,9 @@ crates/
                     repro's red run and its red → green check
       ship.rs       Landing an item: squash onto the base, re-run checks on
                     that commit, then fast-forward. One ship per project,
-                    through the project's merge-queue lease
+                    through the project's merge-queue lease. An issue's fix
+                    is then pushed to origin alone; if that made a copy of
+                    it, the copy is merged back into the local branch
       dependencies.rs  Orders waiting for other work to finish: ends each wait
                     when the rules in factory_core::dependency say so
       leases.rs     The live LeaseBook: waiting for ports (also tried on the
