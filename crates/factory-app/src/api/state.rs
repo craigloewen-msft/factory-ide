@@ -86,16 +86,6 @@ pub fn workspace_dir(id: &PlanId) -> Option<std::path::PathBuf> {
     Some(grounded(&kingdom.root, &plan.workspace).path.into())
 }
 
-/// The whole kingdom as the server currently has it.
-///
-/// The counterpart to [`snapshot`], and there for the same reason: the map's
-/// route is a plain Axum handler already inside the server, so it needs the
-/// state without going out through a `#[server]` function.
-#[cfg(feature = "ssr")]
-pub fn kingdom_snapshot() -> Option<Kingdom> {
-    lock().ok().map(|kingdom| kingdom.clone())
-}
-
 /// Where a plan's *project* lives, as opposed to where the plan works.
 ///
 /// The distinction is the whole point. A plan works in its own worktree under
@@ -188,24 +178,27 @@ pub(crate) fn remember(root: &std::path::Path, plan: &mut Plan) {
     }
 }
 
-/// [`to_browser_in`] for a caller that has an entire [`Kingdom`], not one
-/// plan -- `get_kingdom`, `open_kingdom`, `enter_proving_grounds`. Fits every
-/// plan's runtime facts the same way, resolving each plan's city through the
-/// kingdom it was already given rather than re-locking, so it is safe to call
-/// whether or not the caller holds the global guard.
+/// The whole kingdom on its way to a browser: every plan listed without its
+/// log ([`Kingdom::listing`]), with the same runtime facts [`to_browser_in`]
+/// attaches. A log is sent only for what the user opens, by the plan's watch
+/// socket or by `order_runs`.
 ///
-/// Without this, a whole-kingdom reply overwrote a plan's ports and shared
-/// services with nothing the moment it crossed: the browser's own refetches
-/// after `speak`, `finish`, `send_review` and `draft` were exactly how the
-/// ports badge went blank the instant a turn ended, because each of those
-/// asks for the whole kingdom again right after the good, ports-carrying copy
-/// the watch socket had just pushed.
+/// Resolves each plan's city through the kingdom it was given rather than
+/// re-locking, so it is safe to call whether or not the caller holds the
+/// global guard. The facts are attached because a list without them would
+/// blank the ports and shared services of a plan already on screen.
 #[cfg(feature = "ssr")]
 pub(super) fn kingdom_to_browser(kingdom: &Kingdom) -> Kingdom {
-    let mut wire = kingdom.for_wire();
-    for plan in wire.plans.iter_mut() {
-        let city_root = city_root_in(kingdom, &plan.id);
-        *plan = crate::events::on_the_wire(plan, city_root.as_deref());
-    }
-    wire
+    let mut listing = kingdom.listing();
+    listing.plans = listing
+        .plans
+        .into_iter()
+        .map(|plan| {
+            let city_root = kingdom
+                .city(&plan.city)
+                .map(|city| city.checkout(&kingdom.root));
+            crate::events::listed_on_the_wire(plan, city_root.as_deref())
+        })
+        .collect();
+    listing
 }

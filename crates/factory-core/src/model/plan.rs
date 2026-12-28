@@ -37,6 +37,11 @@ pub struct Plan {
     pub effort: Option<ModelEffort>,
     /// The chat log so far: what was said, and what happened, in order.
     pub transcript: Vec<Entry>,
+    /// True on a copy whose log was left out, so a missing log is never taken
+    /// for an empty one. See [`Plan::listed`]. Never true of the server's own
+    /// plans, and so never written to a record.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub log_omitted: bool,
     pub status: PlanStatus,
     /// How it ended, and what it left behind. `None` while the plan is still in
     /// play; always present once the status is settled.
@@ -552,6 +557,7 @@ impl Plan {
             title,
             summary: String::new(),
             transcript: vec![Entry::Message(Message::new(Speaker::User, prompt.clone()))],
+            log_omitted: false,
             prompt,
             model: choice.model.clone(),
             effort: choice.effort,
@@ -726,6 +732,7 @@ impl Plan {
             title: title_from_prompt(&task),
             summary: String::new(),
             transcript: vec![Entry::Message(Message::new(Speaker::User, task.clone()))],
+            log_omitted: false,
             prompt: task,
             model: parent.model.clone(),
             effort: parent.effort,
@@ -1364,6 +1371,55 @@ impl Plan {
             }
         }
         plan
+    }
+
+    /// This plan without its log, for a list of many plans.
+    ///
+    /// Calls still in flight are kept: a card says how long one has been
+    /// running, and an unanswered question is one. The log is never cloned,
+    /// because this runs over every plan while the server's lock is held.
+    pub fn listed(&self) -> Self {
+        Self {
+            id: self.id.clone(),
+            city: self.city.clone(),
+            title: self.title.clone(),
+            slug: self.slug.clone(),
+            summary: self.summary.clone(),
+            prompt: self.prompt.clone(),
+            model: self.model.clone(),
+            effort: self.effort,
+            transcript: self
+                .transcript
+                .iter()
+                .filter_map(|e| match e {
+                    Entry::Tool(t) if t.in_flight() => Some(Entry::Tool(ToolCall {
+                        reasoning: None,
+                        ..t.clone()
+                    })),
+                    _ => None,
+                })
+                .collect(),
+            log_omitted: true,
+            status: self.status,
+            outcome: self.outcome.clone(),
+            workspace: self.workspace.clone(),
+            isolation: self.isolation,
+            mounts: self.mounts.clone(),
+            ports: self.ports.clone(),
+            shared_services: self.shared_services.clone(),
+            working_on: self.working_on.clone(),
+            queued: self.queued.clone(),
+            spawned_by: self.spawned_by.clone(),
+            managed_by: self.managed_by.clone(),
+            discusses: self.discusses.clone(),
+            permissions: self.permissions,
+            proposal: self.proposal.clone(),
+            context: self.context,
+            review_notes: self.review_notes.clone(),
+            pr_review: self.pr_review.clone(),
+            pr_discussion: self.pr_discussion.clone(),
+            pr_discussion_new: self.pr_discussion_new.clone(),
+        }
     }
 
     /// Records a tool call as begun, before it has run.
@@ -2667,5 +2723,158 @@ mod browser_test_tests {
         call(&mut parent, "r2", "report_stage");
         kingdom.plans = vec![parent, old, new];
         assert_eq!(kingdom.latest_browser_shots(&id, true), vec!["new.png"]);
+    }
+}
+
+/// What a page opens with: every plan, and none of their logs.
+#[cfg(test)]
+mod listing_tests {
+    use super::*;
+
+    fn a_plan(id: &str) -> Plan {
+        Plan::opened(
+            PlanId::new(id),
+            CityId::new("c1"),
+            "Tidy up",
+            &ModelChoice::new("mock", None),
+            Workspace::in_place("/dev/testburg"),
+            Isolation::Shared,
+        )
+    }
+
+    fn a_kingdom(plans: Vec<Plan>) -> Kingdom {
+        Kingdom {
+            root: "/dev".into(),
+            plans,
+            ..Kingdom::unopened()
+        }
+    }
+
+    #[test]
+    fn a_listing_is_the_same_size_however_long_the_logs_are() {
+        let short = a_kingdom(vec![a_plan("p")]);
+        let mut long = short.clone();
+        for _ in 0..100 {
+            long.plans[0].say(Speaker::Assistant, "x".repeat(10_000));
+        }
+        assert_eq!(short.listing(), long.listing());
+        assert!(serde_json::to_string(&long.listing()).unwrap().len() < 5_000);
+    }
+
+    #[test]
+    fn a_listed_plan_keeps_its_open_calls_and_says_its_log_is_missing() {
+        let mut plan = a_plan("p");
+        for id in ["done", "open"] {
+            plan.begin_tool_call(ToolCall::started(id, "bash", serde_json::json!({})));
+        }
+        plan.settle_tool_call("done", ToolOutcome::done("ok"));
+        plan.begin_tool_call(ToolCall::started(
+            "asked",
+            ASK_USER_QUESTION,
+            serde_json::json!({}),
+        ));
+
+        let sent = serde_json::to_string(&plan.listed()).unwrap();
+        let listed: Plan = serde_json::from_str(&sent).unwrap();
+        let calls: Vec<_> = listed
+            .transcript
+            .iter()
+            .map(|e| match e {
+                Entry::Tool(t) => t.id.as_str(),
+                _ => "not a call",
+            })
+            .collect();
+        assert_eq!(calls, ["open", "asked"]);
+        assert!(listed.log_omitted);
+        assert_eq!(listed.wants_attention(), Some(Attention::Question));
+        assert!(
+            !serde_json::to_string(&plan)
+                .unwrap()
+                .contains("log_omitted"),
+            "a record never carries the mark"
+        );
+    }
+
+    #[test]
+    fn a_refresh_keeps_the_logs_already_here_and_takes_everything_else() {
+        let mut server = a_kingdom(vec![a_plan("read"), a_plan("unread")]);
+        let mut browser = server.listing();
+        browser.insert(server.plans[0].clone());
+
+        server.plans[0].title = "Renamed".into();
+        server.plans.push(a_plan("new"));
+        browser.refresh(server.listing());
+
+        let read = browser.plan(&PlanId::new("read")).unwrap();
+        assert_eq!(read.title, "Renamed");
+        assert_eq!(read.transcript, server.plans[0].transcript);
+        assert!(!read.log_omitted);
+        assert!(browser.plan(&PlanId::new("unread")).unwrap().log_omitted);
+        assert!(browser.plan(&PlanId::new("new")).is_some());
+
+        server.root = "/other".into();
+        browser.refresh(server.listing());
+        assert!(
+            browser.plans.iter().all(|p| p.log_omitted),
+            "another folder's plan was given this one's log"
+        );
+    }
+
+    #[test]
+    fn logs_that_arrive_late_do_not_undo_newer_ones() {
+        let mut old = a_plan("p");
+        old.say(Speaker::Assistant, "first");
+        for e in &mut old.transcript {
+            if let Entry::Message(m) = e {
+                m.at = Some(Timestamp(1));
+            }
+        }
+        let mut new = old.clone();
+        new.say(Speaker::Assistant, "second");
+
+        let mut browser = a_kingdom(vec![old.clone()]).listing();
+        browser.plans[0].status = PlanStatus::AwaitingReview;
+        browser.fill_logs(vec![old.clone()]);
+        assert_eq!(browser.plans[0].transcript, old.transcript);
+        assert!(!browser.plans[0].log_omitted);
+        assert_eq!(browser.plans[0].status, PlanStatus::AwaitingReview);
+
+        browser.fill_logs(vec![new.clone()]);
+        assert_eq!(browser.plans[0].transcript, new.transcript);
+        browser.fill_logs(vec![old]);
+        assert_eq!(browser.plans[0].transcript, new.transcript);
+    }
+
+    #[test]
+    fn an_orders_runs_are_its_own_and_their_subagents() {
+        let order = crate::work::WorkItemId::new("WO-1");
+        let mut first = a_plan("first");
+        first.managed_by = Some(order.clone());
+        let mut second = a_plan("second");
+        second.managed_by = Some(order.clone());
+        let mut elsewhere = a_plan("elsewhere");
+        elsewhere.managed_by = Some(crate::work::WorkItemId::new("WO-2"));
+        let helper = Plan::spawned(PlanId::new("helper"), &second, "c", "look");
+        let under = Plan::spawned(PlanId::new("under"), &helper, "c", "look closer");
+        let other = Plan::spawned(PlanId::new("other"), &elsewhere, "c", "look");
+        let kingdom = a_kingdom(vec![
+            first,
+            second,
+            elsewhere,
+            helper,
+            under,
+            other,
+            a_plan("alone"),
+        ]);
+        let runs: Vec<_> = kingdom.runs_of(&order).map(|p| p.id.to_string()).collect();
+        assert_eq!(runs, ["first", "second", "helper", "under"]);
+        for p in &kingdom.plans {
+            assert_eq!(
+                kingdom.managing_item(&p.id).as_ref() == Some(&order),
+                runs.contains(&p.id.to_string()),
+                "{} disagrees with managing_item",
+                p.id
+            );
+        }
     }
 }

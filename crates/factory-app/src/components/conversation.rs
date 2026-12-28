@@ -7,9 +7,8 @@
 
 use crate::api::{
     annotate_file, annotate_proposal, approve_plan, delete_entry, draft_plan, end_terminal,
-    finish_plan, get_kingdom, plan_briefing, post_review_comments, refresh_discussion, say,
-    send_file_notes, send_notes, set_aside_plan, stop_plan, unqueue, withdraw_file_note,
-    withdraw_note,
+    finish_plan, plan_briefing, post_review_comments, refresh_discussion, say, send_file_notes,
+    send_notes, set_aside_plan, stop_plan, unqueue, withdraw_file_note, withdraw_note,
 };
 use crate::app::KingdomState;
 use crate::components::prompt_bar::autogrow;
@@ -160,6 +159,23 @@ fn browsing(transcript: &[Entry]) -> Option<ToolCall> {
     latest
 }
 
+/// Whether nobody has started this plan's agent yet.
+///
+/// Never of a plan whose log has not arrived: a missing log has no word from
+/// the agent in it either, and taking that for a new plan would start a second
+/// agent on finished work.
+///
+/// `model_has_moved` reads only the plan's own side of any history it
+/// inherited: a fix opens carrying its review's deeds, and counting those would
+/// mean its first turn never began.
+fn unstarted(plan: &Plan) -> bool {
+    !plan.log_omitted
+        && plan.status == PlanStatus::Drafting
+        && !plan.is_busy()
+        && !plan.is_subagent()
+        && !plan.model_has_moved()
+}
+
 /// Where a plan's conversation should open: a plan that is a work item's run
 /// opens on that item's page, the one place a work item is shown.
 pub(crate) fn item_page_for(plan: &Plan) -> Option<String> {
@@ -289,9 +305,7 @@ pub fn ConversationOf(plan_id: Memo<Option<PlanId>>) -> impl IntoView {
             }
             // Refetch rather than patching the local copy: drafting also moved
             // the plan's status and busy mark, which the rail and map render.
-            if let Ok(k) = get_kingdom().await {
-                state.kingdom.set(k);
-            }
+            state.reload().await;
         }
     });
 
@@ -317,15 +331,7 @@ pub fn ConversationOf(plan_id: Memo<Option<PlanId>>) -> impl IntoView {
     // refuses this too -- this is the half that avoids the pointless request.
     Effect::new(move |_| {
         let Some(p) = plan.get() else { return };
-        //
-        // `model_has_moved` reads only the plan's own side of any history it
-        // inherited: a fix opens carrying its review's deeds, and counting
-        // those would mean its first turn never began.
-        let unstarted = p.status == PlanStatus::Drafting
-            && !p.is_busy()
-            && !p.is_subagent()
-            && !p.model_has_moved();
-        if unstarted && !draft.pending().get_untracked() {
+        if unstarted(&p) && !draft.pending().get_untracked() {
             draft.dispatch(p.id.clone());
         }
     });
@@ -358,9 +364,7 @@ pub fn ConversationOf(plan_id: Memo<Option<PlanId>>) -> impl IntoView {
         leptos::task::spawn_local(async move {
             match say(id.to_string(), text).await {
                 Ok(_) => {
-                    if let Ok(k) = get_kingdom().await {
-                        state.kingdom.set(k);
-                    }
+                    state.reload().await;
                     draft.dispatch(id);
                 }
                 Err(e) => state.error.set(Some(e.to_string())),
@@ -386,9 +390,7 @@ pub fn ConversationOf(plan_id: Memo<Option<PlanId>>) -> impl IntoView {
                 Ok(_) => state.error.set(None),
                 Err(e) => state.error.set(Some(e.to_string())),
             }
-            if let Ok(k) = get_kingdom().await {
-                state.kingdom.set(k);
-            }
+            state.reload().await;
         }
     });
 
@@ -759,9 +761,7 @@ fn ConversationBody(
             match approve_plan(plan_id.to_string()).await {
                 Ok(_) => {
                     state.error.set(None);
-                    if let Ok(k) = get_kingdom().await {
-                        state.kingdom.set(k);
-                    }
+                    state.reload().await;
                     // Straight on to the work. The agent has hands now.
                     on_draft.run(plan_id);
                 }
@@ -838,9 +838,7 @@ fn ConversationBody(
             match send_notes(plan_id.to_string()).await {
                 Ok(_) => {
                     state.error.set(None);
-                    if let Ok(k) = get_kingdom().await {
-                        state.kingdom.set(k);
-                    }
+                    state.reload().await;
                     on_draft.run(plan_id);
                 }
                 Err(e) => state.error.set(Some(e.to_string())),
@@ -1049,9 +1047,7 @@ fn ConversationBody(
             match send_file_notes(plan_id.to_string()).await {
                 Ok(_) => {
                     state.error.set(None);
-                    if let Ok(k) = get_kingdom().await {
-                        state.kingdom.set(k);
-                    }
+                    state.reload().await;
                     on_draft.run(plan_id);
                 }
                 Err(e) => state.error.set(Some(e.to_string())),
@@ -1929,9 +1925,16 @@ fn Transcript(live: Memo<Option<Plan>>, follow: Follow) -> impl IntoView {
         shown.set(CONVERSATION_WINDOW);
     });
 
+    // A page opens with plans but not their logs; this one's is on its way over
+    // the plan's socket. The calls a listed plan does carry are not drawn:
+    // their positions are not the log's, and `delete_at` goes by position.
+    let reading = Memo::new(move |_| live.with(|p| p.as_ref().is_some_and(|p| p.log_omitted)));
     let total = Memo::new(move |_| {
-        live.with(|p| p.as_ref().map(|p| p.transcript.len()))
-            .unwrap_or(0)
+        live.with(|p| {
+            p.as_ref()
+                .filter(|p| !p.log_omitted)
+                .map_or(0, |p| p.transcript.len())
+        })
     });
     let hidden = Memo::new(move |_| window_start(total.get(), shown.get()));
 
@@ -1980,6 +1983,10 @@ fn Transcript(live: Memo<Option<Plan>>, follow: Follow) -> impl IntoView {
     });
 
     view! {
+        <Show when=move || reading.get()>
+            <p class="reading-log">"Reading the log\u{2026}"</p>
+        </Show>
+
         // The way further back. Deliberately a button and not an automatic load
         // on reaching the top: an automatic one fights his scroll and makes the
         // beginning of a long conversation unreachable.
@@ -2019,6 +2026,7 @@ fn Transcript(live: Memo<Option<Plan>>, follow: Follow) -> impl IntoView {
                 let start = hidden.get();
                 live.with(|p| {
                     p.as_ref()
+                        .filter(|p| !p.log_omitted)
                         .map(|p| {
                             p.transcript
                                 .iter()
@@ -3749,6 +3757,19 @@ mod tests {
                 "a subagent is never prodded from here: {status:?}"
             );
         }
+    }
+
+    /// A page opens without the logs, and a log that is missing must not read
+    /// as an agent that never started: that would start a second one.
+    #[test]
+    fn a_plan_whose_log_is_missing_is_never_started() {
+        let mut plan = a_plan("plan-new");
+        assert!(unstarted(&plan));
+        assert!(!unstarted(&plan.listed()));
+
+        plan.transcript.push(call("bash", true));
+        assert!(!unstarted(&plan));
+        assert!(!unstarted(&plan.listed()));
     }
 
     /// The catch-up offer stands only while the refusal is still the last word.

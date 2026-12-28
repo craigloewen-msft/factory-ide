@@ -53,6 +53,25 @@ pub async fn get_item(id: String) -> Result<WorkItem, ServerFnError> {
         .ok_or_else(|| fail("That work order is not in this factory."))
 }
 
+/// The logs of the runs that worked on `item`, and of the subagents under them.
+/// A page opens without them, so the order's own page asks here. `only` narrows
+/// it to the runs named.
+#[server(name = OrderRuns, prefix = "/api", input = server_fn::codec::Json)]
+pub async fn order_runs(
+    item: String,
+    only: Option<Vec<factory_core::PlanId>>,
+) -> Result<Vec<factory_core::Plan>, ServerFnError> {
+    let item = factory_core::WorkItemId::new(item);
+    let k = crate::api::lock()?;
+    Ok(k.runs_of(&item)
+        .filter(|p| only.as_ref().is_none_or(|ids| ids.contains(&p.id)))
+        .map(|p| {
+            let city_root = crate::api::city_root_in(&k, &p.id);
+            crate::events::on_the_wire(p, city_root.as_deref())
+        })
+        .collect())
+}
+
 /// The lines work can run on: the user's, then the built-ins. The same for
 /// every project; `project` is only checked to exist.
 /// A line that would not parse is left out here and named in the server log.
@@ -1175,5 +1194,56 @@ pub async fn tool_output(
                 quiet_ms: None,
             }))
         }
+    }
+}
+
+#[cfg(all(test, feature = "ssr"))]
+mod tests {
+    use super::*;
+    use factory_core::{CityId, Isolation, ModelChoice, Plan, PlanId, Speaker, Workspace};
+
+    #[tokio::test]
+    async fn an_orders_logs_are_sent_whole_and_only_its_own() {
+        let _gate = crate::api::tests::GLOBAL_KINGDOM.lock().await;
+        let a_run = |id: &str, order: &str| {
+            let mut run = Plan::opened(
+                PlanId::new(id),
+                CityId::new("c1"),
+                "do it",
+                &ModelChoice::new("mock", None),
+                Workspace::in_place("/dev/testburg"),
+                Isolation::Shared,
+            );
+            run.managed_by = Some(factory_core::WorkItemId::new(order));
+            run.say(Speaker::Assistant, "done");
+            run
+        };
+        let mine = a_run("runs-mine", "WO-9001");
+        let helper = Plan::spawned(PlanId::new("runs-helper"), &mine, "c", "look");
+        let other = a_run("runs-other", "WO-9002");
+        {
+            let mut k = crate::api::lock().unwrap();
+            for p in [&mine, &helper, &other] {
+                k.insert(p.clone());
+            }
+        }
+
+        let all = order_runs("WO-9001".into(), None).await.unwrap();
+        let one = order_runs(
+            "WO-9001".into(),
+            Some(vec![helper.id.clone(), other.id.clone()]),
+        )
+        .await
+        .unwrap();
+        crate::api::lock()
+            .unwrap()
+            .plans
+            .retain(|p| !p.id.as_str().starts_with("runs-"));
+
+        let ids = |runs: &[Plan]| runs.iter().map(|p| p.id.clone()).collect::<Vec<_>>();
+        assert_eq!(ids(&all), [mine.id.clone(), helper.id.clone()]);
+        assert_eq!(all[0].transcript, mine.transcript);
+        assert!(all.iter().all(|p| !p.log_omitted));
+        assert_eq!(ids(&one), [helper.id]);
     }
 }

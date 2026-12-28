@@ -126,7 +126,10 @@ async fn watch_kingdom(mut socket: WebSocket) {
     // What makes reconnection free here too: the rail is handed every plan's
     // state as its first message and is immediately correct, with nothing to
     // replay.
-    let opening: Vec<factory_core::PlanPulse> = crate::api::kingdom_snapshot()
+    //
+    // Built under the lock rather than from a copy of the kingdom, which would
+    // copy every plan's whole log for each tab that connects.
+    let opening: Vec<factory_core::PlanPulse> = crate::api::lock()
         .map(|kingdom| {
             kingdom
                 .plans

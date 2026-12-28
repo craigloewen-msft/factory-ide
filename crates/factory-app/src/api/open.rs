@@ -2,14 +2,13 @@
 
 use super::*;
 
-/// Returns the currently open kingdom, or an empty one if none is open.
+/// The open kingdom as a list, or an empty one if none is open: every plan,
+/// without its log.
 ///
-/// [`kingdom_to_browser`], because this is the app's opening fetch and the
-/// largest single transfer it makes: every plan at once, where a push carries
-/// one. Stripping the model's opaque thinking here is what takes a real
-/// kingdom's page from 13.9 MB down. Server state is untouched.
-#[server(GetKingdom, "/api")]
-pub async fn get_kingdom() -> Result<Kingdom, ServerFnError> {
+/// This is what every page opens with, so it must not grow with the work
+/// already done. The logs were once in it, and a page came to 255 MB.
+#[server(ListKingdom, "/api")]
+pub async fn list_kingdom() -> Result<Kingdom, ServerFnError> {
     let kingdom = lock()?;
     Ok(kingdom_to_browser(&kingdom))
 }
@@ -30,8 +29,8 @@ pub async fn open_kingdom(path: String) -> Result<Kingdom, ServerFnError> {
 
     enforce_sandbox(&root)?;
     // `kingdom_to_browser` on the way out only. `assemble` has already stored
-    // the whole kingdom, opaque thinking and all; what is narrowed and fitted
-    // is the copy this browser is handed.
+    // the whole kingdom, logs and all; what is narrowed is the copy this
+    // browser is handed.
     assemble(&root, None).map(|k| kingdom_to_browser(&k))
 }
 
@@ -45,7 +44,7 @@ pub async fn open_kingdom(path: String) -> Result<Kingdom, ServerFnError> {
 pub async fn enter_proving_grounds(fixture: Option<String>) -> Result<Kingdom, ServerFnError> {
     let name = fixture.unwrap_or_else(|| factory_core::mockdata::DEFAULT_FIXTURE.to_string());
     // `kingdom_to_browser` here and not inside `open_fixture`, which the boot
-    // path also calls with no browser in sight. See `get_kingdom`.
+    // path also calls with no browser in sight. See `list_kingdom`.
     open_fixture(&name)
         .map(|k| kingdom_to_browser(&k))
         .map_err(ServerFnError::new)

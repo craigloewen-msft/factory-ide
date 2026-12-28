@@ -227,6 +227,13 @@
 // it exactly where he stops.
 //
 // Quiet, like `.chat-note`: nobody said this, it is the log describing itself.
+.reading-log {
+  margin: 0;
+  padding: 12px 0;
+  color: var(--ink-quiet, rgba(255, 255, 255, 0.55));
+  text-align: center;
+}
+
 .convo-earlier {
   display: flex;
   justify-content: center;

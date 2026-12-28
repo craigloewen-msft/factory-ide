@@ -218,8 +218,16 @@ pub(crate) fn fitted(
     ports: Vec<factory_core::PortForward>,
     services: Vec<factory_core::SharedService>,
 ) -> Plan {
-    let mut wire = plan.for_wire();
-    if plan.isolation.is_isolated() {
+    attach(plan.for_wire(), ports, services)
+}
+
+/// Puts the given runtime facts on a copy already bound for a browser.
+fn attach(
+    mut wire: Plan,
+    ports: Vec<factory_core::PortForward>,
+    services: Vec<factory_core::SharedService>,
+) -> Plan {
+    if wire.isolation.is_isolated() {
         wire.ports = ports;
     }
     // Unconditional, unlike ports: a shared service is used by every plan in
@@ -234,6 +242,23 @@ pub(crate) fn fitted(
 ///
 /// The city is given rather than looked up: see [`publish_within`].
 pub(crate) fn on_the_wire(plan: &Plan, city_root: Option<&std::path::Path>) -> Plan {
+    let (ports, services) = runtime_facts(plan, city_root);
+    fitted(plan, ports, services)
+}
+
+/// [`on_the_wire`] without the log, for a list of many plans.
+pub(crate) fn listed_on_the_wire(plan: Plan, city_root: Option<&std::path::Path>) -> Plan {
+    let (ports, services) = runtime_facts(&plan, city_root);
+    attach(plan, ports, services)
+}
+
+fn runtime_facts(
+    plan: &Plan,
+    city_root: Option<&std::path::Path>,
+) -> (
+    Vec<factory_core::PortForward>,
+    Vec<factory_core::SharedService>,
+) {
     let ports = if plan.isolation.is_isolated() {
         crate::namespaces::net::forwards_of(&plan.id)
             .into_iter()
@@ -278,7 +303,7 @@ pub(crate) fn on_the_wire(plan: &Plan, city_root: Option<&std::path::Path>) -> P
                 .collect()
         })
         .unwrap_or_default();
-    fitted(plan, ports, services)
+    (ports, services)
 }
 
 /// Subscribe and take a consistent snapshot of the plans this channel carries.

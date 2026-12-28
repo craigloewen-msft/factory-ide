@@ -257,17 +257,88 @@ impl Kingdom {
         }
     }
 
-    /// This kingdom as a browser should receive it.
+    /// This kingdom as a list: every plan without its log ([`Plan::listed`]),
+    /// and no items or requests, which the browser asks for separately.
     ///
-    /// [`Plan::for_wire`] applied to every plan, and the reason to have it here
-    /// as well is that the opening fetch is the *largest* single transfer in
-    /// the app: it carries every plan at once, where a push carries one. On a
-    /// real kingdom that was a 13.9 MB page.
-    pub fn for_wire(&self) -> Self {
+    /// What a page opens with. The logs are nearly all of a kingdom's size and
+    /// grow with every plan, so they are sent only for what the user opens.
+    pub fn listing(&self) -> Self {
         Self {
-            plans: self.plans.iter().map(Plan::for_wire).collect(),
-            ..self.clone()
+            name: self.name.clone(),
+            root: self.root.clone(),
+            cities: self.cities.clone(),
+            windows_projects: self.windows_projects.clone(),
+            plans: self.plans.iter().map(Plan::listed).collect(),
+            sandbox: self.sandbox,
+            items: Vec::new(),
+            requests: Vec::new(),
         }
+    }
+
+    /// Takes a newer [`listing`](Self::listing), keeping the logs already
+    /// here, so an open conversation does not go blank.
+    ///
+    /// Only within one folder: another folder's plans can have the same ids.
+    pub fn refresh(&mut self, listing: Self) {
+        let held = std::mem::replace(self, listing);
+        if held.root != self.root {
+            return;
+        }
+        let mut logs: std::collections::HashMap<PlanId, Vec<Entry>> = held
+            .plans
+            .into_iter()
+            .filter(|p| !p.log_omitted)
+            .map(|p| (p.id, p.transcript))
+            .collect();
+        for plan in self.plans.iter_mut().filter(|p| p.log_omitted) {
+            if let Some(log) = logs.remove(&plan.id) {
+                plan.transcript = log;
+                plan.log_omitted = false;
+            }
+        }
+    }
+
+    /// Takes the logs of `plans`, and nothing else about a plan already here.
+    ///
+    /// A log that is here is replaced only by a newer one: the plan's own
+    /// socket may have brought a later copy while these were on their way.
+    pub fn fill_logs(&mut self, plans: Vec<Plan>) {
+        for plan in plans {
+            match self.plans.iter_mut().find(|p| p.id == plan.id) {
+                Some(held) => {
+                    if held.log_omitted || plan.last_activity() > held.last_activity() {
+                        held.transcript = plan.transcript;
+                        held.log_omitted = plan.log_omitted;
+                    }
+                }
+                None => self.plans.push(plan),
+            }
+        }
+    }
+
+    /// Every plan that worked on `item`: its runs, and the subagents under them.
+    pub fn runs_of<'a>(
+        &'a self,
+        item: &'a crate::work::WorkItemId,
+    ) -> impl Iterator<Item = &'a Plan> + 'a {
+        // Indexed once: `managing_item` looks each parent up by scanning, which
+        // over every plan is the square of how many there are.
+        let by_id: std::collections::HashMap<&PlanId, &Plan> =
+            self.plans.iter().map(|p| (&p.id, p)).collect();
+        self.plans.iter().filter(move |p| {
+            let mut plan = *p;
+            for _ in 0..16 {
+                if let Some(managed_by) = &plan.managed_by {
+                    return managed_by == item;
+                }
+                let sent_by = plan.spawned_by.as_ref();
+                match sent_by.and_then(|s| by_id.get(&s.parent)) {
+                    Some(parent) => plan = parent,
+                    None => return false,
+                }
+            }
+            false
+        })
     }
 
     pub fn plan(&self, id: &PlanId) -> Option<&Plan> {

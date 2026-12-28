@@ -485,14 +485,24 @@ fn BrowserTests(plan: factory_core::PlanId) -> impl IntoView {
     let state = expect_context::<crate::app::KingdomState>();
     let parent = plan.clone();
     let runs = Memo::new(move |_| state.kingdom.with(|k| k.browser_tests_of(&parent)));
+    let parent = plan.clone();
+    let reading = Memo::new(move |_| {
+        state
+            .kingdom
+            .with(|k| k.plan(&parent).is_some_and(|p| p.log_omitted))
+    });
     view! {
         <div class="report-browser">
             <p class="report-browser-head">"Tested in the browser"</p>
             <Show
                 when=move || !runs.get().is_empty()
-                fallback=|| view! {
+                fallback=move || view! {
                     <p class="report-browser-none">
-                        "The agent did not test this in the browser."
+                        {move || if reading.get() {
+                            "Reading the log\u{2026}"
+                        } else {
+                            "The agent did not test this in the browser."
+                        }}
                     </p>
                 }
             >

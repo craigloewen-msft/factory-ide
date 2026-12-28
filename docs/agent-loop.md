@@ -264,6 +264,14 @@ because the transcript would answer it only for the *one* plan whose conversatio
 open; every other row would report the age of the opening fetch forever, which
 looks right and is wrong.
 
+**A page opens with a list, not the logs.** `list_kingdom` sends every plan
+through `Plan::listed`: everything but the log, plus the calls still in flight,
+marked `log_omitted` so a missing log is never read as an empty one. The logs
+are nearly all of a kingdom's size and grow with every plan, so each is sent
+only for what the user opens: a conversation gets its own over the plan's
+socket, and an order's page asks `order_runs` for those of its runs. A later
+list keeps the logs the browser already holds (`Kingdom::refresh`).
+
 **The user can speak over a running turn, and can stop one.** The composer is
 never disabled. Words sent mid-turn are queued on the plan (`Plan::queued`, kept
 out of the transcript and so out of `Plan::turns`) and heard by

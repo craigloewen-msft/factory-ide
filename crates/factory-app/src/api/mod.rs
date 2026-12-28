@@ -261,7 +261,7 @@ pub(crate) mod tests {
     }
 
     /// `kingdom_to_browser` fits every plan while already holding the guard
-    /// its own caller (`get_kingdom`) took -- it must resolve each plan's city
+    /// its own caller (`list_kingdom`) took -- it must resolve each plan's city
     /// through the kingdom it was handed, not by taking the lock a second
     /// time. A caller that got this wrong would deadlock the server while
     /// still holding the lock, exactly as `events::publishing_while_the_

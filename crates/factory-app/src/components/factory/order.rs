@@ -349,6 +349,39 @@ fn ActivityLog(item: Memo<Option<WorkItem>>, id: String) -> impl IntoView {
             busy.try_set(false);
         });
     });
+    // The page opens without the runs' logs. All of them are asked for once,
+    // since one read on an earlier visit may have grown, and after that only a
+    // run that is new to this page. Each beat asks again for what is missing,
+    // which is also what retries a request that failed.
+    let missing = Memo::new(move |_| {
+        let id = WorkItemId::new(id.get_value());
+        state.kingdom.with(|k| {
+            k.runs_of(&id)
+                .filter(|p| p.log_omitted)
+                .map(|p| p.id.clone())
+                .collect::<Vec<_>>()
+        })
+    });
+    let asked = RwSignal::new(false);
+    let reading = RwSignal::new(false);
+    Effect::new(move |_| {
+        let _ = poll.get();
+        let only = missing.get();
+        let first = !asked.get_untracked();
+        if reading.get_untracked() || (only.is_empty() && !first) {
+            return;
+        }
+        reading.set(true);
+        leptos::task::spawn_local(async move {
+            let Some(id) = id.try_get_value() else { return };
+            let only = (!first).then_some(only);
+            if let Ok(runs) = crate::factory_api::order_runs(id, only).await {
+                state.kingdom.update(|k| k.fill_logs(runs));
+                asked.try_set(true);
+            }
+            reading.try_set(false);
+        });
+    });
     let current = move || {
         item.with(|i| {
             let i = i.as_ref()?;
@@ -366,9 +399,7 @@ fn ActivityLog(item: Memo<Option<WorkItem>>, id: String) -> impl IntoView {
             };
             state.kingdom.with(|k| {
                 let runs: Vec<_> = k
-                    .plans
-                    .iter()
-                    .filter(|p| k.managing_item(&p.id).as_ref() == Some(&i.id))
+                    .runs_of(&i.id)
                     .map(|p| {
                         (
                             p,
@@ -410,7 +441,9 @@ fn ActivityLog(item: Memo<Option<WorkItem>>, id: String) -> impl IntoView {
                     <CommandOutput id=id source=c.source started=Some(c.started) poll=poll now=now/>
                 </div>
             })}
-            <div class="faint activity-count">{move || rows.with(|h| if h.total == 0 {
+            <div class="faint activity-count">{move || rows.with(|h| if missing.with(|m| !m.is_empty()) {
+                "Reading the log\u{2026}".to_string()
+            } else if h.total == 0 {
                 "No activity yet.".to_string()
             } else {
                 format!("Showing {} of {} actions · {} running", h.rows.len(), h.total, h.running)

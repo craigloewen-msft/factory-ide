@@ -1,6 +1,6 @@
 //! The application shell and root component.
 
-use crate::api::{get_kingdom, open_kingdom};
+use crate::api::{list_kingdom, open_kingdom};
 use crate::components::factory::{
     AndonPage, Floor, IntakePage, IntakeSourcesPage, LedgerPage, LinesPage, MetricsPage, OrderPage,
     PlantPage, QcInbox, QueuePage, Shell,
@@ -235,6 +235,14 @@ impl KingdomState {
             outdated: RwSignal::new(false),
             attention: RwSignal::new(std::collections::HashMap::new()),
             last_activity: RwSignal::new(std::collections::HashMap::new()),
+        }
+    }
+
+    /// Asks the server for the kingdom again, keeping the logs this browser
+    /// already has. A failure leaves what is on screen as it was.
+    pub(crate) async fn reload(self) {
+        if let Ok(k) = list_kingdom().await {
+            self.kingdom.update(|held| held.refresh(k));
         }
     }
 
@@ -599,13 +607,18 @@ pub fn App() -> impl IntoView {
 
     // Load any folder the server already has open, so a refresh does not send
     // the user back to the folder picker.
-    let initial = Resource::new(|| (), |_| get_kingdom());
+    let initial = Resource::new(|| (), |_| list_kingdom());
+    // Until it answers, nobody knows whether a folder is open, and the picker
+    // would read as "none is".
+    let answered = RwSignal::new(false);
     Effect::new(move |_| {
-        if let Some(Ok(k)) = initial.get() {
-            if k.is_open() {
-                state.kingdom.set(k);
-            }
+        match initial.get() {
+            Some(Ok(k)) if k.is_open() => state.kingdom.set(k),
+            Some(Ok(_)) => {}
+            Some(Err(e)) => state.error.set(Some(e.to_string())),
+            None => return,
         }
+        answered.set(true);
     });
 
     view! {
@@ -617,7 +630,16 @@ pub fn App() -> impl IntoView {
             // every push, and `is_open` only asks whether the root is a
             // non-empty string.
             when=move || state.kingdom.with(|k| k.is_open())
-            fallback=move || view! { <ChooseKingdom/> }
+            fallback=move || view! {
+                // Asks about the folder again because this can run before the
+                // outer gate does, and would mount the picker for an instant.
+                <Show
+                    when=move || answered.get() && !state.kingdom.with(|k| k.is_open())
+                    fallback=|| view! { <Opening/> }
+                >
+                    <ChooseKingdom/>
+                </Show>
+            }
         >
             // The shell lives on the parent route so it never unmounts: moving
             // between screens is instant and the nav keeps its state.
@@ -656,6 +678,19 @@ fn NoSuchPlace() -> impl IntoView {
         <div class="empty-convo">
             <p>"Nothing on the floor at this address."</p>
             <a class="back-link" href="/floor">"\u{2190} Back to the floor"</a>
+        </div>
+    }
+}
+
+/// Shown until the server has said which folder is open.
+#[component]
+fn Opening() -> impl IntoView {
+    view! {
+        <div class="open-folder">
+            <div class="choose-inner" role="status">
+                <div class="crown-mark">"\u{2699}"</div>
+                <p class="tagline">"Opening the factory\u{2026}"</p>
+            </div>
         </div>
     }
 }
@@ -981,9 +1016,7 @@ impl KingdomWatch {
                 // cannot loop: after it lands, the ids are known.
                 if unknown > 0 {
                     leptos::task::spawn_local(async move {
-                        if let Ok(k) = get_kingdom().await {
-                            state.kingdom.set(k);
-                        }
+                        state.reload().await;
                     });
                 }
             },
