@@ -959,6 +959,17 @@ memory, and refuses without touching the checkout if they collide or if files
 are already unmerged. It reads the checkout again afterwards: an edit saved in
 between still lands, with a warning on the order naming the files and the stash.
 
+**A leftover `index.lock`.** Git killed outright leaves this file in the
+worktree, and every later commit or rebase there is refused. The factory removes
+one only if it is empty and no process has it open (`disk::clear_lock`): git has
+the file open until it has written it, but a `git commit` waiting on a hook has a
+written lock that nothing has open. Landing, pushing a fix and archiving clear an
+abandoned one and wait up to 10 seconds for any other (`worktree::free_index`).
+The engine also looks when an agent's stage ends and when Ship starts, and notes
+what it found on the order. The user's own checkout is never touched. Git run by
+the factory and by agents has `GIT_OPTIONAL_LOCKS=0`, so a killed `git status`
+leaves no lock; `git diff` ignores that setting.
+
 **Rust build output stays in the project.** Each plan builds in a target
 directory of its own, `<city>/target/plans/<id>`, which goes when the plan ends.
 When a plan *lands*, the third-party crates it compiled move to

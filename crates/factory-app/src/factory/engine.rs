@@ -547,6 +547,10 @@ async fn perform(id: &WorkItemId, effect: Effect, resumed: bool) -> Option<Event
     match effect {
         Effect::StartRun { stage, attempt } => {
             if resumed {
+                // Its turn may still be going, and this is asked every tick.
+                if !item.run.as_ref().is_some_and(crate::turns::is_running) {
+                    clear_leftover_lock(&item).await;
+                }
                 if let Some(event) = reported(&item, stage, attempt) {
                     return past_the_guards(&item, event).await;
                 }
@@ -573,6 +577,7 @@ async fn perform(id: &WorkItemId, effect: Effect, resumed: bool) -> Option<Event
                 });
             }
             let after = self::item(id)?;
+            clear_leftover_lock(&after).await;
             let Some(event) = reported(&after, stage, attempt) else {
                 if super::dependencies::turn_ended_to_wait(&after) {
                     return Some(Event::AwaitFix);
@@ -592,6 +597,7 @@ async fn perform(id: &WorkItemId, effect: Effect, resumed: bool) -> Option<Event
             if let Err(why) = super::leases::hold_ports(&item).await {
                 return Some(collision(why));
             }
+            clear_leftover_lock(&item).await;
             Some(super::ship::ship(&item, resumed).await)
         }
         Effect::ConfirmRed { attempt, .. } => {
@@ -615,6 +621,50 @@ async fn perform(id: &WorkItemId, effect: Effect, resumed: bool) -> Option<Event
             )
         }
     }
+}
+
+/// Looks for an `index.lock` left in the item's worktree, removes it if it was
+/// abandoned, and says on the item's trail which stage it was found at. The
+/// landing would clear it too, but by then nobody can tell what left it.
+async fn clear_leftover_lock(item: &WorkItem) {
+    use native_ops::helper::Lock;
+    let workspace = super::executors::Bench::for_item(item).map(|b| b.workspace);
+    let Ok(Some(workspace)) = workspace else {
+        return;
+    };
+    let age = |modified_ms: u64| {
+        let now = Timestamp::now().map_or(0, |t| t.0);
+        match (now - modified_ms as i64) / 60_000 {
+            ..1 => "less than a minute old".to_string(),
+            1 => "a minute old".to_string(),
+            minutes @ ..120 => format!("{minutes} minutes old"),
+            minutes => format!("{} hours old", minutes / 60),
+        }
+    };
+    let what = match crate::worktree::clear_index_lock(&workspace).await {
+        Ok(Lock::Removed { modified_ms }) => format!(
+            "{}. Nothing was using it, so it was removed.",
+            age(modified_ms)
+        ),
+        Ok(Lock::Written { modified_ms }) => format!(
+            "{}. It was kept, because a commit may still be using it. Shipping needs it gone.",
+            age(modified_ms)
+        ),
+        // One in use is ordinary, and one that cannot be read is dealt with
+        // where it is in the way.
+        Ok(Lock::Absent | Lock::Open) | Err(_) => return,
+    };
+    let found = match item.stage_kind() {
+        Some(StageKind::Ship) => "Ship started and found".to_string(),
+        Some(kind) => format!("{} ended with", kind.label()),
+        None => "The factory found".to_string(),
+    };
+    let _ = amend(&item.id, |i| {
+        let mut next = i.clone();
+        let note = format!("{found} git's index.lock left in the worktree, {what}");
+        next.log(Timestamp::now(), TrailKind::Note, note);
+        Some(next)
+    });
 }
 
 fn fault(why: String) -> Event {

@@ -3,7 +3,7 @@
 //! A path in a Windows project goes to the native helper; any other is the
 //! plain call. The names match `std::fs`, so a caller reads the same.
 use crate::windows::{self, unexpected, Project};
-use native_ops::helper::{decode, encode, handle, Git, Op, Reply, Search, Stat};
+use native_ops::helper::{decode, encode, handle, Git, Lock, Op, Reply, Search, Stat};
 use std::collections::BTreeMap;
 use std::io::{Error, Result};
 use std::path::{Path, PathBuf};
@@ -128,6 +128,14 @@ pub fn remove_dir_all(path: impl AsRef<Path>) -> Result<()> {
     done(on(path.as_ref(), Op::RemoveTree)?)
 }
 
+/// Removes a git lock file if it was abandoned, and says what it found.
+pub fn clear_lock(path: impl AsRef<Path>) -> Result<Lock> {
+    match on(path.as_ref(), Op::ClearLock)? {
+        Reply::Lock(lock) => Ok(lock),
+        other => Err(unexpected(&other)),
+    }
+}
+
 /// Both must be in one project; the callers rename within a folder.
 pub fn rename(from: &Path, to: &Path) -> Result<()> {
     let to = local(to)?;
@@ -193,6 +201,11 @@ impl Output {
     }
 }
 
+/// Set for every Git command the factory or an agent runs. `git status` then
+/// does not take the index lock to save what it learned, so one that is killed
+/// leaves no lock behind. `git diff` ignores it.
+pub const NO_OPTIONAL_LOCKS: (&str, &str) = ("GIT_OPTIONAL_LOCKS", "0");
+
 /// Runs the project's Git: Git for Windows in a Windows project, whose line
 /// endings, credentials and worktree paths are its own, and WSL's elsewhere.
 pub async fn git(cwd: &Path, args: &[&str]) -> Result<Output> {
@@ -211,6 +224,7 @@ pub async fn git_with(
         command.env_remove(testing::INHERITED_CONFIG);
         command
             .args(args)
+            .envs([NO_OPTIONAL_LOCKS])
             .envs(env.iter().copied())
             .current_dir(cwd)
             .stdin(Stdio::null())
@@ -232,8 +246,9 @@ pub async fn git_with(
     let git = Git {
         cwd: named(&project, cwd)?,
         args: args.iter().map(|a| project.translate(a)).collect(),
-        env: env
+        env: [NO_OPTIONAL_LOCKS]
             .iter()
+            .chain(env)
             .map(|(name, value)| (name.to_string(), value.to_string()))
             .collect(),
         timeout_ms: patience.map(|p| p.as_millis() as u64),

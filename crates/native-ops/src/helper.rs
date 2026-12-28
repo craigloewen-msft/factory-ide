@@ -39,6 +39,8 @@ pub enum Op {
         to: PathBuf,
     },
     RemoveTree(PathBuf),
+    /// Removes a git lock file that was abandoned. See [`Lock`].
+    ClearLock(PathBuf),
     /// [`crate::seed::keep`].
     KeepDependencies {
         from: PathBuf,
@@ -104,6 +106,7 @@ pub enum Reply {
     Stat(Stat),
     Entries(Vec<(String, Stat)>),
     Ports(Vec<Vec<u16>>),
+    Lock(Lock),
     Exit {
         code: Option<i32>,
         stdout: String,
@@ -118,6 +121,23 @@ pub struct Stat {
     pub is_symlink: bool,
     pub len: u64,
     pub modified_ms: u64,
+}
+
+/// What became of a git lock file.
+///
+/// Git has the file open from creating it until it has written it, so an empty
+/// one that nothing has open was abandoned. A *written* one that nothing has
+/// open may not be: `git commit` closes it, then waits for its hooks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Lock {
+    /// There is no such file.
+    Absent,
+    /// It was abandoned, and is gone now.
+    Removed { modified_ms: u64 },
+    /// Kept: a process has it open.
+    Open,
+    /// Kept: git wrote it, and may still be using it.
+    Written { modified_ms: u64 },
 }
 
 /// Why an operation failed. `missing` survives the trip because callers treat
@@ -209,6 +229,7 @@ pub fn handle(op: Op) -> Result<Reply, Failure> {
             std::fs::remove_dir_all(path)?;
             Reply::Done
         }
+        Op::ClearLock(path) => Reply::Lock(clear_lock(&path)?),
         Op::KeepDependencies { from, to, lockfile } => {
             crate::seed::keep(&from, &to, &lockfile).map_err(Failure::present)?;
             Reply::Done
@@ -224,6 +245,82 @@ pub fn handle(op: Op) -> Result<Reply, Failure> {
             return Err(io::Error::other("only the Windows helper can say").into());
         }
     })
+}
+
+fn clear_lock(path: &Path) -> io::Result<Lock> {
+    let file = match open_alone(path) {
+        Ok(Some(file)) => file,
+        Ok(None) => return Ok(Lock::Open),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Lock::Absent),
+        Err(e) => return Err(e),
+    };
+    // Read only now that nobody can be writing it.
+    let Stat {
+        len, modified_ms, ..
+    } = stat(&file.metadata()?);
+    if len > 0 {
+        return Ok(Lock::Written { modified_ms });
+    }
+    std::fs::remove_file(path)?;
+    Ok(Lock::Removed { modified_ms })
+}
+
+/// Opens `path` if no other process has it open, and `None` if one does.
+#[cfg(unix)]
+fn open_alone(path: &Path) -> io::Result<Option<std::fs::File>> {
+    use std::os::fd::AsRawFd as _;
+    use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
+    // Not in the `libc` crate for every target.
+    const F_SETSIG: libc::c_int = 10;
+    let opened = std::fs::OpenOptions::new()
+        .write(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path);
+    let file = match opened {
+        // Somebody else holds the lease asked for below.
+        Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(None),
+        opened => opened?,
+    };
+    let fd = file.as_raw_fd();
+    // The kernel grants a write lease only on a file open nowhere else, in any
+    // namespace. A process that opens it later is announced with a signal:
+    // SIGURG is ignored by default, where the usual SIGIO would end this one.
+    // SAFETY: `fd` is open for as long as `file` is, and neither call takes a
+    // pointer.
+    let leased = unsafe {
+        libc::fcntl(fd, F_SETSIG, libc::SIGURG) == 0
+            && libc::fcntl(fd, libc::F_SETLEASE, libc::F_WRLCK) == 0
+    };
+    if !leased {
+        let e = io::Error::last_os_error();
+        return match e.raw_os_error() {
+            Some(libc::EAGAIN) => Ok(None),
+            _ => Err(e),
+        };
+    }
+    // One git may have let go of this file, and another made its own, since it
+    // was opened here.
+    let (ours, there) = (file.metadata()?, std::fs::symlink_metadata(path)?);
+    let same = (ours.dev(), ours.ino()) == (there.dev(), there.ino());
+    Ok(same.then_some(file))
+}
+
+/// Opens `path` if no other process has it open, and `None` if one does.
+#[cfg(windows)]
+fn open_alone(path: &Path) -> io::Result<Option<std::fs::File>> {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    // Deleting is shared so that `clear_lock` can; reading and writing are not.
+    const FILE_SHARE_DELETE: u32 = 4;
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+    let opened = std::fs::OpenOptions::new()
+        .write(true)
+        .share_mode(FILE_SHARE_DELETE)
+        .open(path);
+    match opened {
+        Ok(file) => Ok(Some(file)),
+        Err(e) if e.raw_os_error() == Some(ERROR_SHARING_VIOLATION) => Ok(None),
+        Err(e) => Err(e),
+    }
 }
 
 /// The entries that can be looked at. One that cannot, such as a mount that
@@ -331,6 +428,40 @@ mod tests {
         assert_eq!(found.len(), 1, "{found:?}");
         assert_eq!(found[0].0, rest[1]);
         assert!(found[0].1.is_dir);
+    }
+
+    #[test]
+    fn only_an_empty_lock_that_nothing_has_open_is_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("index.lock");
+        let clear = || clear_lock(&path).unwrap();
+        assert_eq!(clear(), Lock::Absent);
+
+        // Held for reading or for writing, here and by another process.
+        let ours = std::fs::File::create_new(&path).unwrap();
+        assert_eq!(clear(), Lock::Open);
+        drop(ours);
+        let ours = std::fs::File::open(&path).unwrap();
+        assert_eq!(clear(), Lock::Open);
+        drop(ours);
+        if cfg!(unix) {
+            let mut theirs = Command::new("sleep")
+                .arg("60")
+                .stdout(std::fs::File::options().append(true).open(&path).unwrap())
+                .spawn()
+                .unwrap();
+            assert_eq!(clear(), Lock::Open);
+            theirs.kill().unwrap();
+            theirs.wait().unwrap();
+        }
+
+        std::fs::write(&path, "an index").unwrap();
+        assert!(matches!(clear(), Lock::Written { .. }));
+        assert_eq!(std::fs::read(&path).unwrap(), b"an index");
+
+        std::fs::write(&path, "").unwrap();
+        assert!(matches!(clear(), Lock::Removed { modified_ms } if modified_ms > 0));
+        assert!(!path.exists());
     }
 
     /// `missing` would say there was nothing to keep, and there was.

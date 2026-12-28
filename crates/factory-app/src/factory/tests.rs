@@ -702,6 +702,86 @@ async fn turning_auto_run_off_before_a_request_starts_gives_it_back_to_the_user(
     finish(&item).await;
 }
 
+/// Leaves an `index.lock` holding `body` in the worktree `item` is built in.
+fn leave_lock(item: &WorkItem, body: &str) -> PathBuf {
+    let run = item.run.as_ref().expect("a run did the work");
+    let tree = PathBuf::from(crate::api::snapshot(run).unwrap().workspace.path);
+    let path = git(&tree, &["rev-parse", "--git-path", "index.lock"]);
+    let lock = tree.join(path);
+    std::fs::write(&lock, body).unwrap();
+    lock
+}
+
+/// WO-454: a lock git left behind stopped Ship for good, and nothing had said
+/// it was there.
+#[tokio::test]
+async fn an_abandoned_index_lock_is_cleared_and_the_order_says_where_it_was_found() {
+    let _gate = GLOBAL_KINGDOM.lock().await;
+    let floor = floor();
+    let id = engine::create(&CityId::new("c1"), "Add a greeting", designed_line())
+        .unwrap()
+        .id;
+    for stage in [1, 3] {
+        let at_gate = |i: &WorkItem| i.stage == stage && matches!(i.state, ItemState::Waiting(_));
+        let waiting = until(&id, "its gate", at_gate).await;
+        leave_lock(&waiting, "");
+        engine::apply(&id, Event::Verdict(factory_core::Verdict::Accept)).unwrap();
+    }
+    let item = until(&id, "shipped", |i| i.state.is_settled()).await;
+    assert!(
+        matches!(item.state, ItemState::Shipped { .. }),
+        "{:?}",
+        item.state
+    );
+    let tree = git(&floor.project, &["ls-tree", "-r", "--name-only", "main"]);
+    assert!(tree.contains(&format!(".factory-demo/{id}.md")), "{tree}");
+
+    let notes: Vec<_> = item
+        .trail
+        .iter()
+        .filter(|t| t.note.contains("index.lock"))
+        .map(|t| (t.stage, t.note.as_str()))
+        .collect();
+    let [(2, built), (4, shipping)] = notes[..] else {
+        panic!("one note for each lock, at its stage: {notes:?}");
+    };
+    assert!(built.starts_with("Build ended with"), "{built}");
+    assert!(built.contains("so it was removed"), "{built}");
+    assert!(shipping.starts_with("Ship started and found"), "{shipping}");
+}
+
+#[tokio::test]
+async fn an_index_lock_that_may_be_in_use_stops_ship_until_it_is_gone() {
+    let _gate = GLOBAL_KINGDOM.lock().await;
+    let _floor = floor();
+    let id = engine::create(&CityId::new("c1"), "Add a greeting", line())
+        .unwrap()
+        .id;
+    let waiting = until(&id, "QC", |i| matches!(i.state, ItemState::Waiting(_))).await;
+    let lock = leave_lock(&waiting, "an index");
+    engine::apply(&id, Event::Verdict(factory_core::Verdict::Accept)).unwrap();
+    let stopped = until(&id, "a stop", |i| {
+        matches!(i.state, ItemState::Stopped { .. })
+    })
+    .await;
+    let ItemState::Stopped { why, kind, .. } = &stopped.state else {
+        unreachable!()
+    };
+    assert_eq!(*kind, StopKind::ShipRefused);
+    assert!(why.contains(&*lock.to_string_lossy()), "{why}");
+    assert!(why.contains("back to Build"), "{why}");
+    assert!(
+        stopped.trail.iter().any(|t| t.note.contains("It was kept")),
+        "{:#?}",
+        stopped.trail
+    );
+
+    std::fs::remove_file(&lock).unwrap();
+    engine::apply(&id, Event::Resume).unwrap();
+    let item = until(&id, "shipped", |i| i.state.is_settled()).await;
+    assert!(matches!(item.state, ItemState::Shipped { .. }));
+}
+
 #[tokio::test]
 async fn a_landing_with_pending_cleanup_is_recorded_once_with_a_warning() {
     let _gate = GLOBAL_KINGDOM.lock().await;

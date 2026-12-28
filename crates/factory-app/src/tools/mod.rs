@@ -844,6 +844,10 @@ fn normalise(path: &Path) -> PathBuf {
 /// None of it is forced: these are applied to the child before it runs, so a
 /// command that names its own value inline still wins.
 ///
+/// # No lock left by a `git status`
+///
+/// Every plan gets [`crate::disk::NO_OPTIONAL_LOCKS`].
+///
 /// # A review cannot reach GitHub
 ///
 /// A plan reviewing a pull request gets settings that prevent accidental
@@ -857,7 +861,8 @@ fn normalise(path: &Path) -> PathBuf {
 /// sccache can reuse others without sharing the target directory. Not for a sealed
 /// plan: `which` looks on the host, and its cache would fill the in-memory root.
 pub fn child_environment(shop: &Sandbox) -> Vec<(String, String)> {
-    let mut out = Vec::new();
+    let (name, value) = crate::disk::NO_OPTIONAL_LOCKS;
+    let mut out = vec![(name.to_string(), value.to_string())];
     if shop.permissions() == Permissions::Review {
         out.extend(review_environment(shop.root()));
     }
@@ -1085,6 +1090,11 @@ mod tests {
         Sandbox::new(Workspace::in_place("/dev/city"))
     }
 
+    /// The only thing set for a plan that needs nothing else.
+    fn for_every_plan() -> Vec<(String, String)> {
+        vec![("GIT_OPTIONAL_LOCKS".to_string(), "0".to_string())]
+    }
+
     #[test]
     fn rust_worktrees_do_not_share_a_target_directory() {
         let dir = tempfile::tempdir().expect("a temporary project");
@@ -1092,7 +1102,7 @@ mod tests {
             let worktree = dir.path().join(".kingdom").join(id);
             std::fs::create_dir_all(&worktree).expect("a plan worktree");
             let shop = Sandbox::new(Workspace::in_place(worktree.display().to_string()));
-            assert!(child_environment(&shop).is_empty());
+            assert_eq!(child_environment(&shop), for_every_plan());
 
             std::fs::write(worktree.join("Cargo.toml"), "[workspace]\n").expect("a Rust manifest");
             let env = child_environment(&shop);
@@ -1124,11 +1134,11 @@ mod tests {
     }
 
     #[test]
-    fn a_rust_project_outside_a_worktree_gets_no_environment_of_ours() {
+    fn a_rust_project_outside_a_worktree_gets_no_build_settings() {
         let dir = tempfile::tempdir().expect("a temporary project");
         std::fs::write(dir.path().join("Cargo.toml"), "[workspace]\n").expect("a Rust manifest");
         let shop = Sandbox::new(Workspace::in_place(dir.path().display().to_string()));
-        assert!(child_environment(&shop).is_empty());
+        assert_eq!(child_environment(&shop), for_every_plan());
     }
 
     /// A review's commands cannot push, measured by pushing.
@@ -1204,10 +1214,10 @@ mod tests {
             .iter()
             .any(|(k, v)| k == "GH_CONFIG_DIR" && v.starts_with(&*work.to_string_lossy())));
 
-        // A plan that is not a review is left exactly as it was.
+        // A plan that is not a review gets none of it.
         let ordinary =
             Sandbox::new(Workspace::in_place(work.display().to_string())).under(Permissions::Full);
-        assert!(child_environment(&ordinary).is_empty());
+        assert_eq!(child_environment(&ordinary), for_every_plan());
     }
 
     /// WO-401: a review of the factory runs this suite under the review's own

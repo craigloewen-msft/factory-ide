@@ -11,6 +11,7 @@
 //! would throw away real work. [`merge`] and [`archive`] are the two answers.
 
 use factory_core::{Outcome, UpstreamStart, Workspace, WorkspaceMode};
+use native_ops::helper::Lock;
 use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -38,6 +39,11 @@ pub enum WorktreeError {
     /// specific than anything this layer could say about it.
     #[error("git refused: {0}")]
     Git(String),
+    #[error(
+        "{0} is in the way: {1} Try again once git has finished. If none is running, send \
+         the order back to Build, so an agent can check the worktree and remove the file."
+    )]
+    Locked(PathBuf, String),
 }
 
 async fn remove_worktree(city_root: &Path, path: &str) -> Result<(), WorktreeError> {
@@ -588,6 +594,7 @@ pub async fn advance_review(
             tip.trim()
         )));
     }
+    free_index(dir).await?;
     git(dir, &["reset", "--hard", sha]).await?;
     Ok(())
 }
@@ -749,6 +756,7 @@ pub async fn ready_to_land(
     }
 
     let worktree = checked_worktree(workspace).await?;
+    free_index(worktree).await?;
     let squashed = match absorbed_upstream(worktree, workspace, base, "HEAD").await {
         // `base` is only behind, so it moves forward over upstream's commits.
         Some(upstream) if is_ancestor(worktree, base, &upstream).await => {
@@ -1085,7 +1093,7 @@ async fn squash_onto(
     }
 
     if let Err(e) = git(worktree, &["rebase", "--quiet", upstream]).await {
-        return Ok(conflicted(worktree, "rebase", e).await);
+        return conflicted(worktree, "rebase", e).await;
     }
     Ok(Squash::Ready { rebased: true })
 }
@@ -1110,7 +1118,7 @@ async fn join(
     let moved = !is_ancestor(worktree, base, "HEAD").await;
     if moved {
         if let Err(e) = git(worktree, &["merge", "--no-edit", "--quiet", base]).await {
-            return Ok(conflicted(worktree, "merge", e).await);
+            return conflicted(worktree, "merge", e).await;
         }
     }
     let args = [
@@ -1132,7 +1140,12 @@ async fn join(
 }
 
 /// Abandons a `rebase` or `merge` that failed with `e`, naming what conflicted.
-async fn conflicted(worktree: &Path, doing: &str, e: WorktreeError) -> Squash {
+/// `Err` when it never started because of a lock, which no agent can resolve.
+async fn conflicted(
+    worktree: &Path,
+    doing: &str,
+    e: WorktreeError,
+) -> Result<Squash, WorktreeError> {
     let conflicts = git(worktree, &["diff", "--name-only", "--diff-filter=U"])
         .await
         .unwrap_or_default();
@@ -1144,13 +1157,16 @@ async fn conflicted(worktree: &Path, doing: &str, e: WorktreeError) -> Squash {
         .map(str::trim)
         .filter(|l| !l.is_empty())
         .collect();
+    if paths.is_empty() && refusal.contains("index.lock") {
+        return Err(e);
+    }
     if !paths.is_empty() {
         refusal.push_str("\n\nConflicting files:\n");
         for path in paths {
             refusal.push_str(&format!("  {path}\n"));
         }
     }
-    Squash::Diverged(refusal)
+    Ok(Squash::Diverged(refusal))
 }
 
 /// Brings a fix up to date with its pull request before it is pushed.
@@ -1183,7 +1199,7 @@ async fn onto_pull_request(
         return Ok(Squash::Ready { rebased: false });
     }
     if let Err(e) = git(worktree, &["merge", "--no-edit", "--quiet", upstream]).await {
-        return Ok(conflicted(worktree, "merge", e).await);
+        return conflicted(worktree, "merge", e).await;
     }
     Ok(Squash::Ready { rebased: true })
 }
@@ -1231,6 +1247,8 @@ pub async fn push_fix(
             workspace.path
         )));
     }
+
+    free_index(&worktree).await?;
 
     let target = match push_target(city_root, pr).await {
         Ok(target) => target,
@@ -1808,9 +1826,55 @@ async fn commit_pending(worktree: &Path, message: &str) -> Result<bool, Worktree
         return Ok(false);
     }
 
+    free_index(worktree).await?;
     git(worktree, &["add", "-A"]).await?;
     git(worktree, &["commit", "-m", message]).await?;
     Ok(true)
+}
+
+/// How long [`free_index`] waits for a lock that may be in use.
+const LOCK_PATIENCE: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 10 });
+
+/// Gets `index.lock` out of the way in a plan's own worktree: removes one that
+/// was abandoned, and waits for one that may be in use.
+///
+/// A git killed outright leaves its lock behind, and every later write to the
+/// index is then refused. Never call this on the user's checkout, where the
+/// lock may be his editor's.
+async fn free_index(worktree: &Path) -> Result<(), WorktreeError> {
+    let path = index_lock(worktree).await?;
+    let until = std::time::Instant::now() + LOCK_PATIENCE;
+    loop {
+        let why = match crate::disk::clear_lock(&path) {
+            Ok(Lock::Absent | Lock::Removed { .. }) => return Ok(()),
+            Ok(Lock::Open) => "a git command has it open.".to_string(),
+            Ok(Lock::Written { .. }) => "git wrote it but has not finished with it. A commit may \
+                 be waiting on a hook, or was cut off part-way."
+                .to_string(),
+            Err(e) => format!("it could not be checked ({e})."),
+        };
+        if std::time::Instant::now() >= until {
+            return Err(WorktreeError::Locked(path, why));
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+async fn index_lock(worktree: &Path) -> Result<PathBuf, WorktreeError> {
+    let path = git(worktree, &["rev-parse", "--git-path", "index.lock"]).await?;
+    Ok(crate::disk::printed(worktree, &path))
+}
+
+/// Looks once for a lock left in a plan's worktree, and removes it if it was
+/// abandoned. [`Lock::Absent`] when the plan has no worktree of its own.
+pub async fn clear_index_lock(workspace: &Workspace) -> Result<Lock, WorktreeError> {
+    let tree = Path::new(&workspace.path);
+    // Without its `.git` file, git would answer for the user's checkout.
+    if !workspace.is_isolated() || !look(&tree.join(".git"))?.is_some_and(|m| m.is_file) {
+        return Ok(Lock::Absent);
+    }
+    let path = index_lock(tree).await?;
+    crate::disk::clear_lock(&path).map_err(|e| WorktreeError::Disk(path, e))
 }
 
 /// The commit a repository's HEAD points at.
@@ -2832,6 +2896,208 @@ mod tests {
             panic!("must be ready to land");
         };
         assert!(rebased, "the base moved, so the work must be re-checked");
+    }
+
+    /// Leaves what a git killed outright leaves in a worktree: an empty
+    /// `index.lock` that no process has open.
+    async fn abandon_index_lock(worktree: &Path) -> PathBuf {
+        let path = git(worktree, &["rev-parse", "--git-path", "index.lock"])
+            .await
+            .unwrap();
+        let lock = worktree.join(path.trim());
+        std::fs::File::create_new(&lock).unwrap();
+        lock
+    }
+
+    /// Lands `ws` past an abandoned lock, and checks `file` reached the base.
+    async fn assert_lands_past_an_abandoned_lock(root: &Path, ws: &Workspace, file: &str) {
+        let lock = abandon_index_lock(Path::new(&ws.path)).await;
+        let commit = match ready_to_land(root, ws, "The work").await {
+            Ok(Ready::Land { commit, .. }) => commit,
+            Ok(Ready::Diverged(why)) => panic!("reported as a conflict: {why}"),
+            Ok(_) => panic!("must be ready to land"),
+            Err(e) => panic!("refused: {e}"),
+        };
+        assert!(!lock.exists(), "the abandoned lock is still there");
+        landed(land(root, ws, &commit).await.unwrap());
+        assert!(root.join(file).exists(), "{file} did not land");
+    }
+
+    #[tokio::test]
+    async fn an_abandoned_index_lock_does_not_stop_uncommitted_work_landing() {
+        let dir = repo().await;
+        let root = dir.path();
+        let ws = fresh(root).await;
+        std::fs::write(Path::new(&ws.path).join("work"), "w").unwrap();
+
+        assert_lands_past_an_abandoned_lock(root, &ws, "work").await;
+    }
+
+    #[tokio::test]
+    async fn an_abandoned_index_lock_does_not_stop_committed_work_on_a_moved_base() {
+        let dir = repo().await;
+        let root = dir.path();
+        let ws = fresh(root).await;
+        commit(Path::new(&ws.path), "work", "w").await;
+        commit(root, "other", "o").await;
+
+        assert_lands_past_an_abandoned_lock(root, &ws, "work").await;
+    }
+
+    #[tokio::test]
+    async fn an_abandoned_index_lock_is_not_reported_as_a_conflict_with_the_base() {
+        let (dir, _remote, _upstream) = repo_behind_its_upstream(false).await;
+        let root = dir.path();
+        let ws = fresh(root).await;
+        commit(Path::new(&ws.path), "work", "w").await;
+        commit(root, "own", "o").await;
+
+        assert_lands_past_an_abandoned_lock(root, &ws, "work").await;
+    }
+
+    /// Why `ws` cannot land, which must be a lock and not a conflict.
+    async fn locked_out(root: &Path, ws: &Workspace) -> String {
+        match ready_to_land(root, ws, "The work").await {
+            Err(e @ WorktreeError::Locked(..)) => e.to_string(),
+            Err(e) => panic!("the wrong error: {e}"),
+            Ok(_) => panic!("landed past a lock that may be in use"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_lock_let_go_while_landing_waits_does_not_stop_it() {
+        let dir = repo().await;
+        let root = dir.path();
+        let ws = fresh(root).await;
+        commit(Path::new(&ws.path), "work", "w").await;
+        let lock = index_lock(Path::new(&ws.path)).await.unwrap();
+        std::fs::write(&lock, "an index").unwrap();
+
+        let let_go = async {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            std::fs::remove_file(&lock).unwrap();
+        };
+        let (ready, ()) = tokio::join!(ready_to_land(root, &ws, "The work"), let_go);
+        assert!(matches!(ready.unwrap(), Ready::Land { .. }));
+    }
+
+    #[tokio::test]
+    async fn a_lock_that_may_be_in_use_is_kept_and_explained() {
+        let dir = repo().await;
+        let root = dir.path();
+        let ws = fresh(root).await;
+        let tree = Path::new(&ws.path);
+        commit(tree, "work", "w").await;
+        let lock = index_lock(tree).await.unwrap();
+
+        let held = std::fs::File::create_new(&lock).unwrap();
+        let why = locked_out(root, &ws).await;
+        assert!(why.contains("has it open"), "{why}");
+        assert!(why.contains(&*lock.to_string_lossy()), "{why}");
+        assert!(lock.exists());
+        drop(held);
+        std::fs::remove_file(&lock).unwrap();
+
+        // A commit has written its index and closed it, and waits on a hook.
+        use std::os::unix::fs::PermissionsExt as _;
+        let hook = dir.path().join(".git/hooks/pre-commit");
+        std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+        std::fs::write(&hook, "#!/bin/sh\nwhile [ ! -e go ]; do sleep 0.1; done\n").unwrap();
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(tree.join("work"), "more").unwrap();
+        let committing = async { git(tree, &["commit", "-qam", "more"]).await.unwrap() };
+        let landing = async {
+            while std::fs::metadata(&lock).map_or(0, |m| m.len()) == 0 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            let why = locked_out(root, &ws).await;
+            assert!(why.contains("waiting on a hook"), "{why}");
+            assert!(lock.exists());
+            std::fs::write(tree.join("go"), "").unwrap();
+        };
+        tokio::join!(committing, landing);
+        assert!(!lock.exists(), "the commit finished undisturbed");
+    }
+
+    /// One that cannot be cleared does not hold up an archive with nothing to
+    /// commit: the worktree is going anyway.
+    #[tokio::test]
+    async fn a_kept_lock_does_not_stop_a_clean_worktree_being_archived() {
+        let dir = repo().await;
+        let root = dir.path();
+        let ws = fresh(root).await;
+        commit(Path::new(&ws.path), "work", "w").await;
+        let lock = index_lock(Path::new(&ws.path)).await.unwrap();
+        std::fs::write(&lock, "an index").unwrap();
+        let patch = root.join("work.patch");
+        let done = archive(root, &ws, &patch, "The work").await.unwrap();
+        assert!(matches!(done, Finish::Settled(_)));
+        assert!(patch.exists());
+    }
+
+    /// A lock taken after the check is still not a conflict.
+    #[tokio::test]
+    async fn a_merge_refused_by_a_lock_is_not_called_a_conflict() {
+        let dir = repo().await;
+        let root = dir.path();
+        let ws = fresh(root).await;
+        let tree = Path::new(&ws.path);
+        commit(tree, "work", "w").await;
+        commit(root, "other", "o").await;
+        for doing in ["rebase", "merge"] {
+            abandon_index_lock(tree).await;
+            let base = ws.base.as_deref().unwrap();
+            let e = git(tree, &[doing, base]).await.unwrap_err();
+            assert!(conflicted(tree, doing, e).await.is_err(), "{doing}");
+            clear_index_lock(&ws).await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_lock_in_the_users_own_checkout_is_never_removed() {
+        let dir = repo().await;
+        let root = dir.path();
+        let ws = fresh(root).await;
+        commit(Path::new(&ws.path), "work", "w").await;
+        let lock = abandon_index_lock(root).await;
+
+        let here = Workspace::in_place(root.display().to_string());
+        assert_eq!(clear_index_lock(&here).await.unwrap(), Lock::Absent);
+        assert!(lock.exists());
+        let finish = merge(root, &ws, "The work").await.unwrap();
+        assert!(matches!(finish, Finish::Refused(_)));
+        assert!(lock.exists());
+        assert!(!root.join("work").exists());
+    }
+
+    #[tokio::test]
+    async fn a_status_does_not_write_the_index() {
+        let dir = repo().await;
+        let root = dir.path();
+        commit(root, "f", "same").await;
+        let shop = crate::tools::Sandbox::new(Workspace::in_place(root.display().to_string()));
+        let index = || std::fs::read(root.join(".git/index")).unwrap();
+        let before = index();
+        // Its old size and content with a new time, which a status would save.
+        let touched = std::fs::File::options().write(true).open(root.join("f"));
+        let old = std::time::SystemTime::now() - Duration::from_secs(3600);
+        touched.unwrap().set_modified(old).unwrap();
+
+        git(root, &["status"]).await.unwrap();
+        assert!(index() == before, "the factory's own");
+        let agent = || {
+            let mut git = crate::disk::testing::git();
+            git.arg("status").current_dir(root);
+            git
+        };
+        agent()
+            .envs(crate::tools::child_environment(&shop))
+            .output()
+            .unwrap();
+        assert!(index() == before, "an agent's");
+        // The same command without the setting does, so the above shows something.
+        agent().env_remove("GIT_OPTIONAL_LOCKS").output().unwrap();
+        assert!(index() != before);
     }
 
     /// The invariant the whole feature rests on: a merge that cannot be done
