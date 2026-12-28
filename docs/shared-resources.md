@@ -42,6 +42,21 @@ plan uses the tunnel address shown in the interface; an isolated plan still
 gets `localhost` on the service's original port. Tunnels end when the resource
 is stopped, while containers and named volumes remain for the next plan.
 
+**If wslc's container engine stops**, every `wslc` command that needs it fails
+with `Catastrophic failure` (`E_UNEXPECTED`), while `wslc version` succeeds and
+`wslc _check` says the session works. wslc does not restart the engine
+([microsoft/WSL#42633](https://github.com/microsoft/WSL/issues/42633)). The log
+and the Shared resources screen say so, and nothing is restarted for you,
+because the fix stops every container in your default wslc session, not only the
+ones started here:
+
+```bash
+wslc system session terminate
+```
+
+Containers and volumes stay on disk, and a shared resource is started again when
+a work order next needs it.
+
 ## How an agent reaches one
 
 **At `localhost`, on the service's own port.** `mongodb://localhost:27017`,

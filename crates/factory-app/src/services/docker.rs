@@ -233,8 +233,8 @@ pub(super) async fn trouble() -> Option<String> {
     if let Err(e) = check_runtime() {
         return Some(e.to_string());
     }
-    match server_version().await {
-        Ok(_) => None,
+    match engine_answers().await {
+        Ok(()) => None,
         Err(e) => Some(diagnose(&e).to_string()),
     }
 }
@@ -249,16 +249,34 @@ pub(super) async fn trouble() -> Option<String> {
 /// at.
 fn diagnose(detail: &str) -> ServiceError {
     if wslc::selected() == Ok(true) {
-        return ServiceError::Unavailable(format!(
-            "The wslc runtime is not answering ({detail}). Run `wslc _check` \
-             and check that WSL container support is running."
-        ));
+        return unavailable_wslc(detail);
     }
     if detail.to_lowercase().contains("permission denied") {
         unavailable_forbidden(detail)
     } else {
         unavailable_unreachable(detail)
     }
+}
+
+/// wslc is installed and its engine is not answering.
+///
+/// `E_UNEXPECTED` is what wslc says when the `dockerd` in its VM has exited,
+/// which it does not restart (microsoft/WSL#42633). `wslc _check` still says the
+/// session works, so it is no help there. Ending the session is, but it stops
+/// containers that are not ours, so the user is told rather than it being done.
+fn unavailable_wslc(detail: &str) -> ServiceError {
+    ServiceError::Unavailable(if detail.contains("E_UNEXPECTED") {
+        "wslc's container engine has probably stopped: wslc runs, but the engine \
+         does not answer (E_UNEXPECTED). To restart it, run `wslc system session \
+         terminate`. That stops every container in your default wslc session, \
+         including any you started yourself; containers and volumes stay on disk."
+            .to_string()
+    } else {
+        format!(
+            "The wslc runtime is not answering ({detail}). Run `wslc _check` \
+             and check that WSL container support is running."
+        )
+    })
 }
 
 /// Docker is not installed, said in the words the user acts on.
@@ -413,13 +431,17 @@ async fn docker(args: &[&str]) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
 
-/// Asks the runtime whether it answers. wslc's `version` has no template.
-async fn server_version() -> Result<String, String> {
+/// Asks the container engine whether it answers.
+///
+/// wslc's `version` prints only the client's own, so it succeeds with the
+/// engine gone. Listing networks has to ask the engine.
+async fn engine_answers() -> Result<(), String> {
     if wslc::selected()? {
-        docker(&["version"]).await
+        docker(&["network", "ls"]).await?;
     } else {
-        docker(&["version", "--format", "{{.Server.Version}}"]).await
+        docker(&["version", "--format", "{{.Server.Version}}"]).await?;
     }
+    Ok(())
 }
 
 /// The subnet(s) a network is on, as `docker network inspect` would print them.
@@ -473,8 +495,12 @@ async fn ensure_network(network: &str) -> Result<u8, ServiceError> {
 
     // Not there. `docker network inspect` failing could also mean the daemon is
     // down, which is a different problem with a different fix -- so ask.
-    server_version().await.map_err(|e| diagnose(&e))?;
+    engine_answers().await.map_err(|e| diagnose(&e))?;
 
+    let failed = |detail| ServiceError::Failed {
+        name: network.to_string(),
+        detail,
+    };
     let preferred = preferred_subnet(network);
     let mut last = String::new();
     for attempt in 0..SUBNET_ATTEMPTS {
@@ -484,25 +510,46 @@ async fn ensure_network(network: &str) -> Result<u8, ServiceError> {
         match docker(&["network", "create", "--subnet", &subnet, network]).await {
             Ok(_) => return Ok(third),
             Err(e) => {
-                // Another plan created it while we were asking. Not a failure:
-                // re-inspect and take whatever it settled on.
-                if let Ok(existing) = network_subnet(network).await {
-                    if let Some(third) = third_octet(&existing) {
-                        return Ok(third);
-                    }
+                let existing = network_subnet(network).await;
+                if let Some(third) = after_failed_create(&e, existing).map_err(failed)? {
+                    return Ok(third);
                 }
                 last = e;
             }
         }
     }
 
-    Err(ServiceError::Failed {
-        name: network.to_string(),
-        detail: format!(
-            "no free subnet in {}.{}.0.0/16: {last}",
-            SUBNET_PREFIX.0, SUBNET_PREFIX.1
+    Err(failed(format!(
+        "no free subnet in {}.{}.0.0/16: {last}",
+        SUBNET_PREFIX.0, SUBNET_PREFIX.1
+    )))
+}
+
+/// What a refused `network create` means, given what inspecting that name then
+/// said: a network to adopt, `None` to try the next subnet, or why to stop.
+///
+/// Only an overlap is worth another subnet. Anything else fails the same way
+/// on all of them.
+fn after_failed_create(
+    error: &str,
+    existing: Result<String, String>,
+) -> Result<Option<u8>, String> {
+    let (a, b) = SUBNET_PREFIX;
+    let said = error.to_lowercase();
+    match existing {
+        // Another plan created it while we were asking. Not a failure: take
+        // whatever it settled on.
+        Ok(subnet) if third_octet(&subnet).is_some() => Ok(third_octet(&subnet)),
+        Ok(subnet) if !subnet.is_empty() => Err(format!(
+            "its network already exists on {subnet}, outside {a}.{b}.0.0/16. \
+             Remove that network so it can be created again"
+        )),
+        _ if said.contains("overlap") => Ok(None),
+        Err(unread) if said.contains("already exists") || said.contains("already_exists") => Err(
+            format!("its network already exists but could not be read: {unread}"),
         ),
-    })
+        _ => Err(format!("could not create its network: {error}")),
+    }
 }
 
 /// The third octet of a `172.31.N.0/24`, or `None` if it is not one of ours.
@@ -1426,6 +1473,46 @@ mod tests {
             said.contains("systemctl start docker"),
             "does not say how to start it: {said}"
         );
+    }
+
+    /// Only a stopped engine is told to end the session, which stops containers
+    /// that are not ours.
+    #[test]
+    fn only_a_stopped_wslc_engine_is_told_to_end_the_session() {
+        let remedy = "wslc system session terminate";
+        let stopped = unavailable_wslc("Catastrophic failure \r\nError code: E_UNEXPECTED");
+        assert!(stopped.to_string().contains(remedy), "{stopped}");
+
+        let other = unavailable_wslc("Error code: ERROR_ELEVATION_REQUIRED").to_string();
+        assert!(
+            !other.contains(remedy) && other.contains("ERROR_ELEVATION_REQUIRED"),
+            "{other}"
+        );
+    }
+
+    /// Trying another subnet helps with an overlap and nothing else.
+    #[test]
+    fn only_an_overlap_tries_the_next_subnet() {
+        let overlap = "Error response from daemon: invalid pool request: Pool overlaps \
+                       with other one on this address space";
+        let taken = "Cannot create a file when that file already exists. \r\n\
+                     Error code: ERROR_ALREADY_EXISTS";
+        let missing = || Err("network not found".to_string());
+
+        assert_eq!(after_failed_create(overlap, missing()), Ok(None));
+        // Created by another plan in the meantime.
+        assert_eq!(
+            after_failed_create(taken, Ok("172.31.9.0/24".into())),
+            Ok(Some(9))
+        );
+        for (error, existing, says) in [
+            (taken, Err("E_UNEXPECTED".to_string()), "E_UNEXPECTED"),
+            (taken, Ok("10.1.0.0/24".to_string()), "10.1.0.0/24"),
+            ("disk is full", missing(), "disk is full"),
+        ] {
+            let why = after_failed_create(error, existing).unwrap_err();
+            assert!(why.contains(says), "{why}");
+        }
     }
 
     /// What the screen prints for a user who must raise a well himself.
