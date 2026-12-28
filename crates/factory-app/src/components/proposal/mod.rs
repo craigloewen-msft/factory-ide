@@ -21,6 +21,7 @@ mod body;
 mod diff;
 mod notes;
 
+use crate::components::when::When;
 use body::ProposalBody;
 use diff::ProposalDiff;
 use factory_core::{Proposal, ProposalNote};
@@ -125,7 +126,7 @@ pub fn ProposalCard(
                 <span class="proposal-who">
                     {if revises { "The agent proposes again" } else { "The agent proposes" }}
                 </span>
-                <span class="proposal-at">{clock(proposal.at)}</span>
+                <span class="proposal-at"><When at=proposal.at/></span>
 
                 // Only when there is something to read against. A switch on a
                 // first proposal would be a control that does nothing the first
@@ -205,14 +206,4 @@ pub fn ProposalCard(
             </div>
         </div>
     }
-}
-
-/// A timestamp as the user's own local time.
-///
-/// Borrowed from the conversation rather than reimplemented: a proposal's clock
-/// and a message's clock must read identically, and two spellings of "turn UTC
-/// milliseconds into a wall clock" is how they come to differ by an hour on one
-/// side of a daylight-saving change.
-fn clock(at: Option<factory_core::Timestamp>) -> String {
-    crate::components::conversation::clock(at)
 }

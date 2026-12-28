@@ -4,10 +4,11 @@
 //! The list is `state.requests`, refreshed with the items. The source cards
 //! come from `intake_status`, read when the page opens and after a poll.
 
-use super::badges::{rail_clock, since};
+use super::badges::rail_clock;
 use super::project_href;
 use super::waits::Waits;
 use crate::app::KingdomState;
+use crate::components::when::{Ago, Moments, When};
 use factory_core::intake::Estimate;
 use factory_core::{
     IntakeOverview, Request, RequestId, RequestState, Risk, Size, SourceKind, Trust,
@@ -449,8 +450,9 @@ pub fn IntakePage() -> impl IntoView {
                                 })}
                                 {filed_by(&r)}
                                 {(r.trust == Trust::Untrusted).then_some(" \u{b7} untrusted")}
-                                " \u{b7} "
-                                {move || since(clock.get(), received)}
+                                {received.map(|_| view! {
+                                    " \u{b7} came in "<Ago at=received now=clock/>
+                                })}
                             </div>
                         </td>
                         <td class="small">
@@ -467,7 +469,10 @@ pub fn IntakePage() -> impl IntoView {
                                 })}
                         </td>
                         <td class="small mono">{triage.map(|t| t.line)}</td>
-                        <td>{state_pill(&r.state)}</td>
+                        <td>
+                            {state_pill(&r.state)}
+                            <div class="tiny faint"><When at=r.settled_at()/></div>
+                        </td>
                     </tr>
                     {detail}
                 }
@@ -777,10 +782,7 @@ fn Sources(overview: IntakeOverview) -> impl IntoView {
                             s.trust.label().to_lowercase(),
                             s.received,
                         )}
-                        {move || {
-                            let ago = since(clock.get(), polled);
-                            (!ago.is_empty()).then(|| format!(" \u{b7} polled {ago}"))
-                        }}
+                        {polled.map(|_| view! { " \u{b7} polled "<Ago at=polled now=clock/> })}
                     </div>
                     {s.trouble.map(|t| view! { <div class="tiny no">{t}</div> })}
                 </div>
@@ -1026,6 +1028,8 @@ fn RequestDetail(
                     {format!("Dispatched: {} risk · size {} · {}", applied.risk.label(), applied.size.label(), applied.line)}
                 </div>
             })}
+            <h3>"History"</h3>
+            <Moments list=request.history()/>
             {may_wait.then(|| view! { <Waits id=id.get_value()/> })}
             <Show when=move || open>
                 <crate::unsent::UnsentBox

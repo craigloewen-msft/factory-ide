@@ -5,21 +5,25 @@
 //! embeds its run's conversation as the logbook.
 
 use super::action_bar::{ActionBar, Drafts};
+use super::andon::stopped_at;
 use super::intake::{risk_class, RestartFromIntake};
 use super::items::{
-    check_tally, history, now_doing, outcome_of, pill_of, short_duration, ticking_clock,
-    whereabouts, Decision, Stepper,
+    brought_up_at, check_tally, history, now_doing, outcome_of, pill_of, short_duration,
+    ticking_clock, whereabouts, Decision, Stepper,
 };
+use super::metrics::span;
 use super::waits::Waits;
 use crate::app::KingdomState;
 use crate::components::conversation::ConversationOf;
 use crate::components::review_report::{CommentDraft, ReviewReport};
 use crate::components::terminal_view::TerminalView;
+use crate::components::when::{day_lines, today, Clock, DayLine, Moments, When};
 use crate::components::{Conversation, Prose};
 use crate::factory_api::{ActiveCommand, ConsoleOutput, OutputSource};
 use crate::unsent::UnsentBox;
 use factory_core::{
-    CheckOutcome, CommentPlan, ItemState, PlanId, StageKind, TrailKind, WorkItem, WorkItemId,
+    CheckOutcome, CommentPlan, ItemState, PlanId, Request, StageKind, Timestamp, TrailKind,
+    WorkItem, WorkItemId,
 };
 use leptos::prelude::*;
 use leptos_router::hooks::use_params_map;
@@ -102,6 +106,7 @@ fn ItemPage(id: Memo<String>) -> impl IntoView {
                                 }}
                             </span>
                         </p>
+                        {dates(&i)}
                     </div>
                 </div>
             }
@@ -164,6 +169,48 @@ fn ItemPage(id: Memo<String>) -> impl IntoView {
             </Show>
         </div>
     }
+}
+
+/// When the order was filed and how it stands since, in one quiet line.
+fn dates(item: &WorkItem) -> impl IntoView {
+    let then = match &item.state {
+        ItemState::Waiting(_) => brought_up_at(item).map(|at| ("With you since", at)),
+        ItemState::Stopped { .. } => stopped_at(item).map(|at| ("Stopped", at)),
+        state => item.finished().map(|at| (state.label(), at)),
+    };
+    let took = item
+        .finished()
+        .zip(item.created_at)
+        .map(|(end, start)| format!(" \u{b7} took {}", span(Some(end.0 - start.0))));
+    view! {
+        <p class="small faint">
+            {item.created_at.map(|at| view! { "Filed "<When at=Some(at)/> })}
+            {then.map(|(what, at)| view! { " \u{b7} "{what}" "<When at=Some(at)/> })}
+            {took}
+        </p>
+    }
+}
+
+/// The times an order went through on its way here, oldest first.
+///
+/// A request restarted from intake has been triaged again since, for a later
+/// order, so only what came before this one was filed is about it.
+fn moments(item: &WorkItem, request: Option<&Request>) -> Vec<(Timestamp, String)> {
+    let before = |at: &Timestamp| item.created_at.is_none_or(|filed| *at <= filed);
+    let came_in = request.and_then(|r| r.received_at).filter(before);
+    let triage = request.and_then(|r| r.triage.as_ref());
+    let triaged = triage.and_then(|t| Some((t.at.filter(before)?, t.says())));
+    [
+        came_in.map(|at| (at, "Came in".to_string())),
+        triaged,
+        item.created_at
+            .map(|at| (at, format!("Filed on the {} line", item.line.name))),
+        item.finished()
+            .map(|at| (at, item.state.label().to_string())),
+    ]
+    .into_iter()
+    .flatten()
+    .collect()
 }
 
 /// Which history the side rail shows.
@@ -323,7 +370,7 @@ fn Activity(item: Memo<Option<WorkItem>>) -> impl IntoView {
 
 #[component]
 fn ActivityLog(item: Memo<Option<WorkItem>>, id: String) -> impl IntoView {
-    use super::items::{History, INITIAL_ACTIONS, MORE_ACTIONS};
+    use super::items::{ActivityRow, History, INITIAL_ACTIONS, MORE_ACTIONS};
     let state = expect_context::<KingdomState>();
     let now = ticking_clock();
     let poll = Memo::new(move |_| now.get() / 2000);
@@ -391,6 +438,7 @@ fn ActivityLog(item: Memo<Option<WorkItem>>, id: String) -> impl IntoView {
                 .map(|(text, _)| format!("Now: {text}"))
         })
     };
+    let today = today();
     // Only the timers and console depend on the clock, not the history DOM.
     let rows = Memo::new(move |_| {
         item.with(|i| {
@@ -449,8 +497,14 @@ fn ActivityLog(item: Memo<Option<WorkItem>>, id: String) -> impl IntoView {
                 format!("Showing {} of {} actions · {} running", h.rows.len(), h.total, h.running)
             })}</div>
             <div class="activity-timeline mono">
-                {move || rows.get().rows.into_iter().map(|r| {
+                {move || {
+                let rows = rows.get().rows;
+                // A call recorded before calls were timed has none.
+                let time = |r: &ActivityRow| (r.at > 0).then_some(Timestamp(r.at));
+                let days = day_lines(rows.iter().map(time), today.get());
+                rows.into_iter().zip(days).map(|(r, day)| {
                     let at = r.at;
+                    let shown_at = time(&r);
                     let live = r.live;
                     let result = r.result;
                     let action = view! {
@@ -496,15 +550,17 @@ fn ActivityLog(item: Memo<Option<WorkItem>>, id: String) -> impl IntoView {
                         None => view! { <div class="action-name">{action}</div> }.into_any(),
                     };
                     view! {
+                        <DayLine day=day/>
                         <div class="activity-entry" class:live=live class:failed=r.failed>
-                            <span class="faint">{crate::components::conversation::clock(Some(factory_core::Timestamp(at)))}</span>
+                            <span class="faint"><Clock at=shown_at/></span>
                             <span class="result">{move || if live && at > 0 {
                                 format!("running · {}", short_duration(now.get() - at))
                             } else { result.clone() }}</span>
                             {control}
                         </div>
                     }
-                }).collect_view()}
+                }).collect_view()
+                }}
             </div>
             {move || rows.with(|h| (h.rows.len() < h.total).then(|| view! {
                 <button type="button" class="btn sm load-more"
@@ -834,6 +890,20 @@ const MAX_FALLBACK_SHOTS: usize = 4;
 /// What travels with the item: its request, the last report, its checks.
 #[component]
 fn Traveler(item: Memo<Option<WorkItem>>) -> impl IntoView {
+    let state = expect_context::<KingdomState>();
+    let today = today();
+    // Apart from the rest, which intake's own news must not redraw.
+    let times = Memo::new(move |_| {
+        item.with(|i| {
+            i.as_ref().map(|i| {
+                state.requests.with(|all| {
+                    let from = i.from_request.as_ref();
+                    moments(i, all.iter().find(|r| Some(&r.id) == from))
+                })
+            })
+        })
+        .unwrap_or_default()
+    });
     view! {
         <div class="card traveler">
             <h2>"Traveler"</h2>
@@ -921,7 +991,7 @@ fn Traveler(item: Memo<Option<WorkItem>>) -> impl IntoView {
                                 <dd class="mono">{format!("{} on {}", l.commit, l.into)}</dd>
                             }
                         });
-                        let outcome = outcome_of(&i).map(|(label, tint, detail)| {
+                        let outcome = outcome_of(&i, today.get()).map(|(label, tint, detail)| {
                             view! {
                                 <dt>"Since shipping"</dt>
                                 <dd>
@@ -938,9 +1008,14 @@ fn Traveler(item: Memo<Option<WorkItem>>) -> impl IntoView {
                                     {i
                                         .verdicts
                                         .iter()
-                                        .map(|v| v.verdict.label())
-                                        .collect::<Vec<_>>()
-                                        .join(" \u{2192} ")}
+                                        .enumerate()
+                                        .map(|(n, v)| view! {
+                                            {(n > 0).then_some(" \u{2192} ")}
+                                            {v.verdict.label()}
+                                            " "
+                                            <span class="faint"><When at=v.at/></span>
+                                        })
+                                        .collect_view()}
                                 </dd>
                             }
                         });
@@ -948,6 +1023,8 @@ fn Traveler(item: Memo<Option<WorkItem>>) -> impl IntoView {
                             <dl class="kv">
                                 <dt>"Request"</dt>
                                 <dd class="request">{i.request.clone()}</dd>
+                                <dt>"When"</dt>
+                                <dd>{move || view! { <Moments list=times.get()/> }}</dd>
                                 {outcome}
                                 {verdicts}
                                 {doubts}
@@ -997,6 +1074,7 @@ fn CheckLog(id: String, name: String) -> impl IntoView {
 /// Everything that has happened to the item, newest last.
 #[component]
 fn Trail(item: Memo<Option<WorkItem>>) -> impl IntoView {
+    let today = today();
     view! {
         <div class="card">
             <h2>"Trail"</h2>
@@ -1004,9 +1082,11 @@ fn Trail(item: Memo<Option<WorkItem>>) -> impl IntoView {
                 {move || {
                     item.get()
                         .map(|i| {
+                            let days = day_lines(i.trail.iter().map(|t| t.at), today.get());
                             i.trail
                                 .iter()
-                                .map(|t| {
+                                .zip(days)
+                                .map(|(t, day)| {
                                     let stage = i
                                         .line
                                         .stages
@@ -1014,10 +1094,9 @@ fn Trail(item: Memo<Option<WorkItem>>) -> impl IntoView {
                                         .map(|s| s.kind.label())
                                         .unwrap_or("");
                                     view! {
+                                        <DayLine day=day/>
                                         <div class="ev">
-                                            <span class="t">
-                                                {crate::components::conversation::clock(t.at)}
-                                            </span>
+                                            <span class="t"><Clock at=t.at/></span>
                                             <span class="who">{stage}</span>
                                             <span class="what">{t.note.clone()}</span>
                                         </div>
@@ -1930,6 +2009,56 @@ mod packet_tests {
             assert!(html.contains("cargo test dates"), "{html}");
             assert!(html.contains("no longer has to pass"), "{html}");
         });
+    }
+
+    /// A request restarted from intake was triaged again for a later order, so
+    /// the first one must not claim that triage.
+    #[test]
+    fn an_order_lists_only_the_times_that_led_to_it() {
+        let mut item = at_qc(Pipeline::feature(), StageKind::Build);
+        item.created_at = Some(Timestamp(300));
+        let mut request: Request = serde_json::from_value(serde_json::json!({
+            "id": "RQ-3", "project": "web", "source": "typed", "kind": "manual",
+            "title": "t", "body": "b", "labels": [], "trust": "trusted",
+            "state": "Triaging", "received_at": 100,
+            "triage": {
+                "kind": "bug", "size": "S", "risk": "Low", "confidence": 0.9,
+                "line": "feature", "rationale": "Clear.", "model": "opus", "at": 200
+            },
+        }))
+        .unwrap();
+        let said = |item: &WorkItem, r: Option<&Request>| -> Vec<(i64, String)> {
+            moments(item, r)
+                .into_iter()
+                .map(|(at, what)| (at.0, what))
+                .collect()
+        };
+        let line = format!("Filed on the {} line", item.line.name);
+        assert_eq!(
+            said(&item, Some(&request)),
+            [
+                (100, "Came in".into()),
+                (200, "Triaged by opus".into()),
+                (300, line.clone())
+            ]
+        );
+
+        request.triage.as_mut().unwrap().at = Some(Timestamp(500));
+        item.state = ItemState::Shipped {
+            commit: "abc".into(),
+            into: "main".into(),
+        };
+        item.finished_at = Some(Timestamp(400));
+        assert_eq!(
+            said(&item, Some(&request)),
+            [
+                (100, "Came in".into()),
+                (300, line.clone()),
+                (400, "Shipped".into())
+            ]
+        );
+        // Filed by hand: there is no request behind it.
+        assert_eq!(said(&item, None), [(300, line), (400, "Shipped".into())]);
     }
 
     /// One order on the page, and how often a view drawn from a memo of it is

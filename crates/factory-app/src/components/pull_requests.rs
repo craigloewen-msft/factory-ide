@@ -33,8 +33,10 @@
 use super::prompt_bar::{resolved_choice, ModelPicker};
 use crate::api::{list_models, list_pull_requests};
 use crate::app::KingdomState;
+use crate::components::when::When;
 use crate::factory_api::review_pull_request;
-use factory_core::{City, CityId, ModelCatalogue, PullRequest, PullRequestList};
+use factory_core::range::parse_rfc3339_ms;
+use factory_core::{City, CityId, ModelCatalogue, PullRequest, PullRequestList, Timestamp};
 use leptos::prelude::*;
 use leptos_router::hooks::use_navigate;
 use std::collections::BTreeSet;
@@ -277,12 +279,7 @@ fn PullRow(
         }
     });
 
-    let updated = pull
-        .updated_at
-        .split('T')
-        .next()
-        .unwrap_or_default()
-        .to_string();
+    let updated = parse_rfc3339_ms(&pull.updated_at).map(Timestamp);
     let decision = pull.decision;
 
     view! {
@@ -340,7 +337,7 @@ fn PullRow(
                     <span class="count-removed">{format!("\u{2212}{}", pull.deletions)}</span>
                     {format!(" in {} file(s)", pull.changed_files)}
                 </span>
-                <span class="pull-updated">{format!("updated {updated}")}</span>
+                <span class="pull-updated">"updated "<When at=updated/></span>
             </div>
 
             <Show when=move || composing.get()>

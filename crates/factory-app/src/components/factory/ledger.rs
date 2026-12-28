@@ -5,11 +5,12 @@
 //! factory reads revert commits, reopened issues and red builds itself; the
 //! user can report what it cannot see, which lowers the line just the same.
 
-use super::items::{day_clock, filtered, outcome_of, pill_of};
+use super::items::{filtered, outcome_of, pill_of};
 use super::metrics::span;
 use super::order::absorb;
 use super::project_href;
 use crate::app::KingdomState;
+use crate::components::when::{today, When};
 use factory_core::{ItemState, WatchOutcome, WorkItem};
 use leptos::prelude::*;
 
@@ -73,6 +74,7 @@ pub fn LedgerPage() -> impl IntoView {
                             <tr>
                                 <th>"Order"</th>
                                 <th>"Line"</th>
+                                <th>"Filed"</th>
                                 <th>"Finished"</th>
                                 <th>"Lead"</th>
                                 <th>"Since"</th>
@@ -128,7 +130,9 @@ fn LedgerRow(item: WorkItem) -> impl IntoView {
         _ => String::new(),
     };
     let lead = span(item.finished().zip(item.created_at).map(|(f, c)| f.0 - c.0));
-    let outcome = outcome_of(&item);
+    let today = today();
+    let shipped = item.clone();
+    let outcome = move || outcome_of(&shipped, today.get());
     let escapable = matches!(item.state, ItemState::Shipped { .. })
         && !matches!(item.outcome, Some(WatchOutcome::Escaped { .. }));
     let id = item.id.to_string();
@@ -151,14 +155,15 @@ fn LedgerRow(item: WorkItem) -> impl IntoView {
                 </div>
             </td>
             <td class="small">{item.line.name.clone()}</td>
+            <td class="small faint"><When at=item.created_at/></td>
             <td class="small">
                 <span class=format!("pill {tint}")>{label}</span>
                 " "
-                <span class="faint">{day_clock(item.finished())}</span>
+                <span class="faint"><When at=item.finished()/></span>
             </td>
             <td class="small">{lead}</td>
             <td class="small">
-                {outcome
+                {move || outcome()
                     .map(|(label, tint, detail)| {
                         view! {
                             <span class=format!("pill {tint}") title=detail.clone()>{label}</span>
@@ -179,7 +184,7 @@ fn LedgerRow(item: WorkItem) -> impl IntoView {
                 let id = id.clone();
                 view! {
                     <tr class="escape-form">
-                        <td colspan="6">
+                        <td colspan="7">
                             <div class="row">
                                 <input
                                     class="grow"

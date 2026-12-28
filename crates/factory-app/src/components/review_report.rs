@@ -16,6 +16,7 @@
 //! "File comments" brings up an editor: one row per comment the agent
 //! suggested, each with a checkbox and its text open to edit.
 
+use crate::components::when::When;
 use crate::components::Prose;
 use crate::unsent::UnsentBox;
 use factory_core::{
@@ -170,7 +171,7 @@ pub(crate) fn ReviewReport(
                     {recommendation.label()}
                 </span>
                 <span class="proposal-at">
-                    {crate::components::conversation::clock(review.at)}
+                    <When at=review.at/>
                 </span>
                 <button
                     class="proposal-expand"
@@ -430,7 +431,7 @@ fn ThreadView(
         {move || discussion.get().map(|d| {
             let count = d.count();
             let fresh = new_ids.with(Vec::len);
-            let read_at = crate::components::conversation::clock(d.fetched_at);
+            let read_at = d.fetched_at;
             let summary = match (count, fresh) {
                 (0, _) => "Nobody has commented on the pull request yet".to_string(),
                 (n, 0) => format!("The thread \u{00b7} {n} comment(s)"),
@@ -444,7 +445,7 @@ fn ThreadView(
                         {move || if open.get() { "\u{25be} " } else { "\u{25b8} " }}
                         {summary}
                     </button>
-                    <span class="thread-read-at">{format!("last read {read_at}")}</span>
+                    <span class="thread-read-at">"last read "<When at=read_at/></span>
                     <Show when=move || open.get() && has_any>
                         {
                             let d = d2.clone();

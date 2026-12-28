@@ -9,7 +9,7 @@ use super::items::{filtered, ItemCard};
 use super::order::absorb;
 use super::{badge_for, project_href, rail_clock, since};
 use crate::app::KingdomState;
-use crate::components::conversation::clock;
+use crate::components::when::{self, Ago};
 use crate::components::PromptBar;
 use crate::unsent::{UnsentBox, ORDER_PICKS};
 use factory_core::flow::{station_of, Station};
@@ -185,7 +185,7 @@ pub fn Floor() -> impl IntoView {
                             key=|r: &Request| (r.id.clone(), r.state.key())
                             let:request
                         >
-                            <RequestCard request=request/>
+                            <RequestCard request=request now=now/>
                         </For>
                         <For
                             each=move || here.get()
@@ -555,7 +555,7 @@ fn PlanCard(
     let moved_at = Memo::new(move |_| state.activity_of(&id).or(recorded));
     let age = move || since(now.get(), moved_at.get());
     let age_hover = move || match moved_at.get() {
-        Some(at) => format!("Last activity at {}", clock(Some(at))),
+        Some(at) => format!("Last activity {}", when::full(at)),
         None => String::new(),
     };
     let href = {
@@ -587,7 +587,7 @@ fn PlanCard(
 
 /// One open request in triage, as a unit card.
 #[component]
-fn RequestCard(request: Request) -> impl IntoView {
+fn RequestCard(request: Request, now: Memo<Option<factory_core::Timestamp>>) -> impl IntoView {
     let state = expect_context::<KingdomState>();
     let href = {
         let id = request.id.clone();
@@ -611,6 +611,7 @@ fn RequestCard(request: Request) -> impl IntoView {
                 <span class="tag chore">{kind}</span>
                 <span class="proj">{request.source.clone()}</span>
                 <span class="pill">{request.state.label()}</span>
+                <span class="age"><Ago at=request.received_at now=now/></span>
             </div>
         </a>
     }

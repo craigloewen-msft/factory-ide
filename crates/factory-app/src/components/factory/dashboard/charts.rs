@@ -1,5 +1,5 @@
-use super::super::items::date_of;
 use super::*;
+use crate::components::when::day_month;
 use factory_core::metrics::ChartDay;
 
 type Pick = RwSignal<Option<(String, Row, Unit)>>;
@@ -203,7 +203,7 @@ pub(super) fn first_pass(chart: &[ChartDay], first: &Series, range: DateRange) -
             let row = first.get(&day)?.first()?.clone();
             let title = format!(
                 "{} · {} first pass ({} orders) · limits {}–{}",
-                date_of(Some(d.day)),
+                day_month(day),
                 pct(d.p),
                 d.n,
                 pct(d.lower),

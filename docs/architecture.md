@@ -221,6 +221,8 @@ crates/
                     note_composer.rs (the one box a note is written in, shared
                     with the proposal's margin), review_notes.rs,
                     wells.rs (the shared-resources screen), ports_badge.rs,
+                    when.rs (how every date and time is written, and the day
+                    lines in the logs),
                     proposal/ (mod.rs the card, body.rs the annotatable blocks,
                     notes.rs the gathered margin, diff.rs a revision against
                     what it revises)

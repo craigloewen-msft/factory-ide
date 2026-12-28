@@ -1550,7 +1550,9 @@ async fn edits_are_applied_once_and_measured_against_the_original_estimate() {
         .unwrap()
         .id;
     intake::triage(&id).await;
-    let original = intake::request(&id).unwrap().triage.unwrap().estimate();
+    let first = intake::request(&id).unwrap().triage.unwrap();
+    assert!(first.at.is_some(), "when triage finished is kept");
+    let original = first.estimate();
     assert_eq!(original.risk, Risk::High);
     let edit = Estimate {
         risk: Risk::Medium,
@@ -1574,6 +1576,8 @@ async fn edits_are_applied_once_and_measured_against_the_original_estimate() {
     assert_eq!(retry.decisions[0].suggested.as_ref(), Some(&original));
     assert!(retry.triage.is_none());
     intake::triage(&id).await;
+    let again = intake::request(&id).unwrap().triage.unwrap().at;
+    assert!(again >= first.at && again.is_some());
     assert!(
         intake::confirm(&id, 0, edit.clone()).is_err(),
         "stale revision"
@@ -3819,6 +3823,7 @@ fn overruling_a_repeat_covers_every_request_triage_named() {
         rationale: "Looks like both.".into(),
         reply: None,
         model: String::new(),
+        at: None,
     };
     let mut r: Request = serde_json::from_value(serde_json::json!({
         "id": "RQ-3", "project": "p", "source": "typed", "kind": "manual",

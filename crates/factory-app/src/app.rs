@@ -593,6 +593,7 @@ pub fn App() -> impl IntoView {
 
     let state = KingdomState::new();
     provide_context(state);
+    crate::components::when::provide_today();
     restore_choice(state.choice);
     restore_workspace(state.workspace);
     restore_preferences(state);

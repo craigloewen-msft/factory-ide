@@ -7,6 +7,19 @@
 
 @keyframes pulse { 50% { opacity: .35; } }
 
+// Every time the user reads (`when.rs`). It takes the colour and size of what
+// it stands in; steady digits and one line are all it adds.
+.when { font-variant-numeric: tabular-nums; white-space: nowrap; }
+
+// The day a log's next rows belong to, named only where it changes. Outside
+// `.factory-page` because the conversation is drawn on its own too.
+.day-line {
+  display: flex; align-items: center; gap: 10px;
+  padding: 6px 0 2px;
+  color: var(--faint); font-family: var(--mono); font-size: 11px;
+  &::before, &::after { content: ""; flex: 1; border-top: 1px solid var(--line-soft); }
+}
+
 .factory-page {
   overflow-y: auto;
   padding: 20px 22px 40px;
@@ -163,6 +176,11 @@ dd.kv-wide { padding: 8px 12px; background: var(--panel-2); border: 1px solid va
 .log { font-family: var(--mono); font-size: 12px; }
 .log .ev { display: grid; grid-template-columns: 62px 110px 1fr; gap: 10px; padding: 5px 0; border-bottom: 1px dashed var(--line-soft); }
 .log .ev .t { color: var(--faint); }
+
+// What happened when, in a few lines (`Moments` in `when.rs`).
+.moments { list-style: none; margin: 0; padding: 0; font-size: 12px; color: var(--muted); }
+.moments li { display: flex; gap: 10px; padding: 1px 0; }
+.moments .when { flex: 0 0 86px; color: var(--faint); }
 .log .ev .who { color: var(--cyan); }
 .log .ev .what { color: var(--text); white-space: pre-wrap; }
 .log .ev.tool .what { color: var(--muted); }

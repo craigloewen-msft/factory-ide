@@ -591,6 +591,13 @@ that owns a worktree is persisted.
 | Metrics | Is the factory getting better, and at what cost? | `metrics.html` |
 | Shipped ledger | What left, and did it hold? | `ledger.html` |
 
+**Times.** Every screen writes a moment the same way, in the browser's timezone
+and small and faint: `14:05` today, `3 Jun 14:05` earlier this year, `3 Jun 2024`
+otherwise, with the full date and time on hover. An age ("6m ago") is used only
+where age is the point. A log keeps `14:05` on its rows and names the day on a
+thin line where it changes, with none for a log that is all from today. A time
+that was never recorded is left out, not guessed. Metrics count in UTC days.
+
 ## 16. Build plan
 
 Each phase ships something usable and keeps `cargo test-all` green. The

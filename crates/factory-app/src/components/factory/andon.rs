@@ -6,10 +6,11 @@
 //! bar as the item's own page.
 
 use super::action_bar::ActionBar;
-use super::items::Decision;
+use super::items::{last_at, Decision};
 use super::order::absorb;
-use super::{project_href, rail_clock, since};
+use super::{project_href, rail_clock};
 use crate::app::KingdomState;
+use crate::components::when::{Ago, When};
 use factory_core::{
     CityId, Finding, ItemState, ProjectFilter, Request, RequestState, StopKind, Timestamp,
     TrailEntry, TrailKind, WorkItem, WorkItemId,
@@ -19,12 +20,8 @@ use leptos::prelude::*;
 const DAY_MS: i64 = 24 * 60 * 60 * 1_000;
 
 /// When the item stopped: its last stop in the trail.
-fn stopped_at(item: &WorkItem) -> Option<Timestamp> {
-    item.trail
-        .iter()
-        .rev()
-        .find(|t| t.kind == TrailKind::Stopped)
-        .and_then(|t| t.at)
+pub(crate) fn stopped_at(item: &WorkItem) -> Option<Timestamp> {
+    last_at(item, TrailKind::Stopped)
 }
 
 /// How often each kind of stop happened in the last `days`, most first. A
@@ -150,7 +147,7 @@ pub fn AndonPage() -> impl IntoView {
                         <b>{id.to_string()}</b>
                         " "
                         {t.note.clone()}
-                        <span class="right faint">{since(Some(at), t.at)}</span>
+                        <span class="right faint"><Ago at=t.at now=now/></span>
                     </div>
                 }
             })
@@ -243,7 +240,9 @@ fn StopCard(item: WorkItem, now: Memo<Option<Timestamp>>) -> impl IntoView {
                 .iter()
                 .map(|t| {
                     let (kind, note) = (format!("{:?}", t.kind), t.note.clone());
-                    view! { <li><span class="faint">{kind}</span>" "{note}</li> }
+                    view! {
+                        <li><span class="faint"><When at=t.at/>" "{kind}</span>" "{note}</li>
+                    }
                 })
                 .collect_view()
         })
@@ -258,7 +257,7 @@ fn StopCard(item: WorkItem, now: Memo<Option<Timestamp>>) -> impl IntoView {
                 <span class="pill red">{kind.label()}</span>
                 <a class="faint tiny" href=href>{item.id.to_string()}</a>
                 <b>{item.title.clone()}</b>
-                <span class="right faint small">{move || since(now.get(), at)}</span>
+                <span class="right faint small"><Ago at=at now=now/></span>
             </div>
             <p class="stop-why">{why}</p>
             <div class="small muted">

@@ -18,6 +18,7 @@ use crate::components::resizer::{restore_flag, restore_width, store_flag, Bounds
 // apart once already.
 use crate::components::factory::badge_for;
 use crate::components::review_report::{ReviewControls, ReviewReport};
+use crate::components::when::{day_lines, today, Clock, DayLine};
 use crate::components::BrowserView;
 use crate::components::ChangesRail;
 use crate::components::DiffView;
@@ -1253,7 +1254,7 @@ fn ConversationBody(
                                 let queued_id = word.id.clone();
                                 view! {
                                     <div class="chat-msg is_user queued-word">
-                                        <span class="msg-at">{clock(word.at)}</span>
+                                        <span class="msg-at"><Clock at=word.at/></span>
                                         <span class="msg-who">"You"</span>
                                         <span class="msg-body">{word.body.clone()}</span>
                                         <span class="queued-mark">"waiting to be heard"</span>
@@ -1938,6 +1939,39 @@ fn Transcript(live: Memo<Option<Plan>>, follow: Follow) -> impl IntoView {
     });
     let hidden = Memo::new(move |_| window_start(total.get(), shown.get()));
 
+    // The day to name above each row, by its position. Worked out from the times
+    // the rows show and nothing else, so a push that only settles a call or adds
+    // to one costs no dates. A row reads its own line from here rather than
+    // being handed it: "show earlier" and a deletion both move where a day
+    // starts without changing the row.
+    let times = Memo::new(move |_| {
+        let start = hidden.get();
+        live.with(|p| {
+            p.as_ref().map(|p| {
+                p.transcript
+                    .iter()
+                    .skip(start)
+                    .map(|e| match e {
+                        Entry::Tool(t) => t.at,
+                        e => e.at(),
+                    })
+                    .collect::<Vec<_>>()
+            })
+        })
+        .unwrap_or_default()
+    });
+    let today = today();
+    let days = Memo::new(move |_| {
+        let start = hidden.get();
+        times.with(|times| {
+            day_lines(times.iter().copied(), today.get())
+                .into_iter()
+                .enumerate()
+                .filter_map(|(n, day)| Some((start + n, day?)))
+                .collect::<std::collections::HashMap<_, _>>()
+        })
+    });
+
     // Adding to the window prepends lines above him, which would otherwise
     // shove everything he is reading down the screen. Measured before and after
     // by `keep_place_after`.
@@ -2042,18 +2076,21 @@ fn Transcript(live: Memo<Option<Plan>>, follow: Follow) -> impl IntoView {
             // settling in place re-renders. Keying on the index alone would
             // leave a running command showing "working..." forever -- the list
             // is the same length when a result arrives as it was when the call
-            // was recorded.
-            key=|(i, entry)| (*i, entry_version(entry))
+            // was recorded. And by which entry it is, because deleting one moves
+            // every later one up: a row kept for its position alone would go on
+            // showing the line that used to be there.
+            key=|(i, entry)| (*i, entry_version(entry), entry_identity(entry))
             let:entry
         >
             {
                 let (index, line) = entry;
-                match line {
+                let day = Memo::new(move |_| days.with(|d| d.get(&index).copied()));
+                let row = match line {
                     Entry::Message(u) => {
                         let is_user = u.speaker == Speaker::User;
                         view! {
                             <div class="chat-msg" class:is_user=is_user>
-                                <span class="msg-at">{clock(u.at)}</span>
+                                <span class="msg-at"><Clock at=u.at/></span>
                                 <span class="msg-who">
                                     {if is_user { "You" } else { "Agent" }}
                                 </span>
@@ -2087,7 +2124,7 @@ fn Transcript(live: Memo<Option<Plan>>, follow: Follow) -> impl IntoView {
                     // notice as counsel would misrepresent who is speaking.
                     Entry::Note(n) => view! {
                         <div class=format!("chat-note note-{}", n.kind.css_suffix())>
-                            <span class="note-at">{clock(n.at)}</span>
+                            <span class="note-at"><Clock at=n.at/></span>
                             {n.body.clone()}
                         </div>
                     }
@@ -2144,6 +2181,10 @@ fn Transcript(live: Memo<Option<Plan>>, follow: Follow) -> impl IntoView {
                         }
                         .into_any()
                     }
+                };
+                view! {
+                    {move || view! { <DayLine day=day.get()/> }}
+                    {row}
                 }
             }
         </For>
@@ -2525,7 +2566,7 @@ fn subagent_status(status: PlanStatus) -> &'static str {
 ///
 /// In this component, which survives the push socket for a reason worth stating
 /// because it is not obvious. `Transcript`'s `<For>` is keyed by
-/// `(index, entry_version)`, and `entry_version` is 1 for the whole time a call
+/// `(index, entry_version, entry_identity)`, and none of them moves while a call
 /// is in flight -- so deeds landing elsewhere in the conversation re-render the list
 /// without rebuilding this row. A future change to that key would silently send
 /// him back to question one every time the agent did anything.
@@ -2961,6 +3002,15 @@ fn entry_version(entry: &Entry) -> u8 {
     }
 }
 
+/// Tells one entry from another that takes its place in the transcript. It never
+/// changes over an entry's life: a call is named by its id, not by its state.
+fn entry_identity(entry: &Entry) -> (Option<i64>, Option<String>) {
+    match entry {
+        Entry::Tool(d) => (d.at.map(|t| t.0), Some(d.id.clone())),
+        e => (e.at().map(|t| t.0), None),
+    }
+}
+
 /// One tool call: a summary line the user can skim, and the detail beneath it.
 ///
 /// **Open by default.** The user is here to watch the agent work, and the
@@ -2996,7 +3046,7 @@ fn ToolCallLine(
         "refused" => "\u{2715}",
         _ => "\u{25cf}",
     };
-    let at = clock(tool_call.at);
+    let at = tool_call.at;
     let tool = tool_call.tool.clone();
 
     // The arguments matter more than the tool's name -- "bash" tells the user
@@ -3035,7 +3085,7 @@ fn ToolCallLine(
     view! {
         <div class=format!("chat-deed deed-{state}")>
             <button class="deed-line" on:click=move |_| set_open.update(|o| *o = !*o)>
-                <span class="deed-at">{at}</span>
+                <span class="deed-at"><Clock at=at/></span>
                 <span class="deed-mark">{mark}</span>
                 <span class="deed-tool">{tool}</span>
                 <span class="deed-gist">{gist}</span>
@@ -3347,33 +3397,6 @@ pub(crate) fn browser_now() -> Option<Timestamp> {
     Some(Timestamp(js_sys::Date::now() as i64))
 }
 
-/// A log entry's time as a bare `HH:MM` in the user's own timezone.
-///
-/// Browser-only, and that is not a limitation: the stamp is UTC milliseconds and
-/// only the browser knows what the user's clock reads. Under SSR this is the
-/// empty string, which never reaches him -- the whole app is gated behind a
-/// kingdom being open, and that only becomes true on the client.
-///
-/// Shared with the proposal card rather than spelled twice: a proposal's clock
-/// and a message's clock must read identically, and two implementations is how
-/// they come to differ by an hour on one side of a daylight-saving change.
-pub(crate) fn clock(at: Option<Timestamp>) -> String {
-    #[cfg(feature = "hydrate")]
-    {
-        let Some(Timestamp(ms)) = at else {
-            return String::new();
-        };
-        let date = js_sys::Date::new(&wasm_bindgen::JsValue::from_f64(ms as f64));
-        format!("{:02}:{:02}", date.get_hours(), date.get_minutes())
-    }
-
-    #[cfg(not(feature = "hydrate"))]
-    {
-        let _ = at;
-        String::new()
-    }
-}
-
 /// How far short of the bottom still counts as being at the bottom, in pixels.
 ///
 /// Slack rather than an equality, because the browser's own numbers do not land
@@ -3396,6 +3419,30 @@ const BOTTOM_SLACK: i32 = 24;
 #[cfg_attr(not(feature = "hydrate"), allow(dead_code))]
 fn is_at_bottom(scroll_top: i32, client_height: i32, scroll_height: i32) -> bool {
     scroll_height - (scroll_top + client_height) <= BOTTOM_SLACK
+}
+
+/// Whether a scroll leaves the user following the newest line.
+///
+/// Being at the bottom always does. Short of it, he may not have moved at all:
+/// a jump of our own is reported a moment later, and a line drawn in between
+/// puts the bottom further down. `moved` is how far down the screen each line he
+/// was following has gone since. His scrolling up moves all of them; a new line
+/// moves only what is below it.
+#[cfg_attr(not(feature = "hydrate"), allow(dead_code))]
+fn still_following(was: bool, at_bottom: bool, moved: &[f64]) -> bool {
+    // Layout rounds, so a line that stayed can be a pixel out.
+    at_bottom || (was && moved.iter().any(|by| *by <= 2.0))
+}
+
+/// How many of the log's last elements [`Follow`] remembers. More than one,
+/// because a new line can go in above the last of them, and any can be redrawn.
+#[cfg(feature = "hydrate")]
+const NEWEST_KEPT: usize = 8;
+
+/// How far below the foot of the log, as it is on the screen, `line` ends.
+#[cfg(feature = "hydrate")]
+fn below_foot(log: &web_sys::Element, line: &web_sys::Element) -> f64 {
+    line.get_bounding_client_rect().bottom() - log.get_bounding_client_rect().bottom()
 }
 
 /// How many of the newest transcript entries the conversation draws at first, and
@@ -3421,15 +3468,16 @@ fn window_start(total: usize, shown: usize) -> usize {
 /// every few seconds on a busy plan.
 ///
 /// **Whether he was at the bottom is measured on scroll, never in the effect,
-/// and that is the whole trick.** By the time the effect runs the new line is
-/// already laid out, so `scroll_height` includes it: a user who was pinned
+/// and that is the whole trick.** By the time the effect runs the new line may
+/// already be laid out, and then `scroll_height` includes it: a user who was pinned
 /// measures as a screenful adrift and would never be followed again. So the flag
 /// is written by the log's own scroll handler and only read when something
 /// lands. A programmatic jump fires `scroll` too, so our own scrolling re-arms
-/// it, and the flag starts pinned -- which is what makes opening a plan land on
-/// the newest line as it always did.
+/// it (late, which is what [`still_following`] allows for), and the flag starts
+/// pinned -- which is what makes opening a plan land on the newest line as it
+/// always did.
 ///
-/// `Copy` in all three fields, so the one value can be handed to the effect, the
+/// `Copy` in every field, so the one value can be handed to the effect, the
 /// scroll handler, the pill and the composer alike.
 #[derive(Clone, Copy)]
 struct Follow {
@@ -3441,6 +3489,10 @@ struct Follow {
     /// Whether something landed while he was reading further up -- what the pill
     /// at the foot of the log is drawn from.
     missed: RwSignal<bool>,
+    /// The log's last elements when it was last at its bottom, and how far below
+    /// the foot of the log each one ended.
+    #[cfg(feature = "hydrate")]
+    newest: StoredValue<Vec<(web_sys::Element, f64)>, LocalStorage>,
 }
 
 impl Follow {
@@ -3450,6 +3502,8 @@ impl Follow {
             log: NodeRef::new(),
             pinned: StoredValue::new(true),
             missed: RwSignal::new(false),
+            #[cfg(feature = "hydrate")]
+            newest: StoredValue::new_local(Vec::new()),
         };
 
         #[cfg(feature = "hydrate")]
@@ -3457,7 +3511,16 @@ impl Follow {
             // Tracked so a new line or a draft starting re-runs this.
             let _ = watch.get();
             if follow.pinned.get_value() {
-                follow.scroll_to_bottom();
+                // After the render, as in `keep_place_after`. This effect and
+                // the one that draws the rows wake in no fixed order, so the new
+                // line may not be there to scroll to yet.
+                // Asked again then, because he may have scrolled up or left the
+                // page in the meantime.
+                request_animation_frame(move || match follow.pinned.try_get_value() {
+                    Some(true) => follow.scroll_to_bottom(),
+                    Some(false) => follow.missed.set(!follow.at_bottom()),
+                    None => {}
+                });
                 follow.missed.set(false);
             } else {
                 // Measured *after* the change, and only to suppress a pill with
@@ -3481,10 +3544,13 @@ impl Follow {
         #[cfg(feature = "hydrate")]
         {
             let at_bottom = self.at_bottom();
-            self.pinned.set_value(at_bottom);
+            let following =
+                still_following(self.pinned.get_value(), at_bottom, &self.newest_moved());
+            self.pinned.set_value(following);
             // Scrolling back down himself answers the pill as well as the button
             // does.
             if at_bottom {
+                self.remember_newest();
                 self.missed.set(false);
             }
         }
@@ -3530,7 +3596,39 @@ impl Follow {
     fn scroll_to_bottom(self) {
         if let Some(el) = self.log.get_untracked() {
             el.set_scroll_top(el.scroll_height());
+            self.remember_newest();
         }
+    }
+
+    #[cfg(feature = "hydrate")]
+    fn remember_newest(self) {
+        let Some(log) = self.log.get_untracked() else {
+            return;
+        };
+        let newest =
+            std::iter::successors(log.last_element_child(), |el| el.previous_element_sibling())
+                .take(NEWEST_KEPT)
+                .map(|el| {
+                    let below = below_foot(&log, &el);
+                    (el, below)
+                })
+                .collect();
+        self.newest.set_value(newest);
+    }
+
+    /// How far down each remembered line that is still drawn has moved.
+    #[cfg(feature = "hydrate")]
+    fn newest_moved(self) -> Vec<f64> {
+        let Some(log) = self.log.get_untracked() else {
+            return Vec::new();
+        };
+        self.newest.with_value(|newest| {
+            newest
+                .iter()
+                .filter(|(el, _)| el.is_connected())
+                .map(|(el, was)| below_foot(&log, el) - was)
+                .collect()
+        })
     }
 
     /// Whether the log is showing its newest line right now. `true` when there
@@ -3701,6 +3799,18 @@ mod tests {
             c.outcome = Some(ToolOutcome::done("ok"));
         }
         Entry::Tool(c)
+    }
+
+    /// A row is redrawn when a deletion puts another entry in its place, and
+    /// not when its own call settles into the same place.
+    #[test]
+    fn an_entry_keeps_its_identity_until_another_takes_its_place() {
+        let (running, done) = (call("bash", false), call("bash", true));
+        assert_eq!(entry_identity(&running), entry_identity(&done));
+        assert_ne!(
+            entry_identity(&running),
+            entry_identity(&call("read", true))
+        );
     }
 
     /// What the conversation rebuilds its body on.
@@ -3933,6 +4043,20 @@ mod tests {
         // is at the bottom by definition. Reading this as "scrolled up" would
         // mean a short conversation never followed a reply at all.
         assert!(is_at_bottom(0, 200, 120));
+    }
+
+    /// Our own jump is reported after the next line is drawn, which must not
+    /// read as him scrolling away. Him scrolling away must.
+    #[test]
+    fn a_line_drawn_before_a_jump_is_reported_does_not_end_the_following() {
+        // A line at the end, then one put in above the last line.
+        assert!(still_following(true, false, &[0.0, 0.0]));
+        assert!(still_following(true, false, &[34.8, 0.4]));
+        assert!(!still_following(true, false, &[120.0, 120.0]));
+        assert!(!still_following(true, false, &[]));
+        // Once he has gone, only the bottom brings him back.
+        assert!(!still_following(false, false, &[0.0]));
+        assert!(still_following(false, true, &[]));
     }
 
     /// Which slice of a long conversation is drawn.

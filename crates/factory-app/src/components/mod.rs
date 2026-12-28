@@ -19,6 +19,7 @@ mod review_report;
 
 mod terminal_view;
 mod wells;
+pub(crate) mod when;
 
 pub use browser_view::BrowserView;
 pub use changes_rail::ChangesRail;

@@ -5,9 +5,10 @@
 //! user accepts, sends back with a note, or scraps; the line does the rest.
 
 use super::intake::risk_class;
-use super::items::filtered;
+use super::items::{brought_up_at, filtered};
 use super::project_href;
 use crate::app::KingdomState;
+use crate::components::when::When;
 use factory_core::{work::qc_order, ItemState};
 use leptos::prelude::*;
 
@@ -64,6 +65,9 @@ pub fn QcInbox() -> impl IntoView {
                                 {i.title.clone()}
                             </div>
                             <div class="small muted">{why}</div>
+                            {brought_up_at(&i).map(|at| view! {
+                                <div class="tiny faint">"With you since "<When at=Some(at)/></div>
+                            })}
                         </div>
                     </a>
                 }

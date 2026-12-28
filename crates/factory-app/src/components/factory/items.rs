@@ -6,9 +6,11 @@
 //! watch an item cross the floor.
 
 use crate::app::KingdomState;
+use crate::components::when::{self, When};
 use crate::factory_api::{ActiveCommand, OutputSource};
 use factory_core::{
-    CheckOutcome, Entry, ItemState, Plan, StageKind, ToolOutcome, TrailKind, WorkItem, WorkItemId,
+    CheckOutcome, Entry, ItemState, Plan, StageKind, Timestamp, ToolOutcome, TrailKind, WorkItem,
+    WorkItemId,
 };
 use leptos::prelude::*;
 
@@ -147,59 +149,14 @@ pub(crate) fn whereabouts(item: &WorkItem) -> String {
     }
 }
 
-/// A moment as "3 May 14:05", in the user's own timezone. Empty on the
-/// server, which does not know it.
-pub(crate) fn day_clock(at: Option<factory_core::Timestamp>) -> String {
-    #[cfg(feature = "hydrate")]
-    {
-        const MONTHS: [&str; 12] = [
-            "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-        ];
-        let Some(factory_core::Timestamp(ms)) = at else {
-            return String::new();
-        };
-        let date = js_sys::Date::new(&wasm_bindgen::JsValue::from_f64(ms as f64));
-        format!(
-            "{} {} {:02}:{:02}",
-            date.get_date(),
-            MONTHS[date.get_month() as usize % 12],
-            date.get_hours(),
-            date.get_minutes()
-        )
-    }
-
-    #[cfg(not(feature = "hydrate"))]
-    {
-        let _ = at;
-        String::new()
-    }
-}
-
-/// The UTC date of a moment, as "3 May". The same on server and browser,
-/// which is what a day boundary drawn in UTC wants.
-pub(crate) fn date_of(at: Option<factory_core::Timestamp>) -> String {
-    const MONTHS: [&str; 12] = [
-        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-    ];
-    let Some(factory_core::Timestamp(ms)) = at else {
-        return String::new();
-    };
-    // Howard Hinnant's civil-from-days.
-    let z = ms.div_euclid(86_400_000) + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    format!("{day} {}", MONTHS[(month - 1) as usize])
-}
-
 /// What became of shipped work: the outcome, its tint, and a line of detail.
-pub(crate) fn outcome_of(item: &WorkItem) -> Option<(&'static str, &'static str, String)> {
+/// `today` is the user's current day ([`when::today`]).
+pub(crate) fn outcome_of(
+    item: &WorkItem,
+    today: Option<i64>,
+) -> Option<(&'static str, &'static str, String)> {
     use factory_core::WatchOutcome;
-    let clock = day_clock;
+    let clock = |at| when::short(at, today);
     Some(match item.outcome.as_ref()? {
         o @ WatchOutcome::Watching { until } => (
             o.label(),
@@ -286,7 +243,10 @@ pub(crate) fn ItemCard(item: WorkItem) -> impl IntoView {
                 <span class=format!("pill {tint}")>{label}</span>
                 {item.cost.usd_label().map(|usd| view! { <span class="cost mono">{usd}</span> })}
             </div>
-            <div class="meta">{whereabouts(&item)}</div>
+            <div class="meta">
+                {whereabouts(&item)}
+                {item.finished().map(|at| view! { <span class="age"><When at=Some(at)/></span> })}
+            </div>
             <NowDoing item=item.clone()/>
         </a>
     }
@@ -302,11 +262,13 @@ fn NowDoing(item: WorkItem) -> impl IntoView {
             let plan = item.run.as_ref().and_then(|id| k.plan(id));
             now_doing(&item, plan, now.get())
         })?;
-        let tip = match (&item.state, brought_up_at(&item)) {
-            (ItemState::Waiting(_), Some(at)) => format!(
-                "Brought to you at {}",
-                crate::components::conversation::clock(Some(factory_core::Timestamp(at)))
-            ),
+        let tip = match (&item.state, brought_up_at(&item), started_at(&item)) {
+            (ItemState::Waiting(_), Some(at), _) => {
+                format!("Brought to you {}", when::full(at))
+            }
+            (ItemState::Running, _, Some(at)) => {
+                format!("{text}\nThis stage started {}", when::full(at))
+            }
             _ => text.clone(),
         };
         Some(view! {
@@ -337,9 +299,7 @@ pub(crate) fn clock() -> i64 {
     }
     #[cfg(not(feature = "hydrate"))]
     {
-        factory_core::Timestamp::now()
-            .map(|t| t.0)
-            .unwrap_or_default()
+        Timestamp::now().map(|t| t.0).unwrap_or_default()
     }
 }
 
@@ -394,15 +354,22 @@ pub(crate) fn short_duration(ms: i64) -> String {
 }
 
 /// When an item was last brought to the user for QC: the time of its newest
-/// `Gated` history entry, in milliseconds since the epoch. Notes logged while
-/// it waits do not move it.
-pub(crate) fn brought_up_at(item: &WorkItem) -> Option<i64> {
+/// `Gated` history entry. Notes logged while it waits do not move it.
+pub(crate) fn brought_up_at(item: &WorkItem) -> Option<Timestamp> {
+    last_at(item, TrailKind::Gated)
+}
+
+/// When the item's current run was started.
+fn started_at(item: &WorkItem) -> Option<Timestamp> {
+    last_at(item, TrailKind::Dispatched)
+}
+
+/// When `kind` last happened to the item.
+pub(crate) fn last_at(item: &WorkItem, kind: TrailKind) -> Option<Timestamp> {
     item.trail
         .iter()
-        .rev()
-        .find(|e| e.kind == TrailKind::Gated)
+        .rfind(|e| e.kind == kind)
         .and_then(|e| e.at)
-        .map(|t| t.0)
 }
 
 /// What an item is doing this moment, in one line for its card, and whether
@@ -431,7 +398,7 @@ pub(crate) fn now_doing(item: &WorkItem, plan: Option<&Plan>, now: i64) -> Optio
     match &item.state {
         ItemState::Waiting(_) => {
             let since = brought_up_at(item)
-                .map(|t| format!(" \u{b7} {}", short_duration(now - t)))
+                .map(|t| format!(" \u{b7} {}", short_duration(now - t.0)))
                 .unwrap_or_default();
             return Some((format!("Waiting on you{since}"), false));
         }
@@ -632,7 +599,7 @@ mod tests {
         );
         let mut call =
             factory_core::ToolCall::started("c1", "bash", serde_json::json!({"cmd": "ls"}));
-        call.at = Some(factory_core::Timestamp(10_000));
+        call.at = Some(Timestamp(10_000));
         plan.transcript.push(Entry::Tool(call));
         plan.working_on = Some("bash: ls".into());
         assert_eq!(
@@ -657,14 +624,14 @@ mod tests {
         let mut run = plan();
         let mut done =
             factory_core::ToolCall::started("a", "read_file", serde_json::json!({"path": "x.rs"}));
-        done.at = Some(factory_core::Timestamp(0));
+        done.at = Some(Timestamp(0));
         done.outcome = Some(ToolOutcome::done("ok"));
-        done.settled_at = Some(factory_core::Timestamp(2_000));
+        done.settled_at = Some(Timestamp(2_000));
         run.transcript.push(Entry::Tool(done));
         let mut helper = plan();
         let mut open =
             factory_core::ToolCall::started("b", "bash", serde_json::json!({"cmd": "cargo build"}));
-        open.at = Some(factory_core::Timestamp(9_000));
+        open.at = Some(Timestamp(9_000));
         helper.transcript.push(Entry::Tool(open));
         let rows = history(
             &i,
@@ -731,7 +698,7 @@ mod tests {
                 "bash",
                 serde_json::json!({"cmd":"build"}),
             );
-            call.at = Some(factory_core::Timestamp(n as i64 + 1));
+            call.at = Some(Timestamp(n as i64 + 1));
             call.outcome = Some(ToolOutcome::done("returned a handle"));
             run.transcript.push(Entry::Tool(call));
         }
@@ -754,17 +721,13 @@ mod tests {
         i.trail.clear();
         i.state = ItemState::Waiting(Default::default());
         assert_eq!(now_doing(&i, None, 90_000).unwrap().0, "Waiting on you");
-        i.log(
-            Some(factory_core::Timestamp(20_000)),
-            TrailKind::Gated,
-            "ready",
-        );
+        i.log(Some(Timestamp(20_000)), TrailKind::Gated, "ready");
         assert_eq!(
             now_doing(&i, None, 90_000).unwrap().0,
             "Waiting on you \u{b7} 1m 10s"
         );
         i.log(
-            Some(factory_core::Timestamp(80_000)),
+            Some(Timestamp(80_000)),
             TrailKind::Note,
             "a note while it waits",
         );
@@ -809,15 +772,6 @@ mod tests {
             Pipeline::feature(),
             None,
         )
-    }
-
-    #[test]
-    fn a_date_reads_as_its_utc_day() {
-        use factory_core::Timestamp;
-        assert_eq!(date_of(Some(Timestamp(0))), "1 Jan");
-        // 2024-02-29T23:59:59Z, a leap day.
-        assert_eq!(date_of(Some(Timestamp(1_709_251_199_000))), "29 Feb");
-        assert_eq!(date_of(None), "");
     }
 
     #[test]

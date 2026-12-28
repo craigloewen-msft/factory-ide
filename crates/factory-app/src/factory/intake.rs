@@ -802,15 +802,7 @@ pub(super) fn investigate(item: &WorkItem) -> Result<Option<RequestId>, String> 
         .ok_or("That stop is already recorded.")?;
         if let Some(of) = same {
             let root = PathBuf::from(&k.root);
-            let mut joined = request.clone();
-            joined.triage = Some(TriageReport {
-                duplicates: vec![of.clone()],
-                confidence: 1.0,
-                rationale: "The same stop is being investigated already.".into(),
-                model: "rule".into(),
-                ..fallback(&joined, &lines::all().0)
-            });
-            joined.state = RequestState::Duplicate { of };
+            let joined = held_as_repeat(request.clone(), of, Timestamp::now());
             save(&root, &joined).map_err(|e| format!("Could not record the request: {e}"))?;
             if let Some(kept) = k.requests.iter_mut().find(|r| r.id == joined.id) {
                 *kept = joined;
@@ -828,6 +820,22 @@ pub(super) fn investigate(item: &WorkItem) -> Result<Option<RequestId>, String> 
         Some(next)
     })?;
     Ok(Some(id))
+}
+
+/// `request`, held because `of` is investigating the same stop already. Triage
+/// and the hold are one moment, `at`, so its history lists them in that order.
+fn held_as_repeat(mut request: Request, of: String, at: Option<Timestamp>) -> Request {
+    request.triage = Some(TriageReport {
+        duplicates: vec![of.clone()],
+        confidence: 1.0,
+        rationale: "The same stop is being investigated already.".into(),
+        model: "rule".into(),
+        at,
+        ..fallback(&request, &lines::all().0)
+    });
+    request.state = RequestState::Duplicate { of };
+    request.updated_at = at;
+    request
 }
 
 /// How much of a stopped item's record its investigation is told.
@@ -1165,6 +1173,37 @@ pub async fn take_pull_request(url: &str) -> Result<WorkItem, String> {
         item.feedback = Some(feedback);
     })
     .inspect(|_| engine::nudge())
+}
+
+#[cfg(test)]
+mod repeat_tests {
+    use super::*;
+
+    /// However long after it came in the request is held, it was triaged first.
+    #[test]
+    fn a_stop_already_being_investigated_is_triaged_before_it_is_held() {
+        let request: Request = serde_json::from_value(serde_json::json!({
+            "id": "RQ-2", "project": "p", "source": "Stopped work orders",
+            "kind": "agent-report", "title": "t", "body": "b", "labels": [],
+            "trust": "trusted", "state": "Triaging",
+            "received_at": 100, "updated_at": 100,
+        }))
+        .unwrap();
+        let held = held_as_repeat(request, "RQ-1".into(), Some(Timestamp(250)));
+        let told: Vec<_> = held
+            .history()
+            .into_iter()
+            .map(|(at, what)| (at.0, what))
+            .collect();
+        assert_eq!(
+            told,
+            [
+                (100, "Came in".to_string()),
+                (250, "Triaged by a rule".to_string()),
+                (250, "Held as a repeat of RQ-1".to_string()),
+            ]
+        );
+    }
 }
 
 #[cfg(test)]
@@ -1856,7 +1895,10 @@ pub async fn triage(id: &RequestId) {
             Decision::Duplicate { of } => RequestState::Duplicate { of },
             Decision::NeedsYou { why } => RequestState::NeedsYou { why },
         };
-        r.triage = Some(report);
+        r.triage = Some(TriageReport {
+            at: Timestamp::now(),
+            ..report
+        });
         Ok(())
     });
 }
@@ -1892,6 +1934,7 @@ fn fallback(request: &Request, lines: &[Pipeline]) -> TriageReport {
             .into(),
         reply: None,
         model: "fallback".into(),
+        at: None,
     }
 }
 
@@ -1987,6 +2030,7 @@ async fn assess_request(id: &RequestId) -> Result<Assessment, String> {
             rationale: "A pull request whose review was asked of you.".into(),
             reply: None,
             model: "rule".into(),
+            at: None,
         }
     } else {
         ask_model(&request, &project_name, &lines, &candidates).await?

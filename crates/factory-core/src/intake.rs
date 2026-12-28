@@ -435,6 +435,9 @@ pub struct TriageReport {
     /// The model that triaged, for the record.
     #[serde(default)]
     pub model: String,
+    /// When triage finished. `None` on reports made before this was kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<Timestamp>,
 }
 
 fn default_priority() -> u8 {
@@ -494,7 +497,18 @@ impl TriageReport {
             rationale: raw.rationale.trim().to_string(),
             reply: raw.reply.filter(|r| !r.trim().is_empty()),
             model: String::new(),
+            at: None,
         })
+    }
+
+    /// That triage happened and what did it, for a history.
+    pub fn says(&self) -> String {
+        match self.model.as_str() {
+            "fallback" => "Triage failed; the estimate is provisional".into(),
+            "" => "Triaged".into(),
+            "rule" => "Triaged by a rule".into(),
+            model => format!("Triaged by {model}"),
+        }
     }
 
     pub fn declines(&self) -> bool {
@@ -550,6 +564,14 @@ pub enum IntakeAction {
     Restart,
 }
 
+impl IntakeAction {
+    /// Whether it sends the request through triage again, which drops the
+    /// report it had.
+    fn sends_back(self) -> bool {
+        matches!(self, Self::NotDuplicate | Self::Retriage | Self::Restart)
+    }
+}
+
 /// A completed decision. Keep the inputs even if a later retry replaces the report.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IntakeDecision {
@@ -561,6 +583,27 @@ pub struct IntakeDecision {
     pub submitted: Option<Estimate>,
     pub applied: Option<Estimate>,
     pub item: Option<WorkItemId>,
+}
+
+impl IntakeDecision {
+    /// The decision in a few words, for the request's history.
+    fn says(&self) -> String {
+        let item = self
+            .item
+            .as_ref()
+            .map(|i| format!(" as {i}"))
+            .unwrap_or_default();
+        match self.action {
+            IntakeAction::AutoDispatch => format!("Dispatched automatically{item}"),
+            IntakeAction::Dispatch => format!("You dispatched it{item}"),
+            IntakeAction::DispatchAnyway => format!("You dispatched it anyway{item}"),
+            IntakeAction::NotDuplicate => "You said it is not a repeat".into(),
+            IntakeAction::Retriage => "Sent back to triage".into(),
+            IntakeAction::Decline => "Declined".into(),
+            IntakeAction::Seen => "Set aside as seen".into(),
+            IntakeAction::Restart => "Restarted from intake".into(),
+        }
+    }
 }
 
 /// Saved atomically with the order so a failed request write can be replayed.
@@ -700,6 +743,49 @@ impl Request {
 
     pub fn number(&self) -> u64 {
         self.id.number().unwrap_or(0)
+    }
+
+    /// When it left intake: dispatched, declined or held as a duplicate. Each
+    /// of those is the last thing to move `updated_at`.
+    pub fn settled_at(&self) -> Option<Timestamp> {
+        self.updated_at.filter(|_| !self.state.is_open())
+    }
+
+    /// What happened to it in intake, oldest first. Only what was timed: a
+    /// moment that was never recorded is left out rather than guessed.
+    pub fn history(&self) -> Vec<(Timestamp, String)> {
+        // Listed in the order they happened, which the sort below keeps for
+        // those at the same millisecond: dispatch can follow triage at once.
+        // The report kept is the one made after it was last sent back.
+        let sent_back = self
+            .decisions
+            .iter()
+            .rposition(|d| d.action.sends_back())
+            .map_or(0, |last| last + 1);
+        let (before, after) = self.decisions.split_at(sent_back);
+        let mut out = vec![(self.received_at, "Came in".to_string())];
+        out.extend(before.iter().map(|d| (d.at, d.says())));
+        out.extend(self.triage.iter().map(|t| (t.at, t.says())));
+        out.extend(after.iter().map(|d| (d.at, d.says())));
+        // How it left, unless the decision that did it is listed already.
+        let last = self.decisions.last();
+        let ended = match &self.state {
+            RequestState::Dispatched { item } => last
+                .is_none_or(|d| d.item.as_ref() != Some(item))
+                .then(|| format!("Dispatched as {item}")),
+            RequestState::Declined { .. } => last
+                .is_none_or(|d| !matches!(d.action, IntakeAction::Decline | IntakeAction::Seen))
+                .then(|| "Declined".to_string()),
+            RequestState::Duplicate { of } => Some(format!("Held as a repeat of {of}")),
+            _ => None,
+        };
+        out.extend(ended.map(|what| (self.settled_at(), what)));
+        let mut out: Vec<_> = out
+            .into_iter()
+            .filter_map(|(at, what)| Some((at?, what)))
+            .collect();
+        out.sort_by_key(|(at, _)| *at);
+        out
     }
 
     /// The request as an agent should read it: the trusted metadata plainly,
@@ -939,7 +1025,118 @@ mod tests {
             rationale: "A clear defect.".into(),
             reply: None,
             model: String::new(),
+            at: None,
         }
+    }
+
+    fn request(state: RequestState) -> Request {
+        // As one saved before triage kept its time.
+        let mut r: Request = serde_json::from_value(serde_json::json!({
+            "id": "RQ-3", "project": "p", "source": "typed", "kind": "manual",
+            "title": "t", "body": "b", "labels": [], "trust": "trusted",
+            "state": "Triaging", "received_at": 100, "updated_at": 900,
+            "triage": {
+                "kind": "bug", "size": "S", "risk": "Low", "confidence": 0.9,
+                "line": "bug-fix", "rationale": "Clear.", "model": "opus"
+            },
+        }))
+        .expect("an older request still loads");
+        r.state = state;
+        r
+    }
+
+    fn decided(at: i64, action: IntakeAction, item: Option<&str>) -> IntakeDecision {
+        IntakeDecision {
+            at: Some(Timestamp(at)),
+            action,
+            model: None,
+            suggested: None,
+            submitted: None,
+            applied: None,
+            item: item.map(WorkItemId::new),
+        }
+    }
+
+    fn told(r: &Request) -> Vec<(i64, String)> {
+        r.history().into_iter().map(|(at, w)| (at.0, w)).collect()
+    }
+
+    #[test]
+    fn a_requests_history_is_in_order_and_leaves_out_what_was_never_timed() {
+        let item = WorkItemId::numbered(4);
+        let mut r = request(RequestState::Dispatched { item });
+        r.decisions = vec![
+            decided(300, IntakeAction::Retriage, None),
+            decided(900, IntakeAction::Dispatch, Some("WO-4")),
+        ];
+        let sent_back = (300, "Sent back to triage".to_string());
+        let dispatched = (900, "You dispatched it as WO-4".to_string());
+        let came_in = (100, "Came in".to_string());
+        assert_eq!(
+            told(&r),
+            [came_in.clone(), sent_back.clone(), dispatched.clone()]
+        );
+
+        r.triage.as_mut().unwrap().at = Some(Timestamp(500));
+        let triaged = (500, "Triaged by opus".to_string());
+        assert_eq!(told(&r), [came_in, sent_back, triaged, dispatched]);
+    }
+
+    /// Triage and what comes either side of it can share a millisecond.
+    #[test]
+    fn a_requests_history_keeps_its_order_when_the_times_are_equal() {
+        let words = |r: &Request| -> Vec<String> { told(r).into_iter().map(|(_, w)| w).collect() };
+        let item = WorkItemId::numbered(4);
+        let mut r = request(RequestState::Dispatched { item });
+        r.received_at = Some(Timestamp(900));
+        r.triage.as_mut().unwrap().at = Some(Timestamp(900));
+        let dispatch = decided(900, IntakeAction::AutoDispatch, Some("WO-4"));
+        r.decisions = vec![dispatch.clone()];
+        let dispatched = "Dispatched automatically as WO-4";
+        assert_eq!(words(&r), ["Came in", "Triaged by opus", dispatched]);
+
+        for (action, sent_back) in [
+            (IntakeAction::Retriage, "Sent back to triage"),
+            (IntakeAction::NotDuplicate, "You said it is not a repeat"),
+            (IntakeAction::Restart, "Restarted from intake"),
+        ] {
+            r.decisions = vec![decided(900, action, None), dispatch.clone()];
+            assert_eq!(
+                words(&r),
+                ["Came in", sent_back, "Triaged by opus", dispatched]
+            );
+        }
+
+        // An earlier dispatch stays ahead of the restart that undid it.
+        r.state = RequestState::Ready;
+        r.decisions = vec![dispatch, decided(900, IntakeAction::Restart, None)];
+        assert_eq!(
+            words(&r),
+            [
+                "Came in",
+                dispatched,
+                "Restarted from intake",
+                "Triaged by opus"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_request_says_how_it_left_intake_once() {
+        // Neither a direct review nor a repeat leaves a decision behind.
+        let item = WorkItemId::numbered(4);
+        let r = request(RequestState::Dispatched { item });
+        assert_eq!(told(&r)[1], (900, "Dispatched as WO-4".into()));
+        let r = request(RequestState::Duplicate { of: "WO-2".into() });
+        assert_eq!(told(&r)[1], (900, "Held as a repeat of WO-2".into()));
+
+        let reason = "no".to_string();
+        let mut r = request(RequestState::Declined { reason });
+        r.decisions = vec![decided(900, IntakeAction::Decline, None)];
+        assert_eq!(told(&r).len(), 2);
+        assert_eq!(r.settled_at(), Some(Timestamp(900)));
+        r.state = RequestState::Triaging;
+        assert_eq!(r.settled_at(), None, "still in intake");
     }
 
     fn needs_you(d: &Decision) -> bool {

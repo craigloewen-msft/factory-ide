@@ -28,7 +28,8 @@
   .causes { margin: 6px 0 0; padding-left: 18px; }
 
   // ---------- ledger ----------
-  .card.flush { padding: 0; overflow: hidden; }
+  // Too narrow for every column, it scrolls sideways rather than cutting one off.
+  .card.flush { padding: 0; overflow: auto hidden; }
   .ledger-table { width: 100%; }
   .ledger-table td { vertical-align: top; }
   .ledger-table tr.escaped td:first-child { box-shadow: inset 3px 0 0 var(--red); }
