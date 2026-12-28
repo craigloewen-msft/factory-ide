@@ -11,7 +11,6 @@
 
   code { font-family: var(--mono); overflow-wrap: anywhere; }
   .investigation { margin: 0; }
-  .repro-asked { margin: 0; color: var(--amber); }
 }
 .issue-advice { margin: 8px 0 0; }
 .action-panel {
@@ -35,8 +34,6 @@
     padding: 8px 10px;
   }
   textarea { resize: vertical; }
-  .repro-picker { display: flex; flex-direction: column; gap: 6px; }
-  .repro-picker .row { gap: 6px 16px; }
 }
 // What moves an order without deciding it, quieter than the actions above.
 .quiet-actions {

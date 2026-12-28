@@ -121,7 +121,7 @@ pub fn review_items(cities: &[City], plans: &[Plan]) -> Vec<WorkItem> {
         screenshots: Vec::new(),
         evidence: vec!["Focused cache tests passed; rename fixture exposed stale entries".into()],
         repro: None,
-        repro_change: None,
+        drop_repro: None,
     });
     vec![item]
 }

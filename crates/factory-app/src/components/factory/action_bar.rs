@@ -14,8 +14,8 @@ use crate::components::review_report::{CommentDraft, OutcomePicker};
 use crate::unsent::UnsentBox;
 use factory_core::actions::{self, Action, ActionKind, ActionRole};
 use factory_core::{
-    CommentPlan, ItemState, Recommendation, RemedyKind, ReproChange, ReviewComment, ReviewEvent,
-    Verdict, WorkItem,
+    CommentPlan, ItemState, Recommendation, RemedyKind, ReviewComment, ReviewEvent, Verdict,
+    WorkItem,
 };
 use leptos::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -27,15 +27,6 @@ pub(crate) struct Drafts {
     pub feedback: Memo<Option<ArcRwSignal<Vec<CommentPlan>>>>,
 }
 
-/// What becomes of the repro as an agent is sent back to work.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-enum ReproPick {
-    #[default]
-    Keep,
-    Replace,
-    Drop,
-}
-
 /// What the user has filled in and not sent. Each action keeps its own words,
 /// so an answer never turns up as the reason for scrapping.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -43,8 +34,6 @@ struct Draft {
     /// The panel that is open. "File comments" is kept by its own draft.
     open: Option<ActionKind>,
     words: Vec<(ActionKind, String)>,
-    repro: ReproPick,
-    command: String,
     /// Whether to close the issue or advisory with the reply, once he has said.
     close: Option<bool>,
 }
@@ -77,23 +66,8 @@ impl Draft {
     /// Forgets what `action`'s own panel shows, and nothing another one does.
     fn discard(&mut self, action: &Action) {
         self.words.retain(|(k, _)| *k != action.kind);
-        if action.changes_repro {
-            self.repro = ReproPick::default();
-            self.command.clear();
-        }
         if action.kind == ActionKind::AnswerIssue {
             self.close = None;
-        }
-    }
-
-    /// The change to the repro to send. `Err` while a replacement has no
-    /// command.
-    fn repro_change(&self) -> Result<Option<ReproChange>, ()> {
-        match self.repro {
-            ReproPick::Keep => Ok(None),
-            ReproPick::Drop => Ok(Some(ReproChange::Drop)),
-            ReproPick::Replace if self.command.trim().is_empty() => Err(()),
-            ReproPick::Replace => Ok(Some(ReproChange::Replace(self.command.trim().into()))),
         }
     }
 }
@@ -102,7 +76,6 @@ impl Draft {
 struct Order {
     id: String,
     words: String,
-    repro: Option<ReproChange>,
     close: bool,
     comments: Option<(Vec<ReviewComment>, ReviewEvent)>,
     feedback: Option<Vec<CommentPlan>>,
@@ -117,16 +90,16 @@ async fn carry_out(kind: ActionKind, order: Order) -> Result<WorkItem, ServerFnE
     }
     match kind {
         ActionKind::Stop => api::stop_item(id, None).await,
-        ActionKind::Accept => api::qc_verdict(id, Verdict::Accept, None).await,
+        ActionKind::Accept => api::qc_verdict(id, Verdict::Accept).await,
         ActionKind::Rework => {
             let verdict = Verdict::Rework { note: order.words };
-            api::qc_verdict(id, verdict, order.repro).await
+            api::qc_verdict(id, verdict).await
         }
         ActionKind::Scrap => {
             let verdict = Verdict::Scrap {
                 reason: order.words,
             };
-            api::qc_verdict(id, verdict, None).await
+            api::qc_verdict(id, verdict).await
         }
         ActionKind::AnswerIssue => api::answer_issue(id, order.words, order.close).await,
         ActionKind::AnswerFeedback => {
@@ -138,7 +111,7 @@ async fn carry_out(kind: ActionKind, order: Order) -> Result<WorkItem, ServerFnE
             api::file_review(id, comments, event).await
         }
         ActionKind::SetAside => api::set_aside_item(id).await,
-        ActionKind::Remedy(remedy) => api::apply_remedy(id, remedy, order.words, order.repro).await,
+        ActionKind::Remedy(remedy) => api::apply_remedy(id, remedy, order.words).await,
         // A link, which the browser follows by itself.
         ActionKind::OpenOnGithub => api::get_item(id).await,
     }
@@ -245,11 +218,6 @@ pub(crate) fn ActionBar(
         let order = draft.with_untracked(|d| Order {
             id: id.get_value(),
             words: words(d, kind),
-            repro: d
-                .repro_change()
-                .ok()
-                .flatten()
-                .filter(|_| action.changes_repro),
             close: close(d),
             comments: comments_now().map(|c| untrack(|| (c.chosen(), c.outcome.get()))),
             feedback: drafts
@@ -314,10 +282,6 @@ pub(crate) fn ActionBar(
         let kind = open.get()?;
         let action = offered.with_untracked(|all| all.iter().find(|a| a.kind == kind).cloned())?;
         let filing = comments_now().filter(|_| kind == ActionKind::FileReview);
-        let repro = item
-            .with_untracked(|i| i.as_ref()?.repro.clone())
-            .filter(|_| action.changes_repro);
-        let changes_repro = action.changes_repro;
         let cancelled = action.clone();
         let label = action.label.clone();
         let asks = match kind {
@@ -330,10 +294,7 @@ pub(crate) fn ActionBar(
             let filing = filing.clone();
             move || match &filing {
                 Some(comments) => comments.can_be_posted(),
-                None => draft.with(|d| {
-                    !words(d, kind).trim().is_empty()
-                        && (!changes_repro || d.repro_change().is_ok())
-                }),
+                None => draft.with(|d| !words(d, kind).trim().is_empty()),
             }
         };
         let send = {
@@ -365,7 +326,6 @@ pub(crate) fn ActionBar(
                     </p>
                     <OutcomePicker comments=comments busy=busy/>
                 })}
-                {repro.map(|repro| view! { <ReproPicker id=id.get_value() repro=repro draft=draft/> })}
                 <div class="row wrap">
                     <button
                         class="btn primary send"
@@ -399,7 +359,6 @@ pub(crate) fn ActionBar(
             {stopped.then(|| view! {
                 <Investigation item=item/>
                 <Restarts item=item/>
-                <ReproAsked item=item/>
             })}
             <div class="row wrap action-buttons">{buttons}</div>
             {panel}
@@ -436,70 +395,6 @@ fn Words(
     }
 }
 
-/// The change to the repro an agent asks for, beside the action that makes it.
-#[component]
-fn ReproAsked(item: Memo<Option<WorkItem>>) -> impl IntoView {
-    let asked = Memo::new(move |_| {
-        item.with(|i| {
-            let i = i.as_ref()?;
-            Some((i.repro.clone()?, i.repro_change_asked()?.clone()))
-        })
-    });
-    move || {
-        asked.get().map(|(repro, change)| {
-            let instead = change.command().map(str::to_string);
-            view! {
-                <p class="small repro-asked">
-                    {if instead.is_some() { "The agent asks to replace the check " } else { "The agent asks to drop the check " }}
-                    <code>{repro}</code>
-                    {instead.map(|cmd| view! { " with " <code>{cmd}</code> })}
-                </p>
-            }
-        })
-    }
-}
-
-/// The command the work must pass, and the user's say over it as he sends an
-/// agent back to work.
-#[component]
-fn ReproPicker(id: String, repro: String, draft: RwSignal<Draft>) -> impl IntoView {
-    let name = format!("repro-{id}");
-    let choice = move |pick: ReproPick, label: &'static str| {
-        view! {
-            <label>
-                <input
-                    type="radio"
-                    name=name.clone()
-                    prop:checked=move || draft.with(|d| d.repro == pick)
-                    on:change=move |_| draft.update(|d| d.repro = pick)
-                />
-                " "{label}
-            </label>
-        }
-    };
-    view! {
-        <div class="repro-picker small">
-            <div>"Check it must pass: "<code>{repro}</code></div>
-            <div class="row wrap" role="radiogroup" aria-label="Check it must pass">
-                {choice(ReproPick::Keep, "Keep")}
-                {choice(ReproPick::Replace, "Use another command")}
-                {choice(ReproPick::Drop, "Drop")}
-            </div>
-            <Show when=move || draft.with(|d| d.repro == ReproPick::Replace)>
-                <input
-                    type="text"
-                    class="mono"
-                    data-kept=""
-                    aria-label="The command that must pass instead"
-                    placeholder="The command that must pass instead"
-                    prop:value=move || draft.with(|d| d.command.clone())
-                    on:input=move |ev| draft.update(|d| d.command = event_target_value(&ev))
-                />
-            </Show>
-        </div>
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -526,20 +421,17 @@ mod tests {
 
     #[test]
     fn cancelling_one_action_leaves_what_the_others_were_told() {
-        let action = |kind, changes_repro| Action {
+        let action = |kind| Action {
             kind,
             label: String::new(),
             detail: String::new(),
             asks: Some(String::new()),
             role: ActionRole::Other,
-            changes_repro,
         };
-        let rework = action(ActionKind::Rework, true);
-        let answer = action(ActionKind::AnswerIssue, false);
-        let scrap = action(ActionKind::Scrap, false);
+        let rework = action(ActionKind::Rework);
+        let answer = action(ActionKind::AnswerIssue);
+        let scrap = action(ActionKind::Scrap);
         let mut draft = Draft {
-            repro: ReproPick::Replace,
-            command: "make check".into(),
             close: Some(true),
             ..Draft::default()
         };
@@ -554,29 +446,11 @@ mod tests {
         draft.discard(&answer);
         assert_eq!((draft.close, draft.words(answer.kind)), (None, None));
         assert_eq!(draft.words(rework.kind), Some("words"));
-        assert_eq!((draft.repro, &draft.command), (told.repro, &told.command));
 
         let mut draft = told;
         draft.discard(&rework);
-        assert_eq!(draft.repro_change(), Ok(None));
-        assert_eq!(
-            (draft.words(rework.kind), draft.command.as_str()),
-            (None, "")
-        );
+        assert_eq!(draft.words(rework.kind), None);
         assert_eq!(draft.words(answer.kind), Some("words"));
         assert_eq!(draft.close, Some(true));
-    }
-
-    #[test]
-    fn a_replacement_repro_needs_a_command() {
-        let mut draft = Draft::default();
-        assert_eq!(draft.repro_change(), Ok(None));
-        draft.repro = ReproPick::Drop;
-        assert_eq!(draft.repro_change(), Ok(Some(ReproChange::Drop)));
-        draft.repro = ReproPick::Replace;
-        assert_eq!(draft.repro_change(), Err(()));
-        draft.command = " make check ".into();
-        let new = ReproChange::Replace("make check".into());
-        assert_eq!(draft.repro_change(), Ok(Some(new)));
     }
 }

@@ -87,7 +87,7 @@ the factory adds):
 | a QC gate that stops every item, or none | `GatePolicy::Always` / `Never` |
 | auto run | `WorkItem::auto_run`, `flow::auto_approvable`, `Event::AutoApproved`, `intake::decide_on_auto_run` |
 | test coverage: full, minimal, custom | `TestCoverage`, `Pipeline::brief_for`, `Event::Covered` |
-| a repro dropped or replaced, by the user only | `ReproChange`, `Event::ReproChanged`, `RemedyKind::ChangeRepro` |
+| a check dropped because of the user's note | `StageReport::drop_repro`, `WorkItem::can_drop_repro` |
 | why this needs you | `gate::review_reasons`, `ReviewReason` |
 | an escape, the shipped ledger | `WatchOutcome::Escaped`, `factory/watch.rs`, `LedgerPage` |
 | the metrics screen | `insights::compute`, `MetricsPage` |

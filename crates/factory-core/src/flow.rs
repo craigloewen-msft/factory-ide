@@ -13,8 +13,7 @@ use crate::pipeline::{Executor, GatePolicy, Stage, StageKind, TestCoverage};
 use crate::stop::{self, Remedy, RemedyKind, StopKind};
 use crate::work::{
     CheckOutcome, CheckResult, Effect, Finding, Gate, IssueRecommendation, ItemState, Landed,
-    QcVerdict, ReportStatus, ReproChange, Risk, StageReport, TrailKind, Verdict, WatchOutcome,
-    WorkItem,
+    QcVerdict, ReportStatus, Risk, StageReport, TrailKind, Verdict, WatchOutcome, WorkItem,
 };
 use crate::Timestamp;
 use serde::{Deserialize, Serialize};
@@ -40,12 +39,6 @@ pub enum Event {
     /// How much testing the project wants, read as an agent stage starts.
     Covered {
         coverage: TestCoverage,
-    },
-    /// The user dropped or replaced the repro as he sent an agent back to work:
-    /// `then` is what he sent it with. Both happen, or neither.
-    ReproChanged {
-        change: ReproChange,
-        then: Box<Event>,
     },
     /// The user judged it at QC.
     Verdict(Verdict),
@@ -118,7 +111,6 @@ impl Event {
             Event::NoReport { .. } => "note a missing report",
             Event::AwaitFix => "hold it for a fix",
             Event::Covered { .. } => "set the test coverage",
-            Event::ReproChanged { .. } => "change the repro",
             Event::Verdict(_) => "take a verdict",
             Event::AutoApproved => "approve it by auto run",
             Event::AutoRestarted => "start it again by auto run",
@@ -308,13 +300,11 @@ pub fn advance(item: &WorkItem, event: Event, at: Option<Timestamp>) -> Result<W
             if matches!(item.pending_effect, Some(Effect::StartRun { .. })) =>
         {
             // A repro recorded under full coverage is the test the project no
-            // longer wants. One recorded since, or the user's own, stands.
-            let outdated = item.test_coverage.is_full()
-                && !coverage.is_full()
-                && item.repro.is_some()
-                && !item.repro_by_user;
+            // longer wants. One recorded since stands.
+            let outdated =
+                item.test_coverage.is_full() && !coverage.is_full() && item.repro.is_some();
             if outdated {
-                let what = change_repro(&mut next, &ReproChange::Drop);
+                let what = drop_repro(&mut next);
                 next.log(
                     at,
                     TrailKind::Note,
@@ -327,19 +317,6 @@ pub fn advance(item: &WorkItem, event: Event, at: Option<Timestamp>) -> Result<W
             next.full_coverage_restored = coverage.is_full()
                 && (item.full_coverage_restored || !item.test_coverage.is_full());
             next.test_coverage = coverage.clone();
-        }
-
-        (_, Event::ReproChanged { change, then })
-            if item.repro_can_change() && gives_a_note(then) =>
-        {
-            check_repro_change(change)?;
-            let what = change_repro(&mut next, change);
-            next.log(at, TrailKind::Note, format!("{what} by you."));
-            // Decided, so what the agent asked for is no longer on offer.
-            if let Some(report) = next.report.as_mut() {
-                report.repro_change = None;
-            }
-            return advance(&next, *then.clone(), at);
         }
 
         (ItemState::Running, Event::Reported(report)) => {
@@ -362,6 +339,16 @@ pub fn advance(item: &WorkItem, event: Event, at: Option<Timestamp>) -> Result<W
             match report.status {
                 ReportStatus::Done => {
                     next.log(at, TrailKind::Reported, report.summary.clone());
+                    if let Some(reason) = &report.drop_repro {
+                        item.check_drop_repro(report.status, reason)
+                            .map_err(Refused)?;
+                        let what = drop_repro(&mut next);
+                        next.log(
+                            at,
+                            TrailKind::Note,
+                            format!("{what}, because of your note: {}", reason.trim()),
+                        );
+                    }
                     if item.stage_kind() == Some(StageKind::Spec) && item.answerable().is_some() {
                         next.issue_verdict = report.issue.clone();
                     }
@@ -377,7 +364,6 @@ pub fn advance(item: &WorkItem, event: Event, at: Option<Timestamp>) -> Result<W
                         next.finding = report.finding;
                     }
                     let reproducing = item.stage_kind() == Some(StageKind::Reproduce)
-                        && !item.repro_by_user
                         && !item.waives(stop::WAIVE_REPRO);
                     let repro = report
                         .repro
@@ -397,6 +383,7 @@ pub fn advance(item: &WorkItem, event: Event, at: Option<Timestamp>) -> Result<W
                         }
                         (true, Some(cmd)) => {
                             next.repro = Some(cmd.to_string());
+                            next.noted_since_repro = false;
                             next.retired_repros.retain(|r| r != cmd);
                             next.pending_effect = Some(Effect::ConfirmRed {
                                 stage: report.stage,
@@ -606,7 +593,7 @@ pub fn advance(item: &WorkItem, event: Event, at: Option<Timestamp>) -> Result<W
             }
             Verdict::Rework { note } => {
                 next.cleared = Some(item.stage);
-                next.rework = Some(note.clone());
+                note_from_user(&mut next, note.clone());
                 next.log(
                     at,
                     TrailKind::Verdict,
@@ -654,7 +641,7 @@ pub fn advance(item: &WorkItem, event: Event, at: Option<Timestamp>) -> Result<W
                     verdict: verdict.clone(),
                 });
                 next.log(at, TrailKind::Verdict, format!("Changes requested: {note}"));
-                next.rework = Some(note.clone());
+                note_from_user(&mut next, note.clone());
                 next.doubts.clear();
                 enter(&mut next, spec, at);
             }
@@ -672,7 +659,7 @@ pub fn advance(item: &WorkItem, event: Event, at: Option<Timestamp>) -> Result<W
                     verdict: verdict.clone(),
                 });
                 next.log(at, TrailKind::Verdict, format!("Sent back: {note}"));
-                next.rework = Some(note.clone());
+                note_from_user(&mut next, note.clone());
                 next.doubts.clear();
                 enter(&mut next, build, at);
             }
@@ -1130,7 +1117,7 @@ fn apply_remedy(
                 TrailKind::Remedied,
                 format!("{}: {text}", offered.label),
             );
-            next.rework = Some(text);
+            note_from_user(next, text);
             enter(next, item.stage, at);
         }
         RemedyKind::SendBack => {
@@ -1146,7 +1133,7 @@ fn apply_remedy(
             );
             next.repairs = 0;
             next.ship_repairs = 0;
-            next.rework = Some(text);
+            note_from_user(next, text);
             enter(next, build, at);
         }
         RemedyKind::AllowOnce => {
@@ -1186,19 +1173,6 @@ fn apply_remedy(
             );
             enter(next, item.stage, at);
         }
-        RemedyKind::ChangeRepro => {
-            let Some(change) = item.repro_change_asked() else {
-                return Err(Refused("The agent asked for no change to a repro.".into()));
-            };
-            check_repro_change(change)?;
-            let what = change_repro(next, change);
-            next.log(
-                at,
-                TrailKind::Remedied,
-                format!("{what}, as the agent asked and you approved."),
-            );
-            enter(next, item.stage, at);
-        }
         RemedyKind::Scrap => {
             next.finished_at = at;
             next.state = ItemState::Scrapped {
@@ -1210,40 +1184,20 @@ fn apply_remedy(
     Ok(())
 }
 
-/// Whether `event` is the user sending an agent back to work with his words.
-fn gives_a_note(event: &Event) -> bool {
-    match event {
-        Event::Verdict(Verdict::Rework { .. }) => true,
-        Event::Remedy(r) => matches!(r.kind, RemedyKind::Answer | RemedyKind::SendBack),
-        _ => false,
-    }
+/// Keeps what the user said for the stage it goes to next.
+fn note_from_user(item: &mut WorkItem, note: String) {
+    item.rework = Some(note);
+    item.noted_since_repro = true;
 }
 
-fn check_repro_change(change: &ReproChange) -> Result<(), Refused> {
-    if change.command() == Some("") {
-        return Err(Refused(
-            "Give the command that takes the repro's place, or drop it.".into(),
-        ));
-    }
-    Ok(())
-}
-
-/// Changes the item's repro and says what was done, for its log. A command
-/// put in its place is the user's: no agent gets here without him.
-fn change_repro(item: &mut WorkItem, change: &ReproChange) -> String {
+/// Drops the item's repro and says so, for its log.
+fn drop_repro(item: &mut WorkItem) -> String {
     let old = item.repro.take().unwrap_or_default();
-    let new = change.command().map(str::to_string);
-    let what = match &new {
-        Some(new) => format!("Repro `{old}` replaced with `{new}`"),
-        None => format!("Repro `{old}` dropped"),
-    };
+    let what = format!("Repro `{old}` dropped");
     item.repro_red = None;
-    item.repro_by_user = new.is_some();
     if !item.retired_repros.contains(&old) {
         item.retired_repros.push(old);
     }
-    item.retired_repros.retain(|r| Some(r) != new.as_ref());
-    item.repro = new;
     what
 }
 
@@ -1530,7 +1484,7 @@ mod tests {
             summary: "done".into(),
             evidence: vec![],
             repro: None,
-            repro_change: None,
+            drop_repro: None,
             fixes: vec![],
             issue: None,
             finding: None,
@@ -2387,7 +2341,7 @@ mod tests {
             summary: "x".into(),
             evidence: vec![],
             repro: None,
-            repro_change: None,
+            drop_repro: None,
             fixes: vec![],
             issue: None,
             finding: None,
@@ -2626,14 +2580,6 @@ mod tests {
         since.test_coverage = TestCoverage::Minimal;
         let custom = TestCoverage::Custom("x".into());
         assert_eq!(covered(&since, custom).repro.as_deref(), Some(REPRO));
-
-        // The user's own stands whatever the setting.
-        let mut his = build;
-        his.repro_by_user = true;
-        assert_eq!(
-            covered(&his, TestCoverage::Minimal).repro.as_deref(),
-            Some(REPRO)
-        );
     }
 
     /// Kept until the project leaves full coverage again, not for one stage.
@@ -2655,144 +2601,95 @@ mod tests {
         }
     }
 
-    /// The user changes the repro as he does `then`.
-    fn change(to: Option<&str>, then: Event) -> Event {
-        Event::ReproChanged {
-            change: match to {
-                Some(cmd) => ReproChange::Replace(cmd.into()),
-                None => ReproChange::Drop,
-            },
-            then: Box::new(then),
-        }
+    /// Build says it is done, and drops the repro for `reason`.
+    fn dropping(i: &WorkItem, reason: &str) -> Event {
+        Event::Reported(StageReport {
+            drop_repro: Some(reason.into()),
+            ..report_of(i)
+        })
     }
 
+    /// WO-450: what the user said is enough, wherever he said it. Build drops
+    /// the repro it contradicts, and nobody asks him.
     #[test]
-    fn the_user_can_drop_or_replace_the_repro_as_he_sends_work_back() {
+    fn build_drops_the_repro_the_users_note_contradicts() {
+        let note = || "Remove the test.".to_string();
         let running = go(
             &reproduced(&item(Pipeline::bug_fix(), 1)),
             Event::Dispatched,
         );
-        let note = || "Do it this way.".to_string();
-        let back = || Event::Verdict(Verdict::Rework { note: note() });
-        let answer = || Event::Remedy(Remedy::new(RemedyKind::Answer, note()));
-        assert!(
-            advance(&running, change(None, back()), AT).is_err(),
-            "at work"
-        );
+        let blocked = go(&running, report(&running, ReportStatus::Blocked));
+        for (i, said) in [
+            (to_qc(1), Event::Verdict(Verdict::Rework { note: note() })),
+            (
+                blocked,
+                Event::Remedy(Remedy::new(RemedyKind::Answer, note())),
+            ),
+        ] {
+            let told = go(&i, said);
+            assert_eq!(told.repro.as_deref(), Some(REPRO), "Build judges that");
+            let told = go(&told, Event::Dispatched);
+            assert!(told.can_drop_repro());
 
-        let stopped = go(&running, report(&running, ReportStatus::Blocked));
-        for (i, then) in [(to_qc(1), back()), (stopped, answer())] {
-            let kept = go(&i, then.clone());
+            // A note about something else leaves it in place.
+            let kept = go(&told, report(&told, ReportStatus::Done));
             assert_eq!(kept.repro.as_deref(), Some(REPRO));
 
-            let dropped = go(&i, change(None, then.clone()));
-            assert_eq!((dropped.stage, &dropped.state), (kept.stage, &kept.state));
-            assert_eq!(dropped.stage_kind(), Some(StageKind::Build));
-            assert_eq!(dropped.rework, Some(note()));
-            assert_eq!(dropped.verdicts, kept.verdicts);
-            assert_eq!(
-                (dropped.repro.as_ref(), dropped.repro_by_user),
-                (None, false)
-            );
-            assert_eq!(dropped.retired_repros, [REPRO]);
-
-            assert!(advance(&i, change(Some(" "), then.clone()), AT).is_err());
-            let replaced = go(&i, change(Some(" cargo build "), then.clone()));
-            assert_eq!(replaced.repro.as_deref(), Some("cargo build"));
-            assert!(replaced.repro_by_user);
-            let said = |part: &str| replaced.trail.iter().any(|t| t.note.contains(part));
-            for part in [REPRO, "cargo build", "by you", &note()] {
-                assert!(said(part), "{part}: {:?}", replaced.trail);
-            }
-
-            let mut again = i.clone();
-            again.repro = replaced.repro.clone();
-            again.retired_repros = replaced.retired_repros.clone();
-            let back = go(&again, change(Some(REPRO), then.clone()));
-            assert_eq!(back.retired_repros, ["cargo build"]);
-
-            again.repro = None;
-            assert!(
-                advance(&again, change(None, then), AT).is_err(),
-                "none to drop"
-            );
+            let i = go(&told, dropping(&told, "You asked for the test to go."));
+            assert_eq!(i.stage, told.stage + 1, "{:?}", i.state);
+            assert_eq!((i.repro.as_ref(), i.repro_red.as_ref()), (None, None));
+            assert_eq!(i.retired_repros, [REPRO]);
+            assert!(i
+                .trail
+                .iter()
+                .any(|t| t.note.contains(REPRO) && t.note.contains("asked for the test to go")));
         }
     }
 
-    /// The command the user chose is not Reproduce's to replace, and is not
-    /// asked to fail first.
+    /// An agent cannot drop a check because it fails: only the user's words
+    /// allow it, and only about the repro they came after.
     #[test]
-    fn a_reproduce_that_runs_again_keeps_the_users_own_check() {
-        let mut i = item(Pipeline::bug_fix(), 1);
-        i.repro = Some("cargo build".into());
-        i.repro_by_user = true;
-        let i = go(&i, Event::Dispatched);
-        let i = go(
-            &i,
-            Event::Reported(StageReport {
-                repro: Some("true".into()),
-                ..report_of(&i)
-            }),
+    fn a_repro_is_not_dropped_without_a_note_from_the_user() {
+        let refused = |i: &WorkItem, e: Event| advance(i, e, AT).unwrap_err().0;
+        let unasked = go(
+            &reproduced(&item(Pipeline::bug_fix(), 1)),
+            Event::Dispatched,
         );
-        assert_eq!(i.stage_kind(), Some(StageKind::Build));
-        assert_eq!(i.repro.as_deref(), Some("cargo build"));
-    }
+        let why = refused(&unasked, dropping(&unasked, "It fails."));
+        assert!(why.contains("after the user has sent a note"), "{why}");
 
-    /// WO-400: the user rejected the tests its repro ran. The agent asks for
-    /// the change; nothing changes until he approves it, auto run included.
-    #[test]
-    fn an_agent_can_only_ask_for_the_repro_to_change() {
-        let mut i = reproduced(&item(Pipeline::bug_fix(), 1));
-        i.auto_run = true;
-        i.rework = Some("Do not add tests.".into());
-        let i = go(&i, Event::Dispatched);
-        let Event::Reported(blocked) = report(&i, ReportStatus::Blocked) else {
-            unreachable!()
-        };
-        let i = go(
-            &i,
-            Event::Reported(StageReport {
-                repro_change: Some(ReproChange::Replace("cargo build".into())),
-                ..blocked
-            }),
-        );
-        assert_eq!(stop_kind(&i), StopKind::Question);
-        assert_eq!(i.repro.as_deref(), Some(REPRO));
-        assert_eq!(stop::restart_due(&i), None);
-        let offered = stop::remedies(&i);
-        assert_eq!(offered[0].kind, RemedyKind::ChangeRepro);
-        assert!(offered[0].detail.contains("`cargo build`"));
+        let mut noted = unasked;
+        noted.noted_since_repro = true;
+        assert!(refused(&noted, dropping(&noted, " ")).contains("Say in `drop_repro`"));
+        let status = |s| noted.check_drop_repro(s, "He asked.");
+        assert!(status(ReportStatus::Blocked).is_err());
+        assert!(status(ReportStatus::Done).is_ok());
 
-        // Answered instead: the command stands.
-        let answered = remedy(&i, RemedyKind::Answer, "Keep it.");
-        assert_eq!(answered.repro.as_deref(), Some(REPRO));
+        let mut none = noted.clone();
+        none.repro = None;
+        assert!(refused(&none, dropping(&none, "He asked.")).contains("no repro"));
 
-        // Decided by hand: there is nothing left to approve.
-        let answer = Event::Remedy(Remedy::new(RemedyKind::Answer, "Use this."));
-        let mut decided = go(&i, change(Some("make check"), answer));
-        stop(&mut decided, "again".into(), StopKind::Question, AT);
-        assert!(!stop::remedies(&decided)
-            .iter()
-            .any(|o| o.kind == RemedyKind::ChangeRepro));
+        // Only a build stage does what the note asked.
+        let mut elsewhere = noted;
+        elsewhere.stage = 0;
+        assert!(!elsewhere.can_drop_repro());
 
-        let approved = remedy(&i, RemedyKind::ChangeRepro, "");
-        assert_eq!(approved.state, ItemState::Queued);
-        assert_eq!(approved.stage_kind(), Some(StageKind::Build));
-        assert_eq!(approved.repro.as_deref(), Some("cargo build"));
-        assert_eq!(approved.rework.as_deref(), Some("Do not add tests."));
+        // A repro recorded after his note is not the one he spoke about.
+        let mut early = item(Pipeline::bug_fix(), 1);
+        early.noted_since_repro = true;
+        assert!(!reproduced(&early).noted_since_repro);
     }
 
     #[test]
     fn an_order_from_before_test_coverage_still_loads() {
         let mut json = serde_json::to_value(to_qc(1)).unwrap();
         let fields = json.as_object_mut().unwrap();
-        for new in ["test_coverage", "repro_by_user", "retired_repros"] {
+        for new in ["test_coverage", "noted_since_repro", "retired_repros"] {
             assert!(!fields.contains_key(new), "{new} is written only when set");
         }
-        fields["report"]
-            .as_object_mut()
-            .unwrap()
-            .remove("repro_change");
+        // Written by WO-405, and no longer read.
+        fields.insert("repro_by_user".into(), true.into());
+        fields["report"]["repro_change"] = serde_json::json!({ "replace": "make check" });
         let i: WorkItem = serde_json::from_value(json).unwrap();
         assert!(i.test_coverage.is_full());
         assert_eq!(i.repro.as_deref(), Some(REPRO));

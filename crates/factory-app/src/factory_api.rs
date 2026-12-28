@@ -109,30 +109,9 @@ pub async fn create_work_item(
     crate::factory::engine::create_after(&project, &request, line, &chosen(after)).map_err(fail)
 }
 
-/// `event`, with the change the user makes to the repro as he sends it.
-#[cfg(feature = "ssr")]
-fn with_repro(
-    event: factory_core::flow::Event,
-    change: Option<factory_core::ReproChange>,
-) -> factory_core::flow::Event {
-    match change {
-        Some(change) => factory_core::flow::Event::ReproChanged {
-            change,
-            then: Box::new(event),
-        },
-        None => event,
-    }
-}
-
-/// The user's judgement on an item waiting at QC. Sending it back can drop or
-/// replace its repro too: this call and [`apply_remedy`] are the only ones that
-/// change one.
+/// The user's judgement on an item waiting at QC.
 #[server(QcVerdict, "/api")]
-pub async fn qc_verdict(
-    id: String,
-    verdict: Verdict,
-    #[server(default)] repro: Option<factory_core::ReproChange>,
-) -> Result<WorkItem, ServerFnError> {
+pub async fn qc_verdict(id: String, verdict: Verdict) -> Result<WorkItem, ServerFnError> {
     let verdict = match verdict {
         Verdict::Rework { note } if note.trim().is_empty() => {
             return Err(fail("Say what needs to change, so the line knows."))
@@ -144,7 +123,7 @@ pub async fn qc_verdict(
     };
     crate::factory::engine::apply(
         &factory_core::WorkItemId::new(id),
-        with_repro(factory_core::flow::Event::Verdict(verdict), repro),
+        factory_core::flow::Event::Verdict(verdict),
     )
     .map_err(fail)
 }
@@ -388,21 +367,16 @@ pub async fn resume_all(ids: Vec<String>) -> Result<Vec<WorkItem>, ServerFnError
 
 /// Answers a stop with one of the remedies it offers (`stop::remedies`). The
 /// kinds that ask for words -- an answer, a note, a reason -- refuse to go on
-/// without them. One that sends an agent a note can drop or replace the repro
-/// too.
+/// without them.
 #[server(ApplyRemedy, "/api")]
 pub async fn apply_remedy(
     id: String,
     kind: factory_core::RemedyKind,
     text: String,
-    #[server(default)] repro: Option<factory_core::ReproChange>,
 ) -> Result<WorkItem, ServerFnError> {
     let remedy = factory_core::flow::Event::Remedy(factory_core::Remedy::new(kind, text));
-    let item = crate::factory::engine::apply(
-        &factory_core::WorkItemId::new(id),
-        with_repro(remedy, repro),
-    )
-    .map_err(fail)?;
+    let item =
+        crate::factory::engine::apply(&factory_core::WorkItemId::new(id), remedy).map_err(fail)?;
     crate::factory::engine::nudge();
     Ok(item)
 }

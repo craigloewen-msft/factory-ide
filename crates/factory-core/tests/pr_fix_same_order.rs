@@ -23,7 +23,7 @@ fn done(item: &WorkItem) -> Event {
         summary: "done".into(),
         evidence: vec![],
         repro: Some("cargo test x".into()),
-        repro_change: None,
+        drop_repro: None,
         fixes: vec![],
         issue: None,
         finding: None,

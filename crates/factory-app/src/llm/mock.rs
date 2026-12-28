@@ -717,8 +717,8 @@ impl MockModel {
 /// - `[[scenario:no-report]]` -- ends the turn in prose, never reporting.
 /// - `[[scenario:no-repro]]` -- Reproduce reports without a repro.
 /// - `[[scenario:repro-green]]` -- Reproduce's repro passes before the fix.
-/// - `[[scenario:repro-change]]` -- in the note a Build is sent back with: asks
-///   for the repro to be replaced, for as long as it is the one Reproduce left.
+/// - `[[scenario:repro-change]]` -- in the note a Build is sent back with: removes
+///   the test the repro runs and, where it is told it may, drops the repro.
 /// - `[[scenario:weaken-tests]]` -- Build also adds a test that keeps the others from running.
 /// - `[[scenario:loop]]` -- makes the same call over and over, never reporting.
 /// - `[[scenario:loop-once]]` -- the same, until it is told it went in circles.
@@ -793,6 +793,7 @@ fn managed_reply(brief: &Brief, prompt: &str) -> Reply {
     let finding = finding.filter(|f| f != "blocked");
     let repro_script = format!(".factory-demo/{item}.repro.sh");
     let repro = (reproducing && marker != "no-repro").then(|| format!("bash {repro_script}"));
+    let drops_repro = marker == "repro-change" && building && prompt.contains("`drop_repro`");
     let report = |id: &str, attempt: u64, status: &str, summary: String, evidence: Vec<String>| {
         let mut input = serde_json::json!({
             "attempt": attempt,
@@ -802,6 +803,9 @@ fn managed_reply(brief: &Brief, prompt: &str) -> Reply {
         });
         if let Some(repro) = &repro {
             input["repro"] = serde_json::Value::String(repro.clone());
+        }
+        if drops_repro {
+            input["drop_repro"] = "You asked for no added tests.".into();
         }
         if let Some(finding) = &finding {
             input["finding"] = serde_json::Value::String(finding.clone());
@@ -828,18 +832,6 @@ fn managed_reply(brief: &Brief, prompt: &str) -> Reply {
                     .into(),
                 vec![],
             )
-        }
-        "repro-change" if building && prompt.contains("The problem is shown by `") => {
-            return Reply::Acts(Acts::plain(vec![Act {
-                id: "mock-repro-change".to_string(),
-                tool: "report_stage".to_string(),
-                input: serde_json::json!({
-                    "attempt": attempt,
-                    "status": "blocked",
-                    "summary": "You asked for no added tests, but the repro only passes with them.",
-                    "repro_change": { "action": "replace", "command": "ls .factory-demo" },
-                }),
-            }]))
         }
         "no-report" => {
             return Reply::Spoke(Draft {
@@ -960,6 +952,16 @@ fn managed_reply(brief: &Brief, prompt: &str) -> Reply {
                     "cmd": format!(
                         "mkdir -p .factory-demo && printf '%s\\n' 'Work for {item}.' > {file} && printf '%s\\n' 'it.only(\"still broken\", () => {{}});' > {test}"
                     ),
+                    "wait_seconds": 30,
+                }),
+            }
+        } else if building && marker == "repro-change" {
+            Act {
+                id: "mock-build-1".to_string(),
+                tool: "bash".to_string(),
+                input: serde_json::json!({
+                    "op": "run",
+                    "cmd": format!("rm -f {repro_script} && echo Removed the test."),
                     "wait_seconds": 30,
                 }),
             }

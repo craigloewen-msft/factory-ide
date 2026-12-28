@@ -835,16 +835,10 @@ async fn a_tab_reloads_into_the_build_that_answers() {
             "/order/WO-152",
             "document.querySelector('.feedback-comment input[type=checkbox]')",
         ),
-        (
-            "/order/WO-151",
-            "document.querySelector('.repro-picker label:last-child input')",
-        ),
     ] {
         tab.open(path).await;
-        match path {
-            "/order/WO-150" => tab.press("Reply on the issue\u{2026}").await,
-            "/order/WO-151" => tab.press("Send back\u{2026}").await,
-            _ => {}
+        if path == "/order/WO-150" {
+            tab.press("Reply on the issue\u{2026}").await;
         }
         let before = tab.page.eval(&format!("{tick}.checked")).await;
         tab.page.eval(&format!("{tick}.click()")).await;

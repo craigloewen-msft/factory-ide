@@ -299,10 +299,10 @@ pub struct StageReport {
     /// From Reproduce: the command that shows the problem, and must fail now.
     #[serde(default)]
     pub repro: Option<String>,
-    /// From a blocked stage: what it asks the user to do with the repro, which
-    /// it may not change itself.
+    /// From a build stage: why the repro no longer has to pass, when the user's
+    /// note contradicts it. See [`WorkItem::check_drop_repro`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub repro_change: Option<ReproChange>,
+    pub drop_repro: Option<String>,
     /// From Review: the blocking and should-fix findings, one per entry. On a
     /// line that builds, they are sent back to be fixed before QC.
     #[serde(default)]
@@ -322,26 +322,6 @@ pub struct StageReport {
     /// user sees them at the end of the report without opening the log.
     #[serde(default)]
     pub screenshots: Vec<Screenshot>,
-}
-
-/// What becomes of an item's repro when a later decision contradicts it. Only
-/// the user makes the change; an agent can ask for it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ReproChange {
-    Drop,
-    /// This command takes its place.
-    Replace(String),
-}
-
-impl ReproChange {
-    /// The command it leaves, if it leaves one.
-    pub fn command(&self) -> Option<&str> {
-        match self {
-            ReproChange::Drop => None,
-            ReproChange::Replace(cmd) => Some(cmd.trim()),
-        }
-    }
 }
 
 /// One screenshot a stage report points at: a workspace-relative image path
@@ -810,13 +790,13 @@ pub struct WorkItem {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub full_coverage_restored: bool,
     /// The command Reproduce left that shows the problem, which must fail
-    /// before the fix and pass after it, or the check the user put in its place.
+    /// before the fix and pass after it.
     #[serde(default)]
     pub repro: Option<String>,
-    /// The user chose [`Self::repro`] himself, so it need not have failed
-    /// first, and no agent's report replaces it.
+    /// The user has sent a note or an answer since [`Self::repro`] was
+    /// recorded, so what he asked for may contradict it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub repro_by_user: bool,
+    pub noted_since_repro: bool,
     /// Commands that were its repro and are not any more. The run's
     /// conversation still demands them, so later stages are told otherwise.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1020,7 +1000,7 @@ impl WorkItem {
             test_coverage: crate::TestCoverage::default(),
             full_coverage_restored: false,
             repro: None,
-            repro_by_user: false,
+            noted_since_repro: false,
             retired_repros: Vec::new(),
             repro_red: None,
             waived: Vec::new(),
@@ -1150,25 +1130,30 @@ impl WorkItem {
         }
     }
 
-    /// Whether the user can change its repro now: it has one, and no agent is
-    /// at work on it.
-    pub fn repro_can_change(&self) -> bool {
+    /// Whether the agent at work on it may drop its repro: only a build stage,
+    /// and only once the user has said something since it was recorded.
+    pub fn can_drop_repro(&self) -> bool {
         self.repro.is_some()
-            && matches!(
-                self.state,
-                ItemState::Waiting(_) | ItemState::Stopped { .. }
-            )
+            && self.noted_since_repro
+            && self.stage_kind().is_some_and(|k| k.builds())
     }
 
-    /// The change to its repro that the agent it is stopped by asks for.
-    pub fn repro_change_asked(&self) -> Option<&ReproChange> {
-        self.report
-            .as_ref()
-            .filter(|r| r.status == ReportStatus::Blocked)
-            .filter(|_| self.stop_kind() == Some(crate::StopKind::Question))
-            .filter(|_| self.repro.is_some())?
-            .repro_change
-            .as_ref()
+    /// Why a report may not drop the repro for `reason`, if it may not. An
+    /// agent must not be able to drop a check just because it fails.
+    pub fn check_drop_repro(&self, status: ReportStatus, reason: &str) -> Result<(), String> {
+        let why = if self.repro.is_none() {
+            "This work order has no repro to drop."
+        } else if !self.can_drop_repro() {
+            "The repro can be dropped only by a build stage, after the user has sent a note that \
+             contradicts it. It must still pass."
+        } else if status != ReportStatus::Done {
+            "The repro is dropped only with work that is done."
+        } else if reason.trim().is_empty() {
+            "Say in `drop_repro` what the user asked for that the repro contradicts."
+        } else {
+            return Ok(());
+        };
+        Err(why.into())
     }
 
     pub fn waives(&self, rule: &str) -> bool {
@@ -1474,7 +1459,7 @@ mod tests {
             summary: "Fixed the off-by-one".into(),
             evidence: vec!["test output".into()],
             repro: None,
-            repro_change: None,
+            drop_repro: None,
             fixes: vec![],
             issue: None,
             finding: None,

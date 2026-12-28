@@ -159,7 +159,7 @@ impl Story {
             screenshots: Vec::new(),
             evidence: evidence.iter().map(|e| e.to_string()).collect(),
             repro: self.item.repro.clone(),
-            repro_change: None,
+            drop_repro: None,
         });
         self
     }

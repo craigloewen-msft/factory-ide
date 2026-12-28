@@ -879,7 +879,7 @@ async fn an_orphaned_effect_is_picked_up_after_a_restart() {
             summary: "Built before the restart.".into(),
             evidence: vec![],
             repro: None,
-            repro_change: None,
+            drop_repro: None,
             fixes: vec![],
             issue: None,
             finding: None,
@@ -1232,7 +1232,7 @@ async fn a_report_found_after_a_restart_still_meets_the_guards() {
         summary: "done".into(),
         evidence: vec!["x".into()],
         repro: None,
-        repro_change: None,
+        drop_repro: None,
         fixes: vec![],
         issue: None,
         finding: None,
@@ -2120,70 +2120,79 @@ fn send_back(id: &WorkItemId, note: &str) {
     engine::apply(id, Event::Verdict(factory_core::Verdict::Rework { note })).unwrap();
 }
 
-/// WO-400: the user rejects the tests the repro runs. Build stops and asks for
-/// another command; only once he approves does the line stop demanding it.
+/// WO-450: the user's note is his decision. Work sent back to lose its tests
+/// returns to QC without the command that ran them, and without a question.
 #[tokio::test]
-async fn a_repro_the_user_contradicts_is_replaced_once_he_approves() {
+async fn the_user_is_not_asked_about_tests_after_he_rejects_them() {
     let _gate = GLOBAL_KINGDOM.lock().await;
     let _floor = floor();
-
     let id = engine::create(&CityId::new("c1"), "CI runs no tests", bug_line())
         .unwrap()
         .id;
-    let old = until(&id, "QC", |i| matches!(i.state, ItemState::Waiting(_)))
-        .await
-        .repro
-        .unwrap();
-    send_back(&id, "Do not add tests. [[scenario:repro-change]]");
-    let stopped = until(&id, "a stop", |i| stopped_as(i).is_some()).await;
-    assert_eq!(stopped_as(&stopped), Some(StopKind::Question));
-    assert_eq!(stopped.repro.as_ref(), Some(&old), "asking changes nothing");
-    assert!(last_prompt(&stopped).contains("repro_change"));
-    assert!(requests().is_empty(), "his decision needs no investigation");
+    let at_qc = |i: &WorkItem| matches!(i.state, ItemState::Waiting(_));
+    assert!(until(&id, "QC", at_qc).await.repro.is_some());
 
-    remedy(&id, factory_core::RemedyKind::ChangeRepro, "");
-    let waiting = until(&id, "QC", |i| {
-        matches!(i.state, ItemState::Waiting(_) | ItemState::Stopped { .. })
-    })
-    .await;
+    send_back(&id, "Do not add tests. [[scenario:repro-change]]");
+    let settled = until(&id, "QC or a stop", |i| at_qc(i) || stopped_as(i).is_some()).await;
     assert!(
-        matches!(waiting.state, ItemState::Waiting(_)),
-        "{waiting:#?}"
+        at_qc(&settled),
+        "he had already said what he wanted, and was asked again: {:?}",
+        settled.state
     );
-    assert_eq!(waiting.repro.as_deref(), Some("ls .factory-demo"));
-    let told = last_prompt(&waiting);
-    assert!(
-        !told.contains(&format!("The problem is shown by `{old}`")),
-        "{told}"
-    );
-    assert!(told.contains(&format!(
-        "No longer required to pass, whatever this conversation said before: `{old}`"
-    )));
-    assert!(told.contains("The user chose `ls .factory-demo`"), "{told}");
+    assert_eq!(settled.repro, None);
     finish(&id).await;
 }
 
-/// The repro is changed only with the note that sends the work back, in one
-/// step: refused together, and told to the agent together.
+/// WO-450: the project's setting says how much to test, so no stage asks him.
+#[test]
+fn the_user_is_not_asked_about_tests_by_any_stage() {
+    use factory_core::{Executor, TestCoverage};
+    let settings = [
+        TestCoverage::Full,
+        TestCoverage::Minimal,
+        TestCoverage::Custom("Run make smoke.".into()),
+    ];
+    for line in [Pipeline::bug_fix(), Pipeline::feature()] {
+        for (at, stage) in line.stages.iter().enumerate() {
+            if stage.kind.executor() != Executor::Agent {
+                continue;
+            }
+            for coverage in &settings {
+                let mut item = WorkItem::new(
+                    WorkItemId::numbered(1),
+                    CityId::new("c1"),
+                    "x",
+                    line.clone(),
+                    None,
+                );
+                item.test_coverage = coverage.clone();
+                let told = super::runs::stage_prompt(&item, at, 1, None, true);
+                assert!(
+                    told.contains("Do not ask the user which tests to write or run"),
+                    "{:?} on {coverage:?} may ask him: {told}",
+                    stage.kind
+                );
+            }
+        }
+    }
+}
+
+/// The next stages hear that the command is gone, and the trail says why.
 #[tokio::test]
-async fn sending_work_back_can_change_its_repro() {
-    use factory_core::{ReproChange, Verdict};
+async fn a_dropped_repro_is_explained_and_not_demanded_again() {
     let _gate = GLOBAL_KINGDOM.lock().await;
     let _floor = floor();
     let id = engine::create(&CityId::new("c1"), "The greeting is missing", bug_line())
         .unwrap()
         .id;
     let at_qc = |i: &WorkItem| matches!(i.state, ItemState::Waiting(_));
-    let old = until(&id, "QC", at_qc).await.repro.unwrap();
-    let send = |verdict, change| crate::factory_api::qc_verdict(id.to_string(), verdict, change);
-    let note = || Verdict::Rework {
-        note: "Say it louder.".into(),
-    };
+    let first = until(&id, "QC", at_qc).await;
+    let old = first.repro.clone().unwrap();
+    assert!(
+        !last_prompt(&first).contains("drop_repro"),
+        "he said nothing"
+    );
 
-    let blank = ReproChange::Replace(" ".into());
-    assert!(send(note(), Some(blank)).await.is_err());
-    let drop = || Some(ReproChange::Drop);
-    assert!(send(Verdict::Accept, drop()).await.is_err());
     // Finished work is not closed as seen, wherever it came from.
     engine::amend(&id, |i| {
         let mut next = i.clone();
@@ -2197,15 +2206,22 @@ async fn sending_work_back_can_change_its_repro() {
     .unwrap();
     let seen = crate::factory_api::set_aside_item(id.to_string()).await;
     assert!(seen.unwrap_err().to_string().contains("closed as seen"));
-    let still = engine::item(&id).unwrap();
-    assert!(at_qc(&still) && still.repro.as_ref() == Some(&old));
 
-    let sent = send(note(), drop()).await.unwrap();
-    assert_eq!((sent.repro, sent.verdicts.len()), (None, 1));
+    send_back(&id, "Say it louder.");
+    let kept = until(&id, "QC", at_qc).await;
+    assert!(last_prompt(&kept).contains("drop_repro"));
+    assert_eq!(kept.repro.as_ref(), Some(&old), "nothing contradicted it");
+
+    send_back(&id, "Remove the test. [[scenario:repro-change]]");
+    let dropped = until(&id, "QC", at_qc).await;
+    let why = format!("Repro `{old}` dropped, because of your note");
+    assert!(dropped.trail.iter().any(|t| t.note.contains(&why)));
+
+    send_back(&id, "Say it slowly.");
     let told = last_prompt(&until(&id, "QC", at_qc).await);
-    assert!(told.contains("Say it louder."), "{told}");
     let retired = format!("whatever this conversation said before: `{old}`");
     assert!(told.contains(&retired), "{told}");
+    assert!(!told.contains("The problem is shown by"), "{told}");
     finish(&id).await;
 }
 
@@ -2280,14 +2296,11 @@ fn reproduce_is_not_told_to_leave_a_test_unless_coverage_is_full() {
     let custom = told(&item);
     assert!(!custom.contains("Leave a test") && !custom.contains("Write a failing test"));
     assert!(custom.contains("Run make smoke.") && custom.contains("leave `repro` out"));
-    item.repro = Some("make smoke".into());
-    item.repro_by_user = true;
-    assert!(told(&item).contains("do not have to report a `repro`"));
 }
 
-/// The agent can ask for the repro to change only by stopping for the answer.
+/// An agent is told in the same turn why it may not drop the repro.
 #[tokio::test]
-async fn a_repro_change_is_only_taken_from_a_blocked_stage() {
+async fn a_repro_is_dropped_only_where_the_user_said_something() {
     let _gate = GLOBAL_KINGDOM.lock().await;
     let _floor = floor();
     let (id, run) = with_a_run("c1", |_| ());
@@ -2297,14 +2310,14 @@ async fn a_repro_change_is_only_taken_from_a_blocked_stage() {
         summary: "s".into(),
         evidence: vec![],
         repro: None,
-        repro_change: Some(factory_core::ReproChange::Drop),
+        drop_repro: Some("He asked for no tests.".into()),
         fixes: vec![],
         issue: None,
         finding: None,
         feedback: Vec::new(),
         screenshots: Vec::new(),
     };
-    let set = |repro: Option<&str>| {
+    let set = |repro: Option<&str>, noted: bool| {
         let mut k = lock().unwrap();
         let item = k.items.iter_mut().find(|i| i.id == id).unwrap();
         item.state = ItemState::Running;
@@ -2313,16 +2326,17 @@ async fn a_repro_change_is_only_taken_from_a_blocked_stage() {
             attempt: 1,
         });
         item.repro = repro.map(str::to_string);
+        item.noted_since_repro = noted;
+        item.report = None;
     };
-    set(None);
-    let why = engine::accept_report(&run, report(ReportStatus::Blocked)).unwrap_err();
-    assert!(why.contains("no repro to change"), "{why}");
-    set(Some("cargo test x"));
-    let why = engine::accept_report(&run, report(ReportStatus::Done)).unwrap_err();
-    assert!(why.contains("Only the user"), "{why}");
-    engine::accept_report(&run, report(ReportStatus::Blocked)).unwrap();
-    let kept = engine::item(&id).unwrap();
-    assert_eq!(kept.repro.as_deref(), Some("cargo test x"));
+    let refused = |status| engine::accept_report(&run, report(status)).unwrap_err();
+    set(None, true);
+    assert!(refused(ReportStatus::Done).contains("no repro to drop"));
+    set(Some("cargo test x"), false);
+    assert!(refused(ReportStatus::Done).contains("after the user has sent a note"));
+    set(Some("cargo test x"), true);
+    assert!(refused(ReportStatus::Blocked).contains("only with work that is done"));
+    engine::accept_report(&run, report(ReportStatus::Done)).unwrap();
 }
 
 /// Work that skips a test is caught by the guard before QC, whatever the
@@ -3670,7 +3684,7 @@ async fn a_pull_request_review_cannot_report_done_without_findings() {
         summary: "Looks fine".into(),
         evidence: vec![],
         repro: None,
-        repro_change: None,
+        drop_repro: None,
         fixes: vec![],
         issue: None,
         finding: None,
@@ -4179,7 +4193,7 @@ async fn designs_report_on_an_issue_needs_a_recommendation() {
         summary: "Point them at the docs".into(),
         evidence: vec![],
         repro: None,
-        repro_change: None,
+        drop_repro: None,
         fixes: vec![],
         issue: None,
         finding: None,

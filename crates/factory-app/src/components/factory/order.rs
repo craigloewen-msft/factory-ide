@@ -1408,6 +1408,17 @@ fn PacketFacts(item: WorkItem) -> impl IntoView {
                     <dt>"Check"</dt>
                     <dd><code>{cmd}</code>" "<span class="muted small">{says}</span></dd>
                 })}
+                {(!item.retired_repros.is_empty()).then(|| view! {
+                    <dt>"Dropped check"</dt>
+                    <dd>
+                        {item.retired_repros.iter().map(|cmd| view! {
+                            <div>
+                                <code>{cmd.clone()}</code>
+                                " "<span class="muted small">"This command no longer has to pass. The trail says why."</span>
+                            </div>
+                        }).collect_view()}
+                    </dd>
+                })}
                 {check_tally(&item).map(|t| view! { <dt>"Checks"</dt><dd>{t}</dd> })}
                 <dt style:display=spec_gate.then_some("none")>"Changes"</dt>
                 <dd style:display=spec_gate.then_some("none")>
@@ -1458,9 +1469,7 @@ fn PacketFacts(item: WorkItem) -> impl IntoView {
 
 /// What the command an item must pass is, in a sentence.
 fn repro_says(item: &WorkItem) -> &'static str {
-    if item.repro_by_user {
-        "You chose this command. The work must pass it."
-    } else if item.repro_red.is_some() {
+    if item.repro_red.is_some() {
         "This command failed before the fix and must pass after it."
     } else {
         "The work must pass this command."
@@ -1875,8 +1884,19 @@ mod packet_tests {
         };
         item.repro_red = Some(red);
         assert!(repro_says(&item).contains("failed before the fix"));
-        item.repro_by_user = true;
-        assert!(repro_says(&item).contains("You chose"));
+
+        // Dropped because of a note: said, and nothing asked.
+        item.repro = None;
+        item.repro_red = None;
+        item.retired_repros = vec!["cargo test dates".into()];
+        Owner::new().with(|| {
+            let page = Shown::new(item);
+            provide_context(page.state);
+            let (item, drafts) = (page.item, drafts(page.state, page.item));
+            let html = view! { <Packet item=item drafts=drafts/> }.to_html();
+            assert!(html.contains("cargo test dates"), "{html}");
+            assert!(html.contains("no longer has to pass"), "{html}");
+        });
     }
 
     /// One order on the page, and how often a view drawn from a memo of it is

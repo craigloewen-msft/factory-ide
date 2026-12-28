@@ -716,10 +716,6 @@ pub(super) fn investigate(item: &WorkItem) -> Result<Option<RequestId>, String> 
     if !kind.is_investigated() || item.line.investigates() {
         return Ok(None);
     }
-    // The agent said what is wrong, and only the user can approve it.
-    if item.repro_change_asked().is_some() {
-        return Ok(None);
-    }
     let projects: Vec<(CityId, PathBuf)> = {
         let k = lock().map_err(|e| e.to_string())?;
         k.cities

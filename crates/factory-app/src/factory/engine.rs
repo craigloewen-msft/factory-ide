@@ -1075,23 +1075,8 @@ pub fn accept_report(
         // would only keep the turn going.
         return Ok(());
     }
-    // A change to the repro is a question for the user, and the stage waits for
-    // his answer. Reported with work that is done, it would never be asked.
-    if report.repro_change.is_some() {
-        if item.repro.is_none() {
-            return Err(
-                "This work order has no repro to change. Leave `repro_change` out and report \
-                 again."
-                    .into(),
-            );
-        }
-        if report.status != factory_core::ReportStatus::Blocked {
-            return Err(
-                "Only the user can change the repro. Report `blocked` with `repro_change` to ask \
-                 him, or leave it out."
-                    .into(),
-            );
-        }
+    if let Some(reason) = &report.drop_repro {
+        item.check_drop_repro(report.status, reason)?;
     }
     // A pull request's review is judged at QC from its findings; without them
     // the user would be handed nothing to act on.
@@ -1156,7 +1141,7 @@ pub fn accept_report(
         summary: report.summary,
         evidence: report.evidence,
         repro: report.repro,
-        repro_change: report.repro_change,
+        drop_repro: report.drop_repro,
         fixes: report.fixes,
         issue: report.issue,
         finding: report.finding,

@@ -56,9 +56,6 @@ pub struct Action {
     /// The question whose answer it needs, if it needs one.
     pub asks: Option<String>,
     pub role: ActionRole,
-    /// Whether it gives an agent a note, and the item has a repro the user may
-    /// change along with it.
-    pub changes_repro: bool,
 }
 
 impl Action {
@@ -84,7 +81,6 @@ fn action(kind: ActionKind, label: &str, detail: &str) -> Action {
         detail: detail.into(),
         asks: None,
         role: ActionRole::Other,
-        changes_repro: false,
     }
 }
 
@@ -127,7 +123,6 @@ pub fn actions(item: &WorkItem, findings: Option<Recommendation>) -> Vec<Action>
                 detail: r.detail,
                 asks: r.asks,
                 role: ActionRole::Other,
-                changes_repro: false,
             })
             .collect(),
         ItemState::Waiting(gate) if gate.before => vec![
@@ -150,15 +145,6 @@ pub fn actions(item: &WorkItem, findings: Option<Recommendation>) -> Vec<Action>
     let last = out.len() - 1;
     out[0].role = ActionRole::Main;
     out[last].role = ActionRole::Closes;
-    for a in &mut out {
-        a.changes_repro = item.repro.is_some()
-            && matches!(
-                a.kind,
-                ActionKind::Rework
-                    | ActionKind::Remedy(RemedyKind::Answer)
-                    | ActionKind::Remedy(RemedyKind::SendBack)
-            );
-    }
     out
 }
 
@@ -564,8 +550,7 @@ mod tests {
         }
     }
 
-    /// Nothing is offered that the state machine then refuses, alone or with a
-    /// change to the repro; and that change goes with nothing else.
+    /// Nothing is offered that the state machine then refuses.
     #[test]
     fn whatever_is_offered_is_taken() {
         for (item, findings) in everywhere() {
@@ -589,14 +574,8 @@ mod tests {
                     }
                 };
                 let place = format!("{:?} on {} {:?}", a.kind, item.line.id, item.state);
-                let alone = advance(&item, event.clone(), None);
-                assert!(alone.is_ok(), "{place}: {alone:?}");
-                let with_change = Event::ReproChanged {
-                    change: crate::ReproChange::Drop,
-                    then: Box::new(event),
-                };
-                let changed = advance(&item, with_change, None);
-                assert_eq!(changed.is_ok(), a.changes_repro, "{place}: {changed:?}");
+                let taken = advance(&item, event, None);
+                assert!(taken.is_ok(), "{place}: {taken:?}");
             }
         }
     }

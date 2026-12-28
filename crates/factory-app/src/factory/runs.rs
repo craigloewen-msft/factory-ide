@@ -206,6 +206,7 @@ pub fn stage_prompt(
              custom test coverage given earlier in this conversation no longer applies.",
         );
     }
+    out.push_str(&format!("\n\n{TESTS_ARE_A_SETTING}"));
     // A sent-back attempt leads with what the user said this time; the
     // request itself is already in this run's conversation.
     if item.rework.is_none() {
@@ -261,9 +262,16 @@ pub fn stage_prompt(
     out
 }
 
+/// Said at every agent stage: how much to test is a setting of the project, not
+/// a decision for the user in each work order.
+const TESTS_ARE_A_SETTING: &str =
+    "Do not ask the user which tests to write or run, in a proposal, a question or a report: \
+     this project's settings decide that. Say what you will check or have checked. If he says \
+     something about tests in this work order himself, do what he says.";
+
 /// What an agent at a `kind` station is told about the item's repro: to leave
-/// one, or to make the one there is pass. It may not change that one, only ask
-/// the user to.
+/// one, or to make the one there is pass. It may drop that one only where the
+/// user has said something since that could contradict it.
 fn repro_brief(item: &WorkItem, kind: factory_core::StageKind) -> String {
     let mut out = String::new();
     if !item.retired_repros.is_empty() {
@@ -278,12 +286,7 @@ fn repro_brief(item: &WorkItem, kind: factory_core::StageKind) -> String {
         ));
     }
     let reproducing = kind == factory_core::StageKind::Reproduce;
-    if reproducing && item.repro_by_user {
-        out.push_str(
-            "\n\nThe user chose the command that checks the fix, so you do not have to report a \
-             `repro`.",
-        );
-    } else if reproducing && !item.waives(factory_core::stop::WAIVE_REPRO) {
+    if reproducing && !item.waives(factory_core::stop::WAIVE_REPRO) {
         out.push_str(if item.test_coverage.is_full() {
             "\n\nLeave a test that fails because of the problem, and pass the one command \
              that runs it as `repro`. The factory runs it now, where it must fail, and \
@@ -294,23 +297,16 @@ fn repro_brief(item: &WorkItem, kind: factory_core::StageKind) -> String {
              out."
         });
     } else if let Some(repro) = &item.repro {
-        out.push_str(&if item.repro_by_user {
-            format!(
-                "\n\nThe user chose `{repro}` as the check for this work order. It must pass \
-                 when you are done, and you must not weaken it."
-            )
-        } else {
-            format!(
-                "\n\nThe problem is shown by `{repro}`, which fails now. It must pass when you \
-                 are done, and you must not weaken it."
-            )
-        });
-        if kind.builds() {
+        out.push_str(&format!(
+            "\n\nThe problem is shown by `{repro}`, which fails now. It must pass when you \
+             are done, and you must not weaken it."
+        ));
+        if item.can_drop_repro() {
             out.push_str(
-                " If the user has since asked for something it contradicts, his latest word \
-                 wins, but only he may change the command: do what he asked, then report \
-                 `blocked` with `repro_change`, which asks him to drop it or to put another \
-                 command in its place.",
+                " The exception is when it contradicts what the user has asked for since, such \
+                 as removing the test it runs. His latest word wins: do what he asked, do not \
+                 ask him about the command, and report `done` with `drop_repro` saying what he \
+                 asked for. A command that only fails is not a reason to drop it.",
             );
         }
     }

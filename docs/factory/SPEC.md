@@ -31,10 +31,14 @@
 > need not leave a repro, and one recorded under full coverage is dropped. The guard
 > against weakened tests (§8) stays on.
 >
-> **Changing a repro (WO-405):** only the user can drop or replace an order's repro,
-> as he sends it back or answers its stop. An agent whose instructions contradict it
-> reports `blocked` and asks for the change (`repro_change`); auto run never approves
-> that.
+> The setting is the only place testing is decided (WO-450): agents are told not to
+> ask him about tests, and no action at Design QC or Ship QC offers a test choice.
+>
+> **Dropping a repro (WO-450):** when the user's note contradicts an order's repro,
+> Build does what he asked and drops it (`drop_repro`, with the reason) instead of
+> asking him. That is refused unless he has sent a note or an answer since the repro
+> was recorded. The trail and the packet say what was dropped. No agent can put
+> another command in its place.
 
 ## 1. The pivot in one paragraph
 
@@ -331,8 +335,6 @@ Nothing else on the page decides the order.
 - A line the user wrote follows the same table. Send back is there only if the
   line has a build stage to go back to.
 - An action that ends in "…" opens one panel that asks only its own question.
-- The panel that sends an agent a note also says what becomes of the repro: keep
-  it, use another command, or drop it.
 - What the user edits where he reads it (a review's comments, answers to
   feedback) stays in the packet. The button that sends it is in the bar.
 - Restart from intake and what the order waits for stand under the bar. They
