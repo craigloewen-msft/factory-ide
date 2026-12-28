@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Request {
@@ -272,6 +272,10 @@ fn open_alone(path: &Path) -> io::Result<Option<std::fs::File>> {
     use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
     // Not in the `libc` crate for every target.
     const F_SETSIG: libc::c_int = 10;
+    // The kernel can also refuse a lease for a moment on a file nothing has
+    // open, usually just after a close: up to 20 ms has been seen on a busy
+    // machine. Only a refusal that lasts means the file is open.
+    const REFUSED_FOR: Duration = Duration::from_millis(100);
     let opened = std::fs::OpenOptions::new()
         .write(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -287,16 +291,20 @@ fn open_alone(path: &Path) -> io::Result<Option<std::fs::File>> {
     // SIGURG is ignored by default, where the usual SIGIO would end this one.
     // SAFETY: `fd` is open for as long as `file` is, and neither call takes a
     // pointer.
-    let leased = unsafe {
+    let lease = || unsafe {
         libc::fcntl(fd, F_SETSIG, libc::SIGURG) == 0
             && libc::fcntl(fd, libc::F_SETLEASE, libc::F_WRLCK) == 0
     };
-    if !leased {
+    let asked = Instant::now();
+    while !lease() {
         let e = io::Error::last_os_error();
-        return match e.raw_os_error() {
-            Some(libc::EAGAIN) => Ok(None),
-            _ => Err(e),
-        };
+        if e.raw_os_error() != Some(libc::EAGAIN) {
+            return Err(e);
+        }
+        if asked.elapsed() >= REFUSED_FOR {
+            return Ok(None);
+        }
+        std::thread::sleep(Duration::from_millis(1));
     }
     // One git may have let go of this file, and another made its own, since it
     // was opened here.
@@ -462,6 +470,22 @@ mod tests {
         std::fs::write(&path, "").unwrap();
         assert!(matches!(clear(), Lock::Removed { modified_ms } if modified_ms > 0));
         assert!(!path.exists());
+    }
+
+    /// The kernel can refuse a lease for a moment after a file is closed. It
+    /// does so only some of the time, so many locks are tried.
+    #[test]
+    fn a_lock_closed_a_moment_ago_is_not_called_open() {
+        const LOCKS: usize = 1000;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("index.lock");
+        let called_open = (0..LOCKS)
+            .filter(|_| {
+                std::fs::write(&path, "").unwrap();
+                clear_lock(&path).unwrap() == Lock::Open
+            })
+            .count();
+        assert_eq!(called_open, 0, "of {LOCKS} locks that nothing had open");
     }
 
     /// `missing` would say there was nothing to keep, and there was.
