@@ -135,7 +135,7 @@ async fn open_on_pull_request(
     number: u64,
     choice: &ModelChoice,
 ) -> Result<Plan, String> {
-    use factory_core::{pull_request, NoteKind, PullRequestRef};
+    use factory_core::{pull_request, PullRequestRef};
 
     let (pull, remote) = crate::github::view(city_root, number).await?;
     let discussion = crate::github::discussion(city_root, number).await;
@@ -153,17 +153,11 @@ async fn open_on_pull_request(
         pull_request::review_title(&pull),
         pull_request::review_prompt(&pull, "", discussion.as_ref().ok()),
         choice,
-        workspace.clone(),
+        workspace,
         item.effective_isolation(),
     );
     if let Ok(d) = discussion {
         plan.pr_discussion = Some(d);
-    }
-    if let Err(e) = crate::tools::write_review_hooks(std::path::Path::new(&workspace.path)) {
-        plan.note(
-            NoteKind::Failed,
-            format!("The hook that stops this checkout pushing could not be written ({e})."),
-        );
     }
     Ok(plan)
 }
@@ -579,6 +573,9 @@ pub async fn run_stage(id: &WorkItemId, stage: usize, attempt: u32) -> Result<()
     let model_override = routine_model(&run, &spec).await;
 
     raise_isolation(&run, &item).await?;
+    if spec.permissions == factory_core::Permissions::Review {
+        refuse_pushes(&run)?;
+    }
 
     let charter = match super::engine::project_root(&item.project) {
         Some(root) => crate::disk::read_optional(root.join(factory_core::charter::CHARTER_FILE))
@@ -763,6 +760,25 @@ async fn raise_isolation(run: &PlanId, item: &WorkItem) -> Result<(), String> {
     crate::namespaces::shutdown(run);
     let mut kingdom = lock().map_err(|e| e.to_string())?;
     update(&mut kingdom, run, |p| p.isolation = wanted);
+    Ok(())
+}
+
+/// Writes the hook that refuses a review's pushes. The review goes ahead
+/// without it, since its other locks hold, and its log says so.
+fn refuse_pushes(run: &PlanId) -> Result<(), String> {
+    let Some(plan) = crate::api::snapshot(run) else {
+        return Ok(());
+    };
+    let root = std::path::Path::new(&plan.workspace.path);
+    if let Err(e) = crate::tools::write_review_hooks(root) {
+        let mut kingdom = lock().map_err(|e| e.to_string())?;
+        update(&mut kingdom, run, |p| {
+            p.note(
+                factory_core::NoteKind::Failed,
+                format!("The hook that stops this checkout pushing could not be written ({e})."),
+            )
+        });
+    }
     Ok(())
 }
 

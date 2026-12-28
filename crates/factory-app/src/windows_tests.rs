@@ -436,6 +436,17 @@ async fn a_review_on_windows_cannot_push_or_use_gh() {
     .await;
     assert!(said.contains("[]"), "{said}");
     assert!(said.contains("review-hooks"), "{said}");
+    // Only for this project: a repository its tests make keeps its own.
+    let said = run(
+        &shop,
+        "git init -q scratch && cd scratch && git config core.hooksPath .husky && \
+         git config core.hooksPath; cd .. && rm -rf scratch",
+    )
+    .await;
+    assert!(
+        said.contains(".husky") && !said.contains("review-hooks"),
+        "{said}"
+    );
     let bare = windows_path(repo.path()) + "-origin.git";
     let push = format!("git init -q --bare '{bare}'; git push '{bare}' HEAD:refs/heads/x");
     let said = run(&shop, &push).await;

@@ -281,6 +281,46 @@ pub async fn git_with(
     })
 }
 
+/// [`git`], for a caller that is not async and a command that is quick.
+pub fn git_blocking(cwd: &Path, args: &[&str]) -> Result<Output> {
+    let Some(project) = windows::project(cwd) else {
+        let mut command = std::process::Command::new("git");
+        #[cfg(test)]
+        command.env_remove(testing::INHERITED_CONFIG);
+        let output = command
+            .args(args)
+            .envs([NO_OPTIONAL_LOCKS])
+            .current_dir(cwd)
+            .stdin(Stdio::null())
+            .output()?;
+        return Ok(Output {
+            success: output.status.success(),
+            stdout: output.stdout,
+            stderr: output.stderr,
+        });
+    };
+    let (name, value) = NO_OPTIONAL_LOCKS;
+    let reply = windows::call(Op::Git(Git {
+        cwd: named(&project, cwd)?,
+        args: args.iter().map(|a| project.translate(a)).collect(),
+        env: [(name.to_string(), value.to_string())].into(),
+        timeout_ms: None,
+    }))?;
+    let Reply::Exit {
+        code,
+        stdout,
+        stderr,
+    } = reply
+    else {
+        return Err(unexpected(&reply));
+    };
+    Ok(Output {
+        success: code == Some(0),
+        stdout: decode(&stdout)?,
+        stderr: decode(&stderr)?,
+    })
+}
+
 type InUse = Arc<tokio::sync::RwLock<()>>;
 
 /// Read by each Git call standing in `dir`, and written by its removal: Windows

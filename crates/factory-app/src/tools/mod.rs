@@ -913,9 +913,9 @@ pub(crate) fn plan_cargo_target(root: &Path) -> Option<PathBuf> {
     Some(project.join("target").join("plans").join(root.file_name()?))
 }
 
-/// Where a review's push-refusing git hook is written, relative to its
-/// workspace. Under `.kingdom/`, so it is excluded from the repository and goes
-/// with the worktree.
+/// Where a review's push-refusing git hook is written, and the configuration
+/// that turns it on, relative to its workspace. Under `.kingdom/`, so it is
+/// excluded from the repository and goes with the worktree.
 pub const REVIEW_HOOKS_DIR: &str = ".kingdom/review-hooks";
 
 /// Where a review's `gh` looks for a login, and finds none.
@@ -929,10 +929,12 @@ const REVIEW_GH_DIR: &str = ".kingdom/gh-logged-out";
 ///
 /// - **`pushInsteadOf`** rewrites every push URL to one that does not exist, so
 ///   `git push origin` fails at once. It does not cover a remote with an
-///   explicit `pushurl`, nor a push straight to a URL.
+///   explicit `pushurl`.
 /// - **`core.hooksPath`** points at a `pre-push` hook that refuses, which
-///   covers both of those. [`write_review_hooks`] writes it. It does not cover
-///   `--no-verify`, which the first lock does.
+///   covers that. It does not cover `--no-verify`, which the first lock does.
+///   It is set by the file [`write_review_hooks`] writes, only for the
+///   repository under review: set here, it would also override the one that
+///   repository's tests give a repository of their own.
 /// - **`gh` logged out**: an empty config directory and no token, so `gh pr
 ///   review`, `gh pr comment` and `gh pr merge` have no identity to act with.
 ///   The model needs nothing from `gh` -- the pull request's description is in
@@ -946,7 +948,7 @@ const REVIEW_GH_DIR: &str = ".kingdom/gh-logged-out";
 /// stops is the plausible accident -- a model that "helpfully" posts its
 /// review, or pushes a fix to the author's branch.
 fn review_environment(root: &Path) -> Vec<(String, String)> {
-    let hooks = root.join(REVIEW_HOOKS_DIR).display().to_string();
+    let config = root.join(REVIEW_HOOKS_DIR).join("config");
     let gh = root.join(REVIEW_GH_DIR).display().to_string();
     vec![
         ("GIT_CONFIG_COUNT".to_string(), "2".to_string()),
@@ -955,8 +957,11 @@ fn review_environment(root: &Path) -> Vec<(String, String)> {
             "url.file:///kingdom-review-does-not-push/.pushInsteadOf".to_string(),
         ),
         ("GIT_CONFIG_VALUE_0".to_string(), String::new()),
-        ("GIT_CONFIG_KEY_1".to_string(), "core.hooksPath".to_string()),
-        ("GIT_CONFIG_VALUE_1".to_string(), hooks),
+        ("GIT_CONFIG_KEY_1".to_string(), "include.path".to_string()),
+        (
+            "GIT_CONFIG_VALUE_1".to_string(),
+            config.display().to_string(),
+        ),
         ("GH_CONFIG_DIR".to_string(), gh),
         ("GH_TOKEN".to_string(), String::new()),
         ("GITHUB_TOKEN".to_string(), String::new()),
@@ -965,12 +970,13 @@ fn review_environment(root: &Path) -> Vec<(String, String)> {
     ]
 }
 
-/// Writes the hook [`review_environment`] points git at.
+/// Writes the hook a review's pushes meet, and the configuration
+/// [`review_environment`] has git read to find it.
 ///
-/// Called by a pull request review's run once a review's checkout is cut. Best-effort
-/// in the sense that a failure is returned for the caller to report, not
-/// swallowed: a review whose hook could not be written still has the other two
-/// locks, but the user should know one is missing.
+/// Called at the start of every stage that reviews. Best-effort in the sense
+/// that a failure is returned for the caller to report, not swallowed: a review
+/// whose hook could not be written still has the other two locks, but the user
+/// should know one is missing.
 pub fn write_review_hooks(root: &Path) -> std::io::Result<()> {
     let dir = root.join(REVIEW_HOOKS_DIR);
     crate::disk::create_dir_all(&dir)?;
@@ -979,14 +985,45 @@ pub fn write_review_hooks(root: &Path) -> std::io::Result<()> {
     crate::disk::write(
         &hook,
         "#!/bin/sh\n\
-         echo \"Kingdom: this checkout is a review of a pull request, and a review does not \
-         push. Put the change you would make in your report instead.\" >&2\n\
+         echo \"The Factory: this is a review, and a review does not push. Put the change \
+         you would make in your report instead.\" >&2\n\
          exit 1\n",
     )?;
     // Git for Windows runs a hook by its first line; NTFS has no such bit.
     if crate::windows::project(root).is_none() {
         use std::os::unix::fs::PermissionsExt as _;
         std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755))?;
+    }
+
+    let git = |args: &[&str]| {
+        let out = crate::disk::git_blocking(root, args)?;
+        if out.success {
+            return Ok(out.text().trim().to_string());
+        }
+        let said = String::from_utf8_lossy(&out.stderr);
+        Err(std::io::Error::other(said.trim().to_string()))
+    };
+    // Shared by every worktree of the project, whose own are folders in it.
+    let repository = git(&["rev-parse", "--path-format=absolute", "--git-common-dir"])?;
+    let mut pattern = String::new();
+    for c in repository.chars() {
+        if "*?[]\\".contains(c) {
+            pattern.push('\\');
+        }
+        pattern.push(c);
+    }
+    let matching = match crate::windows::project(root) {
+        Some(_) => "gitdir/i",
+        None => "gitdir",
+    };
+    let [dir, block, config] =
+        [dir.clone(), dir.join("block"), dir.join("config")].map(|p| p.display().to_string());
+    git(&["config", "--file", &block, "core.hooksPath", &dir])?;
+    // The repository itself, then everything in it: git's pattern for a folder
+    // matches only what is inside.
+    for end in ["", "/"] {
+        let key = format!("includeIf.{matching}:{pattern}{end}.path");
+        git(&["config", "--file", &config, &key, &block])?;
     }
     Ok(())
 }
@@ -1145,14 +1182,18 @@ mod tests {
     ///
     /// Three pushes, one per way round a single lock: through a remote's
     /// fetch URL (the `pushInsteadOf` catches it), through a remote with its
-    /// own `pushurl` (the hook catches it) and straight to a path (the hook
-    /// again). Each must leave the remote empty. A commit still works -- the
-    /// agent may need one to run a tool -- so the locks are on pushing alone.
+    /// own `pushurl` (the hook catches it) and straight to a path. Each is
+    /// tried from the review's worktree and from the project's own checkout,
+    /// and must leave the remote empty. A commit still works -- the agent may
+    /// need one to run a tool -- so the locks are on pushing alone.
+    ///
+    /// The project's name holds what a git pattern treats as special.
     #[test]
     fn a_review_cannot_push_by_any_of_the_obvious_routes() {
         let dir = tempfile::tempdir().unwrap();
         let remote = dir.path().join("remote.git");
-        let work = dir.path().join("work");
+        let project = dir.path().join("my [old] project");
+        let work = project.join(".kingdom/review");
         let git = |cwd: &Path, args: &[&str], env: &[(String, String)]| {
             // Only the block passed in may refuse a push, not an inherited one.
             crate::disk::testing::git()
@@ -1171,7 +1212,16 @@ mod tests {
                 .status
                 .success()
         );
-        assert!(git(dir.path(), &["init", "-q", "work"], &[])
+        assert!(git(dir.path(), &["init", "-q", "my [old] project"], &[])
+            .status
+            .success());
+        git(
+            &project,
+            &["commit", "-q", "--allow-empty", "-m", "first"],
+            &[],
+        );
+        let work_path = work.display().to_string();
+        assert!(git(&project, &["worktree", "add", "-q", &work_path], &[])
             .status
             .success());
         let remote_url = remote.display().to_string();
@@ -1199,7 +1249,9 @@ mod tests {
             vec!["push", "pushy", "HEAD:refs/heads/b"],
             vec!["push", &remote_url, "HEAD:refs/heads/c"],
         ] {
-            assert!(!git(&work, &push, &env).status.success(), "{push:?} pushed");
+            for from in [&work, &project] {
+                assert!(!git(from, &push, &env).status.success(), "{push:?} pushed");
+            }
         }
         let listed = git(&work, &["ls-remote", "origin"], &[]);
         assert!(listed.stdout.is_empty(), "the remote received something");
@@ -1220,6 +1272,54 @@ mod tests {
         assert_eq!(child_environment(&ordinary), for_every_plan());
     }
 
+    /// WO-461: the push block is for the project under review. A repository the
+    /// project's own tests make, in the checkout or in a temporary folder,
+    /// keeps the `core.hooksPath` it set for itself.
+    #[test]
+    fn a_review_leaves_the_hooks_path_of_other_repositories_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("project");
+        let work = project.join(".kingdom/review");
+        let git = |cwd: &Path, args: &[&str], env: &[(String, String)]| {
+            let output = crate::disk::testing::git()
+                .args(["-c", "user.name=K", "-c", "user.email=k@k"])
+                .args(args)
+                .current_dir(cwd)
+                .envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8(output.stdout).unwrap().trim().to_string()
+        };
+        git(dir.path(), &["init", "-q", "project"], &[]);
+        git(&project, &["commit", "-q", "--allow-empty", "-m", "x"], &[]);
+        git(
+            &project,
+            &["worktree", "add", "-q", &work.display().to_string()],
+            &[],
+        );
+        write_review_hooks(&work).unwrap();
+        let shop = Sandbox::new(Workspace::in_place(work.display().to_string()))
+            .under(Permissions::Review);
+        let env = child_environment(&shop);
+
+        for scratch in [work.join("scratch"), dir.path().join("scratch")] {
+            std::fs::create_dir(&scratch).unwrap();
+            git(&scratch, &["init", "-q"], &env);
+            git(&scratch, &["config", "core.hooksPath", ".husky"], &env);
+            assert_eq!(
+                git(&scratch, &["config", "--get", "core.hooksPath"], &env),
+                ".husky",
+                "a review overrode the hooks path of {}",
+                scratch.display()
+            );
+        }
+    }
+
     /// WO-401: a review of the factory runs this suite under the review's own
     /// environment, and the tests that push to a repository they made in a
     /// temporary folder must still pass there.
@@ -1229,6 +1329,7 @@ mod tests {
     #[test]
     fn tests_that_push_to_a_temporary_repository_pass_inside_a_review() {
         let dir = tempfile::tempdir().unwrap();
+        crate::disk::git_blocking(dir.path(), &["init", "-q"]).unwrap();
         write_review_hooks(dir.path()).unwrap();
         let shop = Sandbox::new(Workspace::in_place(dir.path().display().to_string()))
             .under(Permissions::Review);

@@ -415,6 +415,39 @@ async fn an_order_is_built_reviewed_and_shipped() {
     assert_eq!(saved[0].state, shipped.state);
 }
 
+/// The hooks folder git uses in a run's checkout, for a command the run starts.
+fn hooks_path(run: &factory_core::PlanId) -> String {
+    let plan = crate::api::snapshot(run).unwrap();
+    let shop =
+        crate::tools::Sandbox::new(plan.workspace.clone()).under(factory_core::Permissions::Review);
+    let out = crate::disk::testing::git()
+        .args(["config", "--get", "core.hooksPath"])
+        .current_dir(&plan.workspace.path)
+        .envs(crate::tools::child_environment(&shop))
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+/// Every review's checkout has the hook that refuses a push, not only a pull
+/// request's.
+#[tokio::test]
+async fn an_ordinary_orders_review_has_the_hook_that_refuses_pushes() {
+    let _gate = GLOBAL_KINGDOM.lock().await;
+    let _floor = floor();
+    let mut reviewed = line();
+    let mut review = Stage::of(StageKind::Review);
+    review.model = Some(crate::llm::mock::MODEL_ID.into());
+    reviewed.stages.insert(1, review);
+    let item = engine::create(&CityId::new("c1"), "Add a greeting", reviewed).unwrap();
+
+    let waiting = until(&item.id, "QC", |i| matches!(i.state, ItemState::Waiting(_))).await;
+    let run = waiting.run.expect("a run did the work");
+    let hooks = PathBuf::from(hooks_path(&run));
+    assert!(hooks.ends_with(crate::tools::REVIEW_HOOKS_DIR), "{hooks:?}");
+    assert!(hooks.join("pre-push").is_file());
+}
+
 /// [`line`] with a design and its gate in front, so both QC gates are walked.
 fn designed_line() -> Pipeline {
     let mut line = line();
@@ -1906,6 +1939,7 @@ async fn a_review_request_is_reviewed_on_its_line() {
         "the run is checked out on the pull request"
     );
     assert!(plan.pr_review.is_some(), "the findings were filed for QC");
+    assert!(hooks_path(&run).ends_with(crate::tools::REVIEW_HOOKS_DIR));
 
     engine::apply(
         &item.id,
