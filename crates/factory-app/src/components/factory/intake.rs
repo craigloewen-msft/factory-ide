@@ -15,6 +15,7 @@ use factory_core::{
 };
 use leptos::prelude::*;
 use leptos_router::hooks::{use_navigate, use_query_map};
+use leptos_router::NavigateOptions;
 
 /// The tabs, by the request states they show.
 const TABS: &[(&str, &str)] = &[
@@ -38,19 +39,61 @@ fn in_tab(r: &Request, tab: &str) -> bool {
     }
 }
 
-// A linked request may first arrive on a later poll, already in history.
+// A linked request may first arrive on a later poll, already in history. One
+// the user is `settling` leaves the tab without taking the page with it.
 fn active_tab(
     preferred: ReadSignal<&'static str>,
     current: Memo<Option<Request>>,
+    settling: ReadSignal<Option<RequestId>>,
 ) -> Memo<&'static str> {
     Memo::new(move |_| {
         let tab = preferred.get();
-        current.with(|r| match r.as_ref().filter(|r| !in_tab(r, tab)) {
-            Some(r) if r.state.is_open() => "open",
-            Some(r) => r.state.key(),
-            None => tab,
+        let settling = settling.get();
+        current.with(|r| {
+            match r
+                .as_ref()
+                .filter(|r| !in_tab(r, tab) && settling.as_ref() != Some(&r.id))
+            {
+                Some(r) if r.state.is_open() => "open",
+                Some(r) => r.state.key(),
+                None => tab,
+            }
         })
     })
+}
+
+/// How far the user's dispatch, decline or "Seen" of a request has got.
+#[derive(Clone)]
+enum Settle {
+    Asked,
+    Done(RequestState),
+    Refused,
+}
+
+/// The request to open once `after` is settled: the next one down `list` that
+/// needs the user and shows in `tab`, going back to the top at the end.
+fn next_to_review(list: &[Request], tab: &str, after: &RequestId) -> Option<RequestId> {
+    let below = list
+        .iter()
+        .position(|r| &r.id == after)
+        .map_or(0, |i| i + 1);
+    let (above, below) = list.split_at(below);
+    below
+        .iter()
+        .chain(above)
+        .find(|r| {
+            &r.id != after && matches!(r.state, RequestState::NeedsYou { .. }) && in_tab(r, tab)
+        })
+        .map(|r| r.id.clone())
+}
+
+/// Brings the open request to the top of the view, once it is drawn.
+fn scroll_to_open_request() {
+    request_animation_frame(|| {
+        if let Ok(Some(row)) = document().query_selector(".intake tr.sel") {
+            row.scroll_into_view();
+        }
+    });
 }
 
 pub(crate) fn risk_class(risk: Risk) -> &'static str {
@@ -232,13 +275,64 @@ pub fn IntakePage() -> impl IntoView {
         }
     });
 
-    let tab = active_tab(preferred, current);
+    let (settling, set_settling) = signal(None::<RequestId>);
+    let tab = active_tab(preferred, current, settling);
     let shown = Memo::new(move |_| {
         let tab = tab.get();
         mine.get()
             .into_iter()
             .filter(|r| in_tab(r, tab))
             .collect::<Vec<_>>()
+    });
+
+    let navigate = use_navigate();
+    let on_settle = Callback::new(move |(id, step): (RequestId, Settle)| {
+        let settled = match step {
+            Settle::Asked => {
+                // Now, not on the answer: a poll may show it settled first.
+                set_tab.set(tab.get_untracked());
+                set_settling.set(Some(id));
+                return;
+            }
+            Settle::Done(settled) => Some(settled),
+            Settle::Refused => None,
+        };
+        if let Some(settled) = settled {
+            state.requests.update(|all| {
+                if let Some(r) = all.iter_mut().find(|r| r.id == id) {
+                    r.state = settled;
+                }
+            });
+            // Unless he has already opened something else.
+            if chosen.get_untracked().as_ref() == Some(&id) {
+                let next = mine.with_untracked(|all| next_to_review(all, tab.get_untracked(), &id));
+                set_chosen.set(next.clone());
+                if next.is_some() {
+                    scroll_to_open_request();
+                }
+                // A reload must not go back to the request just settled.
+                if linked.get_untracked().is_some() {
+                    let mut q = query.get_untracked();
+                    match next {
+                        Some(next) => q.replace("request", next.as_str().to_string()),
+                        None => {
+                            q.remove("request");
+                        }
+                    }
+                    navigate(
+                        &format!("/intake{}", q.to_query_string()),
+                        NavigateOptions {
+                            replace: true,
+                            scroll: false,
+                            ..Default::default()
+                        },
+                    );
+                }
+            }
+        }
+        if settling.get_untracked().as_ref() == Some(&id) {
+            set_settling.set(None);
+        }
     });
 
     // The table can rerender as other requests arrive. Only a change to
@@ -322,13 +416,16 @@ pub fn IntakePage() -> impl IntoView {
                     move || {
                         sel().then(|| {
                             current.get().map(|r| view! {
-                                <tr class="request-detail-row"><td colspan="5"><RequestDetail request=r draft=draft/></td></tr>
+                                <tr class="request-detail-row"><td colspan="5"><RequestDetail request=r draft=draft on_settle=on_settle/></td></tr>
                             })
                         })
                     }
                 };
                 view! {
-                    <tr class:sel=sel.clone() class:unread=unread on:click=move |_| {
+                    <tr class:sel=sel.clone() class:unread=unread on:click=move |ev| {
+                        if ev.detail() > 1 {
+                            return;
+                        }
                         let again = chosen.get_untracked().as_ref() == Some(&id);
                         set_tab.set(tab.get_untracked());
                         set_chosen.set((!again).then(|| id.clone()));
@@ -716,7 +813,11 @@ fn Sources(overview: IntakeOverview) -> impl IntoView {
 }
 
 #[component]
-fn RequestDetail(request: Request, draft: RwSignal<Option<Estimate>>) -> impl IntoView {
+fn RequestDetail(
+    request: Request,
+    draft: RwSignal<Option<Estimate>>,
+    on_settle: Callback<(RequestId, Settle)>,
+) -> impl IntoView {
     let state = expect_context::<KingdomState>();
     let id = request.id.as_str().to_string();
     let project = request.project.clone();
@@ -754,6 +855,11 @@ fn RequestDetail(request: Request, draft: RwSignal<Option<Estimate>>) -> impl In
     let act = Action::new(move |(what, id, arg): &(&'static str, String, String)| {
         let (what, id, arg) = (*what, id.clone(), arg.clone());
         let estimate = selected.get_untracked();
+        let request = RequestId::new(id.clone());
+        let settles = matches!(what, "dispatch" | "decline" | "set-aside");
+        if settles {
+            on_settle.run((request.clone(), Settle::Asked));
+        }
         async move {
             let done = match what {
                 "dispatch" => crate::factory_api::dispatch_request(
@@ -762,22 +868,36 @@ fn RequestDetail(request: Request, draft: RwSignal<Option<Estimate>>) -> impl In
                     estimate.expect("dispatch requires estimates"),
                 )
                 .await
-                .map(|_| ()),
+                .map(|item| RequestState::Dispatched { item: item.id }),
                 "decline" => crate::factory_api::decline_request(id, arg)
                     .await
-                    .map(|_| ()),
-                "set-aside" => crate::factory_api::set_aside_request(id).await.map(|_| ()),
-                "not-duplicate" => crate::factory_api::overrule_duplicate(id).await.map(|_| ()),
-                _ => crate::factory_api::retriage_request(id).await.map(|_| ()),
+                    .map(|r| r.state),
+                "set-aside" => crate::factory_api::set_aside_request(id)
+                    .await
+                    .map(|r| r.state),
+                "not-duplicate" => crate::factory_api::overrule_duplicate(id)
+                    .await
+                    .map(|r| r.state),
+                _ => crate::factory_api::retriage_request(id)
+                    .await
+                    .map(|r| r.state),
             };
+            // `try_run`: the user may have left the page by now.
             match done {
-                Ok(()) => {
+                Ok(settled) => {
                     state.error.set(None);
-                    if let Ok((requests, _)) = crate::factory_api::list_requests().await {
+                    if settles {
+                        on_settle.try_run((request, Settle::Done(settled)));
+                    } else if let Ok((requests, _)) = crate::factory_api::list_requests().await {
                         state.requests.set(requests);
                     }
                 }
-                Err(e) => state.error.set(Some(e.to_string())),
+                Err(e) => {
+                    state.error.set(Some(e.to_string()));
+                    if settles {
+                        on_settle.try_run((request, Settle::Refused));
+                    }
+                }
             }
         }
     });
@@ -807,6 +927,12 @@ fn RequestDetail(request: Request, draft: RwSignal<Option<Estimate>>) -> impl In
     let body = request.body.trim().to_string();
     let untrusted = request.trust == Trust::Untrusted;
     let id = StoredValue::new(id);
+    // By the second click of a double click the next request may be under it.
+    let press = move |ev: leptos::ev::MouseEvent, what: &'static str, arg: String| {
+        if ev.detail() <= 1 {
+            act.dispatch((what, id.get_value(), arg));
+        }
+    };
 
     view! {
         <div class="card request-detail">
@@ -984,9 +1110,7 @@ fn RequestDetail(request: Request, draft: RwSignal<Option<Estimate>>) -> impl In
                         class="btn primary"
                         disabled=move || act.pending().get() || !selected.get().is_some_and(|e| lines.get().is_some_and(|ls| ls.iter().any(|(_, id, _)| *id == e.line)))
                         title="Put it on this line. For an untrusted request this is your confirmation."
-                        on:click=move |_| {
-                            act.dispatch(("dispatch", id.get_value(), String::new()));
-                        }
+                        on:click=move |ev| press(ev, "dispatch", String::new())
                     >
                         {if held_as_repeat { "Dispatch anyway" } else { "Dispatch" }}
                     </button>
@@ -995,9 +1119,7 @@ fn RequestDetail(request: Request, draft: RwSignal<Option<Estimate>>) -> impl In
                             class="btn"
                             disabled=move || act.pending().get()
                             title="It is not a repeat: triage it again on its own, and never name that one as its repeat again."
-                            on:click=move |_| {
-                                act.dispatch(("not-duplicate", id.get_value(), String::new()));
-                            }
+                            on:click=move |ev| press(ev, "not-duplicate", String::new())
                         >
                             "Not a duplicate"
                         </button>
@@ -1005,9 +1127,7 @@ fn RequestDetail(request: Request, draft: RwSignal<Option<Estimate>>) -> impl In
                     <button
                         class="btn"
                         disabled=move || act.pending().get()
-                        on:click=move |_| {
-                            act.dispatch(("retriage", id.get_value(), String::new()));
-                        }
+                        on:click=move |ev| press(ev, "retriage", String::new())
                     >
                         "Triage again"
                     </button>
@@ -1016,9 +1136,7 @@ fn RequestDetail(request: Request, draft: RwSignal<Option<Estimate>>) -> impl In
                             class="btn ghost"
                             title="Close it without acting; a new commit or comment brings it back"
                             disabled=move || act.pending().get()
-                            on:click=move |_| {
-                                act.dispatch(("set-aside", id.get_value(), String::new()));
-                            }
+                            on:click=move |ev| press(ev, "set-aside", String::new())
                         >
                             "Seen \u{2014} no action"
                         </button>
@@ -1038,9 +1156,7 @@ fn RequestDetail(request: Request, draft: RwSignal<Option<Estimate>>) -> impl In
                         <button
                             class="btn danger"
                             disabled=move || act.pending().get() || reason.with(|r| r.trim().is_empty())
-                            on:click=move |_| {
-                            act.dispatch(("decline", id.get_value(), reason.get_untracked()));
-                        }
+                            on:click=move |ev| press(ev, "decline", reason.get_untracked())
                         >
                             "Decline"
                         </button>
@@ -1253,7 +1369,7 @@ mod tests {
             let (selected, select) = signal(true);
             let (latest, poll) = signal(None::<Request>);
             let current = Memo::new(move |_| if selected.get() { latest.get() } else { None });
-            let tab = active_tab(preferred, current);
+            let tab = active_tab(preferred, current, signal(None).0);
             assert_eq!(tab.get_untracked(), "open");
             poll.set(Some(request(RequestState::Duplicate { of: "WO-2".into() })));
             assert_eq!(tab.get_untracked(), "duplicate");
@@ -1268,6 +1384,58 @@ mod tests {
             poll.set(Some(request(RequestState::Triaging)));
             assert_eq!(tab.get_untracked(), "needs-you");
         });
+    }
+
+    #[test]
+    fn a_request_being_settled_leaves_the_page_on_its_tab() {
+        Owner::new().with(|| {
+            let needs_you = request(RequestState::NeedsYou { why: "w".into() });
+            let id = needs_you.id.clone();
+            let (preferred, _) = signal("needs-you");
+            let (latest, poll) = signal(Some(needs_you));
+            let (settling, settle) = signal(Some(id));
+            let tab = active_tab(preferred, Memo::new(move |_| latest.get()), settling);
+            // The poll shows it dispatched before the dispatch answers.
+            poll.set(Some(request(RequestState::Dispatched {
+                item: WorkItemId::numbered(3),
+            })));
+            assert_eq!(tab.get_untracked(), "needs-you");
+            poll.set(None);
+            settle.set(None);
+            assert_eq!(tab.get_untracked(), "needs-you");
+        });
+    }
+
+    #[test]
+    fn the_next_request_to_review_is_the_next_down_that_needs_the_user() {
+        let numbered = |n, state| Request {
+            id: RequestId::numbered(n),
+            ..request(state)
+        };
+        let needs_you = || RequestState::NeedsYou { why: "w".into() };
+        let list = [
+            numbered(7, needs_you()),
+            numbered(6, RequestState::Triaging),
+            numbered(5, needs_you()),
+            numbered(4, RequestState::Ready),
+            numbered(
+                3,
+                RequestState::Declined {
+                    reason: "no".into(),
+                },
+            ),
+            numbered(2, needs_you()),
+            numbered(1, RequestState::Duplicate { of: "WO-2".into() }),
+        ];
+        let next = |tab, after| next_to_review(&list, tab, &RequestId::numbered(after));
+        for tab in ["open", "needs-you"] {
+            assert_eq!(next(tab, 7), Some(RequestId::numbered(5)));
+            assert_eq!(next(tab, 5), Some(RequestId::numbered(2)));
+            assert_eq!(next(tab, 2), Some(RequestId::numbered(7)));
+        }
+        assert_eq!(next("duplicate", 1), None);
+        let last = [numbered(2, needs_you())];
+        assert_eq!(next_to_review(&last, "open", &RequestId::numbered(2)), None);
     }
 
     #[test]

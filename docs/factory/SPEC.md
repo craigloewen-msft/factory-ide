@@ -182,6 +182,8 @@ triage declines a request, citing the project charter, it drafts a reply but
 never posts it unasked.
 A request triage files as a duplicate on its own is unread until the user opens
 it, and counts on the Intake badge beside the ones that need him.
+When he dispatches, declines or sets aside a request on the Intake page, he stays
+on his tab and the next one down that needs him opens.
 
 ### 4.3 Lines
 
