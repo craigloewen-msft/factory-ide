@@ -304,6 +304,11 @@ pub struct Workspace {
     /// product exists to prevent, committed by the product itself.
     #[serde(default)]
     pub base: Option<String>,
+    /// The commit a fresh branch was cut at. Everything up to it is somebody
+    /// else's work, wherever `base` is moved to later. `None` for every other
+    /// mode, and for work opened before this was recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cut_at: Option<String>,
     /// How `base` compared with its upstream when a fresh branch was cut.
     /// `None` when it has no upstream, and for every other mode.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -345,7 +350,16 @@ impl UpstreamStart {
                 why.trim_end_matches('.')
             ));
         }
-        if let Some(commit) = &self.started_from {
+        let started_from = self.started_from.as_ref();
+        if let Some(commit) = started_from.filter(|_| self.ahead > 0) {
+            let short = commit.get(..7).unwrap_or(commit);
+            said.push(format!(
+                "Started from {name} at {short}, because {base} takes changes only through pull \
+                 requests. Local {base} has {} of its own, which this work does not include. \
+                 Local {base} was not moved.",
+                commits(self.ahead)
+            ));
+        } else if let Some(commit) = started_from.filter(|_| self.behind > 0) {
             let short = commit.get(..7).unwrap_or(commit);
             said.push(format!(
                 "Started from {name} at {short}, because local {base} was {behind} behind it. \
@@ -356,7 +370,7 @@ impl UpstreamStart {
                     "those commits"
                 }
             ));
-        } else if self.behind > 0 {
+        } else if self.behind > 0 && started_from.is_none() {
             said.push(format!(
                 "Started from local {base}, which was {behind} behind {name} and had {} of its own.",
                 commits(self.ahead)
@@ -375,6 +389,7 @@ impl Workspace {
             branch: None,
             id: None,
             base: None,
+            cut_at: None,
             upstream: None,
         }
     }
@@ -421,6 +436,17 @@ mod tests {
             diverged.contains("local main, which was 2 commits behind origin/main")
                 && diverged.contains("1 commit of its own"),
             "{diverged}"
+        );
+        // Work for a pull request starts upstream whatever local main holds.
+        let from_upstream = |ahead, behind| UpstreamStart {
+            started_from: Some("83fa548aaaa".into()),
+            ..start(ahead, behind)
+        };
+        assert_eq!(from_upstream(0, 0).tell("main"), None);
+        let own = from_upstream(1, 2).tell("main").unwrap();
+        assert!(
+            own.contains("1 commit of its own, which this work does not include"),
+            "{own}"
         );
         let offline = UpstreamStart {
             fetch_error: Some("fatal: no route to host.".into()),

@@ -233,8 +233,8 @@ pub enum Outcome {
     /// wandered away from by the time anyone restores.
     ///
     /// `pruned` says whether the branch was reclaimed along with the checkout.
-    /// It is only ever true when a patch was actually written, so the work is
-    /// recoverable either way -- but the user must not be told to check out a
+    /// It is only ever true when a patch was actually written, or there was no
+    /// work to write one of, so the work is recoverable either way -- but the user must not be told to check out a
     /// branch that is no longer there.
     Archived {
         branch: String,
@@ -276,9 +276,12 @@ impl Outcome {
                 branch,
                 tip,
                 pruned,
+                patch,
                 ..
             } => {
-                if *pruned {
+                if *pruned && patch.is_none() {
+                    format!("Closed at {}. It changed nothing.", short_sha(tip))
+                } else if *pruned {
                     format!("Archived at {}, kept as a patch.", short_sha(tip))
                 } else {
                     format!("Archived on {branch}, at {}.", short_sha(tip))

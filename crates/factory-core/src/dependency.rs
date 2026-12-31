@@ -197,6 +197,13 @@ pub fn standing(
                     commit: None,
                 },
                 ItemState::Shipped { commit, .. } => {
+                    // Work started now would not have it.
+                    if let Some(pr) = item.awaiting_merge() {
+                        return Standing::Waiting(format!(
+                            "{name}, waiting for you to merge pull request #{}",
+                            pr.number
+                        ));
+                    }
                     let running = match (running_since, item.finished()) {
                         (Some(since), Some(shipped)) => since > shipped,
                         _ => true,
@@ -526,6 +533,20 @@ mod tests {
 
     fn lost(s: &Standing, words: &str) -> bool {
         matches!(s, Standing::Lost(w) if w.contains(words))
+    }
+
+    #[test]
+    fn it_waits_until_the_others_pull_request_is_merged() {
+        let mut one = item(1, shipped());
+        one.opened = Some(crate::OpenedPullRequest {
+            number: 12,
+            url: String::new(),
+            base: "main".into(),
+        });
+        one.outcome = Some(crate::WatchOutcome::AwaitingMerge);
+        assert!(waits(&at("WO-1", &[one.clone()], &[]), "pull request #12"));
+        one.outcome = None;
+        assert!(matches!(at("WO-1", &[one], &[]), Standing::Met { .. }));
     }
 
     #[test]

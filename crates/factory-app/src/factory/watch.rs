@@ -11,8 +11,9 @@
 //!
 //! An escape is recorded on the item, lowers its line a level in its project
 //! (and the snapshot of that line's unfinished items with it). A window that closes clean marks
-//! the work verified. `gh` failing -- not installed, not logged in, no CI --
-//! is no signal at all, never an escape.
+//! the work verified. Work in a pull request the user has yet to merge is not
+//! watched until he has: the same pass looks for that. `gh` failing -- not
+//! installed, not logged in, no CI -- is no signal at all, never an escape.
 
 use super::engine;
 use crate::api::lock;
@@ -66,6 +67,7 @@ pub fn tick() {
         d.last = Some(Instant::now());
     }
     runtime.spawn(async {
+        check_merges().await;
         check().await;
         desk().checking = false;
     });
@@ -79,6 +81,48 @@ struct Watched {
     into: String,
     issue: Option<u64>,
     shipped_at: Option<Timestamp>,
+}
+
+/// Looks once at every pull request Ship opened that is still to be merged.
+/// Merged, its work is watched from here, and local `base` follows it. Closed
+/// without that, its work is over.
+pub async fn check_merges() {
+    let open: Vec<_> = match lock() {
+        Ok(k) => k
+            .items
+            .iter()
+            .filter_map(|i| {
+                let root = k.city(&i.project)?.checkout(&k.root);
+                Some((i.id.clone(), root, i.awaiting_merge()?.clone()))
+            })
+            .collect(),
+        Err(_) => return,
+    };
+    for (id, root, pr) in open {
+        use crate::github::PullState;
+        let changed = match crate::github::pull_state_at(&root, &pr.url).await {
+            Ok(PullState::Merged { commit, .. }) => {
+                let said = crate::worktree::catch_up_after_merge(&root, "origin", &pr.base).await;
+                let changed = engine::amend(&id, |i| {
+                    let now = Timestamp::now();
+                    let mut next = flow::merged(i, &commit, now)?;
+                    next.log(now, factory_core::TrailKind::Note, said);
+                    Some(next)
+                });
+                crate::self_update::landed(&root);
+                changed
+            }
+            Ok(PullState::Closed) => {
+                engine::amend(&id, |i| flow::closed_unmerged(i, Timestamp::now()))
+            }
+            // No answer is no news: it is asked again on the next pass.
+            Ok(PullState::Open { .. }) | Err(_) => continue,
+        };
+        match changed {
+            Ok(_) => engine::nudge(),
+            Err(e) => leptos::logging::warn!("could not record what became of {id}: {e}"),
+        }
+    }
 }
 
 /// Reads every watched item's signals once. Returns how many escaped.

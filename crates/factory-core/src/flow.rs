@@ -725,11 +725,14 @@ pub fn advance(item: &WorkItem, event: Event, at: Option<Timestamp>) -> Result<W
                 commit: commit.clone(),
                 into: into.clone(),
             });
-            next.log(
-                at,
-                TrailKind::Shipped,
-                format!("Landed on {into} at {}.", short(commit)),
-            );
+            let said = match &next.opened {
+                Some(pr) => format!(
+                    "In pull request #{}, waiting for you to merge it: {}",
+                    pr.number, pr.url
+                ),
+                None => format!("Landed on {into} at {}.", short(commit)),
+            };
+            next.log(at, TrailKind::Shipped, said);
             if let Some(advisory) = item.advisory() {
                 next.log(
                     at,
@@ -976,7 +979,9 @@ pub fn enter(item: &mut WorkItem, s: usize, at: Option<Timestamp>) {
                 },
             };
             item.finished_at = at;
-            if item.landed.is_some() {
+            if item.opened.is_some() {
+                item.outcome = Some(WatchOutcome::AwaitingMerge);
+            } else if item.landed.is_some() {
                 watch(item, at);
             }
             return;
@@ -1040,6 +1045,56 @@ pub fn enter(item: &mut WorkItem, s: usize, at: Option<Timestamp>) {
     }
 }
 
+/// Records that the pull request `item` waited on was merged, as `commit`, and
+/// starts its watch. `None` if it was not waiting for one.
+pub fn merged(item: &WorkItem, commit: &str, at: Option<Timestamp>) -> Option<WorkItem> {
+    let pr = item.awaiting_merge()?;
+    let mut next = item.clone();
+    next.landed = Some(Landed {
+        commit: commit.to_string(),
+        into: pr.base.clone(),
+    });
+    next.state = ItemState::Shipped {
+        commit: commit.to_string(),
+        into: pr.base.clone(),
+    };
+    next.log(
+        at,
+        TrailKind::Note,
+        format!(
+            "Merged: pull request #{} is on {} as {}.",
+            pr.number,
+            pr.base,
+            short(commit)
+        ),
+    );
+    watch(&mut next, at);
+    if at.is_some() {
+        next.finished_at = at;
+        next.updated_at = at;
+    }
+    Some(next)
+}
+
+/// Records that the pull request `item` waited on was closed without being
+/// merged, so its work went nowhere. `None` if it was not waiting for one.
+pub fn closed_unmerged(item: &WorkItem, at: Option<Timestamp>) -> Option<WorkItem> {
+    let pr = item.awaiting_merge()?;
+    let mut next = item.clone();
+    let reason = format!(
+        "Pull request #{} was closed without being merged.",
+        pr.number
+    );
+    next.landed = None;
+    next.outcome = None;
+    next.log(at, TrailKind::Scrapped, reason.clone());
+    next.state = ItemState::Scrapped { reason };
+    if at.is_some() {
+        next.updated_at = at;
+    }
+    Some(next)
+}
+
 /// Starts watching shipped work for escapes, for its line's window.
 fn watch(item: &mut WorkItem, at: Option<Timestamp>) {
     let window = item.line.watch_window();
@@ -1070,11 +1125,14 @@ pub fn span(ms: i64) -> String {
 }
 
 /// Records that shipped work escaped: it was reverted, its issue reopened,
-/// CI went red on it, or the user said so. `None` if it did not ship or has
-/// escaped already.
+/// CI went red on it, or the user said so. `None` if it did not ship, is not
+/// merged yet or has escaped already.
 pub fn escape(item: &WorkItem, signal: &str, at: Option<Timestamp>) -> Option<WorkItem> {
     if !matches!(item.state, ItemState::Shipped { .. })
-        || matches!(item.outcome, Some(WatchOutcome::Escaped { .. }))
+        || matches!(
+            item.outcome,
+            Some(WatchOutcome::Escaped { .. } | WatchOutcome::AwaitingMerge)
+        )
     {
         return None;
     }
@@ -2533,6 +2591,34 @@ mod tests {
             AT
         )
         .is_err());
+    }
+
+    fn in_a_pull_request() -> WorkItem {
+        let mut i = go(&to_qc(1), Event::Verdict(Verdict::Accept));
+        i.opened = Some(crate::OpenedPullRequest {
+            number: 12,
+            url: "https://github.com/o/r/pull/12".into(),
+            base: "main".into(),
+        });
+        shipped(&i)
+    }
+
+    #[test]
+    fn work_in_a_pull_request_is_watched_only_once_it_is_merged() {
+        let i = in_a_pull_request();
+        assert_eq!(i.outcome, Some(WatchOutcome::AwaitingMerge));
+        assert_eq!(i.awaiting_merge().map(|pr| pr.number), Some(12));
+        assert!(escape(&i, "reverted", AT).is_none());
+        assert!(close_watch(&i, Timestamp(i64::MAX)).is_none());
+
+        let after = merged(&i, "def5678", AT).unwrap();
+        assert!(matches!(&after.state, ItemState::Shipped { commit, .. } if commit == "def5678"));
+        assert!(matches!(after.outcome, Some(WatchOutcome::Watching { .. })));
+        assert!(merged(&after, "def5678", AT).is_none(), "only once");
+
+        let closed = closed_unmerged(&i, AT).unwrap();
+        assert!(matches!(closed.state, ItemState::Scrapped { .. }));
+        assert!(closed.landed.is_none());
     }
 
     #[test]

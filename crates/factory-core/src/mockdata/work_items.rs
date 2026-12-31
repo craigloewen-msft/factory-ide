@@ -18,9 +18,9 @@
 use crate::model::{City, Plan, Timestamp};
 use crate::stop::StopKind;
 use crate::{
-    CheckOutcome, CheckResult, External, Gate, ItemState, Landed, Pipeline, QcVerdict,
-    ReportStatus, Risk, Size, StageKind, StageReport, TrailEntry, TrailKind, Verdict, WatchOutcome,
-    WorkItem, WorkItemId,
+    CheckOutcome, CheckResult, External, Gate, ItemState, Landed, OpenedPullRequest, Pipeline,
+    QcVerdict, ReportStatus, Risk, Size, StageKind, StageReport, TrailEntry, TrailKind, Verdict,
+    WatchOutcome, WorkItem, WorkItemId,
 };
 
 const HOUR: i64 = 60 * 60 * 1000;
@@ -735,6 +735,36 @@ pub fn catalogue(cities: &[City], _plans: &[Plan]) -> Vec<WorkItem> {
         .done(),
     );
 
+    // In a pull request, because its project takes changes no other way.
+    let mut s = Story::new(
+        176,
+        c(Want::Docs),
+        Pipeline::bug_fix(),
+        "The install page still names the old package",
+        "Name the new package on the install page",
+        8.0,
+    )
+    .external("almanac", 88, false)
+    .ship("5d6e7f8091a2", WatchOutcome::AwaitingMerge);
+    let opened = OpenedPullRequest {
+        number: 91,
+        url: "https://github.com/acme/almanac/pull/91".into(),
+        base: "main".into(),
+    };
+    if let Some(entry) = s
+        .item
+        .trail
+        .iter_mut()
+        .rfind(|t| t.kind == TrailKind::Shipped)
+    {
+        entry.note = format!(
+            "In pull request #91, waiting for you to merge it: {}",
+            opened.url
+        );
+    }
+    s.item.opened = Some(opened);
+    items.push(s.done());
+
     // ---- Settled without shipping -----------------------------------------
 
     let line = Pipeline::pr_review();
@@ -920,7 +950,8 @@ mod tests {
             .iter()
             .filter_map(|i| i.outcome.as_ref().map(|o| o.key()))
             .collect();
-        assert_eq!(outcomes.len(), 3, "{outcomes:?}");
+        let every = ["awaiting-merge", "watching", "verified", "escaped"];
+        assert_eq!(outcomes, HashSet::from(every));
     }
 
     #[test]

@@ -597,6 +597,14 @@ async fn default_branch(root: &Path, workspace: &Workspace) -> Option<Against> {
             }
         }
 
+        // Nor is what was there when the work was cut, which a branch reset
+        // since no longer has. It is not part of what lands (`worktree`).
+        if let Some(cut_at) = &workspace.cut_at {
+            if is_ancestor(root, &commit, cut_at).await && is_ancestor(root, cut_at, "HEAD").await {
+                commit = cut_at.clone();
+            }
+        }
+
         // A fix is measured from a commit, and a bare forty-character sha is
         // not a name anyone reads; the pull request's number is.
         let label = match workspace.mode.fixing() {

@@ -117,7 +117,10 @@ crates/
                     that commit, then fast-forward. One ship per project,
                     through the project's merge-queue lease. An issue's fix
                     is then pushed to origin alone; if that made a copy of
-                    it, the copy is merged back into the local branch
+                    it, the copy is merged back into the local branch. Where
+                    origin takes pull requests only, it opens one instead
+                    and lands nothing locally (see "Where only a pull
+                    request will do")
       dependencies.rs  Orders waiting for other work to finish: ends each wait
                     when the rules in factory_core::dependency say so
       leases.rs     The live LeaseBook: waiting for ports (also tried on the
@@ -126,7 +129,8 @@ crates/
       lines.rs      Lines from .factory/lines/*.toml, ~/.factory/lines/,
                     then the built-ins; edits always land in the project's
                     own file (copied first), through toml_edit
-      watch.rs      Watching shipped work for escapes: a revert, its issue
+      watch.rs      Noticing that a pull request Ship opened was merged, and
+                    watching shipped work for escapes: a revert, its issue
                     reopened, red CI. gh failing is never a signal
       intake.rs     Requests: sources from ~/.factory/sources.toml polled
                     through gh, a one-shot triage call per request, and
@@ -969,6 +973,29 @@ commits would be squashed into the plan's own. Landing then fast-forwards the
 local branch over upstream's commits to the plan's one commit. If the local
 branch has meanwhile gained commits of its own, that one commit has two parents,
 the local branch and the upstream commit (`worktree::join`).
+
+Whatever its branch was cut at (`Workspace::cut_at`) is not the plan's either.
+If the local branch is reset while the plan runs, the commits it dropped are left
+out of what lands (`worktree::start_of_work`).
+
+**Where only a pull request will do.** When GitHub's rules let changes into
+`origin`'s default branch only through a pull request, a commit on the local
+branch would never be the one GitHub ends up with, and the two would diverge. So
+`ship.rs` asks for the rule (`github::requires_pull_request`) and then:
+
+- An issue's fix starts from `origin`'s default branch whatever is checked out.
+  Other orders do when that branch is checked out; on a side branch they build
+  and land there as before.
+- Ship pushes the work to a branch of its own and opens a pull request. The user
+  merges it. Until then the order is `Shipped` with the outcome `AwaitingMerge`,
+  is not watched, and orders that wait for it go on waiting.
+- `watch.rs` sees the merge, starts the watch and moves the local branch to
+  `origin`'s (`worktree::level`). A diverged one moves too when merging the two
+  would give exactly what `origin` has. One with work of its own, or uncommitted
+  edits, is left where it is, and the order says why.
+
+If GitHub cannot be asked, Ship stops rather than guess. A user who cannot push
+to the repository, and a security advisory's fix, land locally as before.
 
 **Landing over uncommitted edits.** The landing sets the user's own edits aside
 and puts them back (`git merge --autostash`). Git exits 0 even when that

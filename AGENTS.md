@@ -89,6 +89,7 @@ the factory adds):
 | auto run | `WorkItem::auto_run`, `flow::auto_approvable`, `Event::AutoApproved`, `intake::decide_on_auto_run` |
 | test coverage: full, minimal, custom | `TestCoverage`, `Pipeline::brief_for`, `Event::Covered` |
 | a check dropped because of the user's note | `StageReport::drop_repro`, `WorkItem::can_drop_repro` |
+| awaiting merge, waiting for you to merge it | `WatchOutcome::AwaitingMerge`, `WorkItem::opened`, `watch::check_merges` |
 | why this needs you | `gate::review_reasons`, `ReviewReason` |
 | an escape, the shipped ledger | `WatchOutcome::Escaped`, `factory/watch.rs`, `LedgerPage` |
 | the metrics screen | `insights::compute`, `MetricsPage` |
@@ -337,11 +338,14 @@ is invisible until a plan is halfway through a job:
   "File comments" → "Post" files the comments he ticked and edited as one
   review -- a comment, an approval or a request for changes, as he picks --
   through his `gh` (`github::post_review`).
-  It also writes when a GitHub issue's fix ships: that one commit is pushed to
-  `origin`'s default branch, never forced, or put in a pull request if that is
-  refused, and the issue is told (`ship::publish_issue_fix`). Other unpushed
-  commits stay local, so what is pushed may be a copy, which is then merged
-  back so that local main does not diverge (`worktree::join_published`).
+  It also writes when an order ships. Where GitHub takes changes to `origin`'s
+  default branch only through pull requests, the order goes in one, which the
+  user merges, and nothing lands on local main (`ship::ship_in_pull_request`).
+  Elsewhere only a GitHub issue's fix is published: that one commit is pushed to
+  the default branch, never forced, or put in a pull request if that is refused,
+  and the issue is told (`ship::publish_issue_fix`). Other unpushed commits stay
+  local, so what is pushed may be a copy, which is then merged back so that local
+  main does not diverge (`worktree::join_published`).
   A security advisory's fix is never pushed: `WorkItem::advisory` lands it
   locally only, so a private flaw is not revealed before he publishes it.
 - **Git for Windows, and Rust on Windows**, but only for a registered Windows

@@ -778,6 +778,11 @@ fn landed_already(item: &WorkItem) -> Option<Event> {
             commit: commit.clone(),
             into: into.clone(),
         }),
+        // On its way through a pull request Ship opened, not one it fixes.
+        Some(factory_core::Outcome::Pushed { commit, .. }) => Some(Event::Shipped {
+            commit: commit.clone(),
+            into: item.opened.as_ref()?.base.clone(),
+        }),
         _ => None,
     }
 }

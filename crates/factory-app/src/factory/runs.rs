@@ -76,13 +76,9 @@ async fn open(item: &WorkItem) -> Result<PlanId, String> {
             )
         }
         (None, None) => {
-            let workspace = crate::worktree::prepare(
-                &city_root,
-                &WorkspaceMode::default(),
-                &factory_core::slug_for_prompt(&item.title),
-            )
-            .await
-            .map_err(|e| format!("Could not cut a workspace for {}: {e}", item.id))?;
+            let workspace = fresh_workspace(item, &city_root)
+                .await
+                .map_err(|e| format!("Could not cut a workspace for {}: {e}", item.id))?;
             Plan::opened(
                 id.clone(),
                 item.project.clone(),
@@ -99,6 +95,33 @@ async fn open(item: &WorkItem) -> Result<PlanId, String> {
 
     super::engine::set_run(&item.id, &id)?;
     Ok(id)
+}
+
+/// A checkout for new work. Work that will go to `origin`'s default branch in a
+/// pull request starts from what is there, so that it carries nothing else. An
+/// issue's fix always goes there; other work does unless the user is on a branch
+/// of his own, which it then builds on.
+///
+/// If GitHub cannot be asked, the work starts from what is checked out. Ship
+/// asks again, and takes only this work along whatever it was cut from.
+async fn fresh_workspace(
+    item: &WorkItem,
+    city_root: &std::path::Path,
+) -> Result<factory_core::Workspace, crate::worktree::WorktreeError> {
+    let slug = factory_core::slug_for_prompt(&item.title);
+    let base = super::ship::pull_request_base(item, city_root).await;
+    if let Ok(Some(base)) = base {
+        let on = crate::worktree::checked_out(city_root).await;
+        if item.issue_number().is_some() || on.as_deref() == Some(base.as_str()) {
+            if let Ok(Some(said)) | Err(said) =
+                crate::worktree::level(city_root, "origin", &base).await
+            {
+                super::ship::note(&item.id, said);
+            }
+            return crate::worktree::prepare_from_origin(city_root, &base, &slug).await;
+        }
+    }
+    crate::worktree::prepare(city_root, &WorkspaceMode::default(), &slug).await
 }
 
 /// A checkout of pull request `number`'s own branch, for an item that fixes

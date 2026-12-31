@@ -148,6 +148,9 @@ pub struct QcVerdict {
 /// What became of shipped work once it was out (SPEC §9).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum WatchOutcome {
+    /// It is in a pull request the user has not merged yet, so there is
+    /// nothing to watch. See [`WorkItem::opened`].
+    AwaitingMerge,
     /// Shipped and inside its watch window.
     Watching { until: Option<Timestamp> },
     /// The window closed with nothing wrong.
@@ -163,6 +166,7 @@ pub enum WatchOutcome {
 impl WatchOutcome {
     pub fn label(&self) -> &'static str {
         match self {
+            WatchOutcome::AwaitingMerge => "Awaiting merge",
             WatchOutcome::Watching { .. } => "Watching",
             WatchOutcome::Verified { .. } => "Verified",
             WatchOutcome::Escaped { .. } => "Escaped",
@@ -171,6 +175,7 @@ impl WatchOutcome {
 
     pub fn key(&self) -> &'static str {
         match self {
+            WatchOutcome::AwaitingMerge => "awaiting-merge",
             WatchOutcome::Watching { .. } => "watching",
             WatchOutcome::Verified { .. } => "verified",
             WatchOutcome::Escaped { .. } => "escaped",
@@ -196,7 +201,8 @@ pub enum ItemState {
         #[serde(default)]
         kind: crate::stop::StopKind,
     },
-    /// Landed on its base branch.
+    /// Landed on its base branch, or, while its outcome is
+    /// [`WatchOutcome::AwaitingMerge`], in a pull request for it.
     Shipped { commit: String, into: String },
     /// Finished on a line that has nothing to land, such as a review.
     Done { note: String },
@@ -633,6 +639,15 @@ pub struct Landed {
     pub into: String,
 }
 
+/// The pull request Ship opened for an item's work, because its project takes
+/// changes to `base` no other way.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OpenedPullRequest {
+    pub number: u64,
+    pub url: String,
+    pub base: String,
+}
+
 /// What kind of thing happened, for the trail and `events.jsonl`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TrailKind {
@@ -736,6 +751,9 @@ pub struct WorkItem {
     /// Where Ship landed the work, once it has.
     #[serde(default)]
     pub landed: Option<Landed>,
+    /// The pull request Ship opened to carry the work, if it needed one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opened: Option<OpenedPullRequest>,
     #[serde(default)]
     pub trail: Vec<TrailEntry>,
     #[serde(default)]
@@ -892,6 +910,13 @@ impl WorkItem {
             .map(|e| e.number)
     }
 
+    /// The pull request its work is in, while the user has yet to merge it.
+    pub fn awaiting_merge(&self) -> Option<&OpenedPullRequest> {
+        self.opened
+            .as_ref()
+            .filter(|_| self.outcome == Some(WatchOutcome::AwaitingMerge))
+    }
+
     /// The GitHub issue it is about, if it is about one.
     pub fn issue_number(&self) -> Option<u64> {
         self.external
@@ -992,6 +1017,7 @@ impl WorkItem {
             checks: Vec::new(),
             doubts: Vec::new(),
             landed: None,
+            opened: None,
             trail: Vec::new(),
             cost: Cost::default(),
             spend: Vec::new(),

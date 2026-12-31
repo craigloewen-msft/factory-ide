@@ -92,6 +92,12 @@ fn ItemPage(id: Memo<String>) -> impl IntoView {
                         {format!("Fixes {}", e.label())}
                     </a>
                 })}
+                {i.opened.clone().map(|pr| view! {
+                    <span class="faint">"\u{b7}"</span>
+                    <a href=pr.url target="_blank" rel="noopener">
+                        {format!("PR #{}", pr.number)}
+                    </a>
+                })}
             }
         })
     };
@@ -337,6 +343,9 @@ fn standing(item: &WorkItem) -> (&'static str, &'static str) {
         ItemState::Stopped { .. } => ("callout red", "Stopped"),
         _ if item.is_blocked() => ("callout", "Blocked"),
         ItemState::Running | ItemState::Queued => ("callout green", "On the line"),
+        ItemState::Shipped { .. } if item.awaiting_merge().is_some() => {
+            ("callout blue", "Waiting for you to merge it")
+        }
         ItemState::Shipped { .. } | ItemState::Done { .. } => ("callout green", "Finished"),
         ItemState::Scrapped { .. } => ("callout", "Scrapped"),
     }
@@ -1032,7 +1041,8 @@ fn Traveler(item: Memo<Option<WorkItem>>) -> impl IntoView {
                                     </dd>
                                 }
                             });
-                        let landed = i.landed.clone().map(|l| {
+                        let merged = i.awaiting_merge().is_none();
+                        let landed = i.landed.clone().filter(|_| merged).map(|l| {
                             view! {
                                 <dt>"Landed"</dt>
                                 <dd class="mono">{format!("{} on {}", l.commit, l.into)}</dd>

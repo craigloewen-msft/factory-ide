@@ -1031,6 +1031,7 @@ pub(crate) mod tests {
                 branch: Some("kingdom/make-the-tests-pass".into()),
                 id: Some("abc".into()),
                 base: Some("main".into()),
+                cut_at: None,
                 upstream: None,
             },
             Isolation::Shared,

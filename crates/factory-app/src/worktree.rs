@@ -68,6 +68,27 @@ pub async fn prepare(
     mode: &WorkspaceMode,
     slug: &str,
 ) -> Result<Workspace, WorktreeError> {
+    prepare_on(city_root, mode, slug, None).await
+}
+
+/// A fresh workspace cut from `origin`'s `branch`, whatever the project has
+/// checked out and whatever local `branch` holds: for work that will go to
+/// `branch` in a pull request, which must not carry anything else there.
+pub async fn prepare_from_origin(
+    city_root: &Path,
+    branch: &str,
+    slug: &str,
+) -> Result<Workspace, WorktreeError> {
+    prepare_on(city_root, &WorkspaceMode::Fresh, slug, Some(branch)).await
+}
+
+/// [`prepare`], or for a fresh workspace [`prepare_from_origin`].
+async fn prepare_on(
+    city_root: &Path,
+    mode: &WorkspaceMode,
+    slug: &str,
+    origins: Option<&str>,
+) -> Result<Workspace, WorktreeError> {
     if let WorkspaceMode::InPlace = mode {
         // No worktree to cut, but the workspace still gets a `.kingdom/` of its
         // own -- the artifacts a browser tool leaves for the user live there
@@ -99,29 +120,33 @@ pub async fn prepare(
 
     // Recorded now, while it is unambiguously true. Asking at merge time would
     // land the work wherever the user had wandered to since.
-    let base = git(city_root, &["rev-parse", "--abbrev-ref", "HEAD"])
-        .await
-        .ok()
-        .map(|b| b.trim().to_string())
-        .filter(|b| !b.is_empty() && b != "HEAD");
+    let base = match origins {
+        Some(branch) => Some(branch.to_string()),
+        None => checked_out(city_root).await,
+    };
 
     let id = uuid::Uuid::new_v4().to_string();
     let dir: PathBuf = city_root.join(WORKTREE_DIR).join(&id);
     let dir_arg = dir.to_string_lossy().to_string();
 
     let mut upstream = None;
+    let mut cut_at = None;
     let branch = match mode {
         // A fresh worktree gets a branch of its own, so committing in it cannot
         // move a branch the user is using elsewhere.
         WorkspaceMode::Fresh => {
-            if let Some(base) = &base {
+            if let Some(branch) = origins {
+                upstream = Some(start_from_origin(city_root, branch).await?);
+            } else if let Some(base) = &base {
                 upstream = compare_with_upstream(city_root, base, FETCH_PATIENCE).await;
             }
             let from = upstream
                 .as_ref()
                 .and_then(|u| u.started_from.as_deref())
                 .unwrap_or("HEAD");
-            fresh_branch_at(city_root, slug, &id, &dir_arg, from).await?
+            let branch = fresh_branch_at(city_root, slug, &id, &dir_arg, from).await?;
+            cut_at = Some(head_of(&dir).await?);
+            branch
         }
         // An existing branch is checked out as-is. git refuses if it is already
         // checked out in another worktree, and that refusal is the right answer:
@@ -169,6 +194,7 @@ pub async fn prepare(
                 branch: Some(branch),
                 id: Some(id),
                 base: Some(base),
+                cut_at: None,
                 upstream: None,
             });
         }
@@ -182,7 +208,42 @@ pub async fn prepare(
         branch: Some(branch),
         id: Some(id),
         base,
+        cut_at,
         upstream,
+    })
+}
+
+/// The branch a repository has checked out, or `None` on a detached HEAD.
+pub async fn checked_out(repo: &Path) -> Option<String> {
+    git(repo, &["rev-parse", "--abbrev-ref", "HEAD"])
+        .await
+        .ok()
+        .map(|b| b.trim().to_string())
+        .filter(|b| !b.is_empty() && b != "HEAD")
+}
+
+/// Fetches `origin`'s `branch` and says how local `branch` compares, for work
+/// that starts from origin's either way.
+async fn start_from_origin(city_root: &Path, branch: &str) -> Result<UpstreamStart, WorktreeError> {
+    let fetch_error = fetch_quietly(city_root, "origin", branch, FETCH_PATIENCE)
+        .await
+        .err();
+    let tracking = format!("refs/remotes/origin/{branch}");
+    // A commit rather than the ref, as in `compare_with_upstream`.
+    let tip = git(city_root, &["rev-parse", "--verify", &tracking]).await?;
+    let tip = tip.trim().to_string();
+    let range = format!("refs/heads/{branch}...{tip}");
+    // Fails when there is no local branch, which then has nothing to say.
+    let counts = git(city_root, &["rev-list", "--left-right", "--count", &range])
+        .await
+        .unwrap_or_default();
+    let mut counts = counts.split_whitespace().map(|n| n.parse().unwrap_or(0));
+    Ok(UpstreamStart {
+        name: format!("origin/{branch}"),
+        started_from: Some(tip),
+        ahead: counts.next().unwrap_or(0),
+        behind: counts.next().unwrap_or(0),
+        fetch_error,
     })
 }
 
@@ -760,10 +821,10 @@ pub async fn ready_to_land(
     let squashed = match absorbed_upstream(worktree, workspace, base, "HEAD").await {
         // `base` is only behind, so it moves forward over upstream's commits.
         Some(upstream) if is_ancestor(worktree, base, &upstream).await => {
-            squash_onto(worktree, &upstream, message).await?
+            squash_onto(worktree, &upstream, workspace.cut_at.as_deref(), message).await?
         }
         Some(upstream) => join(worktree, base, &upstream, message).await?,
-        None => squash_onto(worktree, base, message).await?,
+        None => squash_onto(worktree, base, workspace.cut_at.as_deref(), message).await?,
     };
     match squashed {
         Squash::Diverged(why) => Ok(Ready::Diverged(why)),
@@ -1044,7 +1105,51 @@ enum Squash {
     Diverged(String),
 }
 
+/// Where a plan's own work begins in its worktree: the last commit in its
+/// history that is somebody else's.
+///
+/// Usually that is the last commit it shares with `upstream`. But `upstream`
+/// may have been reset since the work was `cut_at` a commit it no longer has,
+/// and that commit is not the plan's work either (WO-541).
+async fn start_of_work(
+    worktree: &Path,
+    upstream: &str,
+    cut_at: Option<&str>,
+) -> Result<String, WorktreeError> {
+    let shared = git(worktree, &["merge-base", "HEAD", upstream]).await?;
+    let shared = shared.trim().to_string();
+    // An agent that rebased its branch left the commit behind.
+    let Some(cut_at) = cut_at else {
+        return Ok(shared);
+    };
+    if !is_ancestor(worktree, cut_at, "HEAD").await || is_ancestor(worktree, cut_at, &shared).await
+    {
+        return Ok(shared);
+    }
+    if is_ancestor(worktree, &shared, cut_at).await {
+        return Ok(cut_at.to_string());
+    }
+    // The work was brought up to date with the new `upstream` by a merge, so it
+    // holds both. Neither is its own, and nor is what joining them makes.
+    let Ok(tree) = git(worktree, &["merge-tree", "--write-tree", cut_at, &shared]).await else {
+        return Ok(shared);
+    };
+    let args = [
+        "commit-tree",
+        tree.trim(),
+        "-p",
+        cut_at,
+        "-p",
+        &shared,
+        "-m",
+        "Start",
+    ];
+    Ok(git(worktree, &args).await?.trim().to_string())
+}
+
 /// Makes a plan's work one commit, titled `message`, on top of `upstream`.
+/// `cut_at` is the commit the work was cut from, where that is known: nothing
+/// up to it is taken along (see [`start_of_work`]).
 ///
 /// Done entirely inside the plan's own worktree, which is the point: the
 /// user's checkout is never the one left mid-rebase. `upstream` is anything
@@ -1065,14 +1170,12 @@ enum Squash {
 async fn squash_onto(
     worktree: &Path,
     upstream: &str,
+    cut_at: Option<&str>,
     message: &str,
 ) -> Result<Squash, WorktreeError> {
     commit_pending(worktree, message).await?;
 
-    let fork = git(worktree, &["merge-base", "HEAD", upstream])
-        .await?
-        .trim()
-        .to_string();
+    let fork = start_of_work(worktree, upstream, cut_at).await?;
     let ahead = git(worktree, &["rev-list", "--count", &format!("{fork}..HEAD")])
         .await?
         .trim()
@@ -1088,11 +1191,13 @@ async fn squash_onto(
         }
     }
 
-    if is_ancestor(worktree, upstream, "HEAD").await {
+    let tip = git(worktree, &["rev-parse", upstream]).await?;
+    if tip.trim() == fork {
         return Ok(Squash::Ready { rebased: false });
     }
 
-    if let Err(e) = git(worktree, &["rebase", "--quiet", upstream]).await {
+    let args = ["rebase", "--quiet", "--onto", upstream, &fork];
+    if let Err(e) = git(worktree, &args).await {
         return conflicted(worktree, "rebase", e).await;
     }
     Ok(Squash::Ready { rebased: true })
@@ -1197,7 +1302,7 @@ async fn onto_pull_request(
     )
     .await?;
     if merges.trim().parse::<u64>().unwrap_or(0) == 0 {
-        return squash_onto(worktree, upstream, message).await;
+        return squash_onto(worktree, upstream, None, message).await;
     }
     if is_ancestor(worktree, upstream, "HEAD").await {
         return Ok(Squash::Ready { rebased: false });
@@ -1508,16 +1613,192 @@ pub async fn publish_commit(
     }
 }
 
-/// `origin`'s default branch, as the remote itself says.
-async fn default_branch(city_root: &Path) -> Result<String, String> {
-    let out = git(city_root, &["ls-remote", "--symref", "origin", "HEAD"])
+/// Runs `git ls-remote`, never prompting, within [`FETCH_PATIENCE`].
+async fn ask_origin(city_root: &Path, args: &[&str]) -> Result<String, String> {
+    let args = [&["ls-remote"], args].concat();
+    let out = crate::disk::git_with(city_root, &args, &NEVER_ASK, Some(FETCH_PATIENCE))
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| format!("git could not ask origin: {e}"))?;
+    if out.success {
+        Ok(String::from_utf8_lossy(&out.stdout).to_string())
+    } else {
+        Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
+    }
+}
+
+/// `origin`'s default branch, as the remote itself says.
+pub async fn default_branch(city_root: &Path) -> Result<String, String> {
+    let out = ask_origin(city_root, &["--symref", "origin", "HEAD"]).await?;
     out.lines()
         .find_map(|l| l.strip_prefix("ref: refs/heads/"))
         .and_then(|l| l.split_whitespace().next())
         .map(str::to_string)
         .ok_or_else(|| "origin has no default branch".to_string())
+}
+
+/// Makes a plan's work one commit on `origin`'s latest `base`, for a pull
+/// request from `branch`. The project's checkout and local `base` have no part
+/// in it, so what the project has checked out does not matter.
+pub async fn ready_for_pull_request(
+    city_root: &Path,
+    workspace: &Workspace,
+    base: &str,
+    branch: &str,
+    message: &str,
+) -> Result<Ready, WorktreeError> {
+    let worktree = checked_worktree(workspace).await?;
+    free_index(worktree).await?;
+    if let Err(why) = fetch_quietly(city_root, "origin", base, FETCH_PATIENCE).await {
+        return Ok(Ready::Refused(format!(
+            "origin/{base} could not be fetched, so no pull request was opened: {why}"
+        )));
+    }
+    // An earlier try that was cut off may have pushed the branch. Anything on it
+    // that did not come from here is somebody's, and is not to be undone.
+    let ours = pushed_ref(workspace);
+    match pushed_tip(city_root, branch).await {
+        Ok(Some(tip))
+            if !is_ancestor(worktree, &tip, "HEAD").await
+                && !is_ancestor(worktree, &tip, &ours).await =>
+        {
+            return Ok(Ready::Refused(format!(
+                "Somebody has pushed to {branch} on GitHub since this work was first pushed \
+                 there, so nothing more was. Bring those commits into {}, then ship again.",
+                workspace.path
+            )))
+        }
+        Ok(_) => {}
+        Err(why) => return Ok(Ready::Refused(why)),
+    }
+
+    // Work opened before `cut_at` was recorded was cut from local `base`.
+    let mut cut_at = workspace.cut_at.clone();
+    if let (None, Some(base)) = (&cut_at, &workspace.base) {
+        let shared = git(worktree, &["merge-base", "HEAD", base]).await;
+        cut_at = shared.ok().map(|c| c.trim().to_string());
+    }
+    let upstream = format!("refs/remotes/origin/{base}");
+    match squash_onto(worktree, &upstream, cut_at.as_deref(), message).await? {
+        Squash::Diverged(why) => Ok(Ready::Diverged(why)),
+        Squash::Ready { rebased } => Ok(Ready::Land {
+            rebased,
+            commit: head_of(worktree).await?,
+        }),
+    }
+}
+
+/// Names the last commit pushed for a plan's pull request, so that a later try
+/// knows its own push from somebody else's.
+fn pushed_ref(workspace: &Workspace) -> String {
+    let id = workspace.id.as_deref().unwrap_or("work");
+    format!("refs/kingdom/pushed/{id}")
+}
+
+/// The commit pushed for a plan's pull request, if it is all of its work: `None`
+/// when nothing was pushed, or the worktree has changed since.
+pub async fn pushed_whole(workspace: &Workspace) -> Result<Option<String>, WorktreeError> {
+    let worktree = checked_worktree(workspace).await?;
+    let ours = pushed_ref(workspace);
+    let Ok(pushed) = git(worktree, &["rev-parse", "--verify", "--quiet", &ours]).await else {
+        return Ok(None);
+    };
+    let dirty = git(worktree, &["status", "--porcelain"]).await?;
+    let same = git(worktree, &["diff", "--quiet", &ours, "HEAD"]).await;
+    let whole = dirty.trim().is_empty() && same.is_ok();
+    Ok(whole.then(|| pushed.trim().to_string()))
+}
+
+/// Where `branch` is on `origin`, fetched so that it can be compared, if it is
+/// there at all.
+async fn pushed_tip(city_root: &Path, branch: &str) -> Result<Option<String>, String> {
+    let name = format!("refs/heads/{branch}");
+    let said = ask_origin(city_root, &["origin", &name]).await?;
+    let Some(tip) = said.split_whitespace().next().map(str::to_string) else {
+        return Ok(None);
+    };
+    fetch_quietly(city_root, "origin", &name, FETCH_PATIENCE).await?;
+    Ok(Some(tip))
+}
+
+/// Pushes `commit`, from [`ready_for_pull_request`], to `branch` on `origin`,
+/// and returns the commit that is there afterwards. Never forced: on a branch
+/// an earlier try pushed, the work goes on top of what that one left.
+pub async fn push_for_pull_request(
+    city_root: &Path,
+    workspace: &Workspace,
+    base: &str,
+    branch: &str,
+    commit: &str,
+) -> Result<String, String> {
+    let e = |e: WorktreeError| e.to_string();
+    let worktree = Path::new(&workspace.path);
+    let mut commit = commit.to_string();
+    if let Some(tip) = pushed_tip(city_root, branch).await? {
+        let base = format!("refs/remotes/origin/{base}");
+        let current = is_ancestor(worktree, &base, &tip).await;
+        let same = git(worktree, &["diff", "--quiet", &tip, &commit]).await;
+        if current && same.is_ok() {
+            return Ok(tip);
+        }
+        if !is_ancestor(worktree, &tip, &commit).await {
+            let tree = format!("{commit}^{{tree}}");
+            let message = git(worktree, &["log", "-1", "--format=%B", &commit])
+                .await
+                .map_err(e)?;
+            let mut args = vec!["commit-tree", &tree, "-p", &tip];
+            if !current {
+                args.extend(["-p", &base]);
+            }
+            args.extend(["-m", message.trim()]);
+            commit = git(worktree, &args).await.map_err(e)?.trim().to_string();
+        }
+    }
+    // Before the push: one cut off after it must still be known as ours.
+    git(worktree, &["update-ref", &pushed_ref(workspace), &commit])
+        .await
+        .map_err(e)?;
+    push(worktree, "origin", &format!("{commit}:refs/heads/{branch}")).await?;
+    Ok(commit)
+}
+
+/// Whether `origin`'s `base` has `commit` already, as last fetched.
+pub async fn is_on_origin(city_root: &Path, base: &str, commit: &str) -> bool {
+    is_ancestor(city_root, commit, &format!("refs/remotes/origin/{base}")).await
+}
+
+/// Reclaims the worktree and scratch branch of work that is safely on GitHub.
+/// `Some` is what could not be cleaned up, which does not undo that.
+pub async fn close_published(city_root: &Path, workspace: &Workspace) -> Option<String> {
+    keep_dependencies(city_root, workspace).await;
+    let _ = git(city_root, &["update-ref", "-d", &pushed_ref(workspace)]).await;
+    let cleanup = async {
+        reclaim_plan_target(city_root, workspace).await?;
+        remove_worktree(city_root, &workspace.path).await?;
+        match workspace.branch.as_deref() {
+            // `-D`: it was never merged into anything local.
+            Some(branch) if branch.starts_with(BRANCH_PREFIX) => {
+                git(city_root, &["branch", "-D", branch]).await.map(|_| ())
+            }
+            _ => Ok(()),
+        }
+    }
+    .await;
+    cleanup.err().map(|e| {
+        format!(
+            "The work is on GitHub. Cleanup is incomplete for {}: {e}",
+            workspace.path
+        )
+    })
+}
+
+/// `origin`'s default branch as last heard, or else the branch checked out: for
+/// when origin itself does not answer.
+pub async fn last_known_default(city_root: &Path) -> Option<String> {
+    let args = ["symbolic-ref", "--short", "refs/remotes/origin/HEAD"];
+    match git(city_root, &args).await {
+        Ok(name) => name.trim().strip_prefix("origin/").map(str::to_string),
+        Err(_) => checked_out(city_root).await,
+    }
 }
 
 /// Joins a fix [`publish_commit`] pushed as a copy back into the project's own
@@ -1795,6 +2076,20 @@ pub async fn archive(
         }
     }
 
+    // `base` may have been reset since, and then lacks commits that were there
+    // before the work was.
+    let mut before = None;
+    if let Some(cut_at) = workspace.cut_at.as_deref() {
+        if is_ancestor(city_root, cut_at, branch).await
+            && !is_ancestor(city_root, cut_at, base).await
+        {
+            before = Some(format!("^{cut_at}"));
+            if upstream.is_none() {
+                base_commit = cut_at.to_string();
+            }
+        }
+    }
+
     // `format-patch` rather than `diff`: it keeps each commit's message and
     // author and replays with `git am`. That is the difference between
     // recovering a change and recovering the work. `--binary` because without
@@ -1803,6 +2098,13 @@ pub async fn archive(
     let mut args = vec!["format-patch", "--binary", "--stdout", &range];
     let not_ours = upstream.map(|u| format!("^{u}"));
     args.extend(not_ours.as_deref());
+    args.extend(before.as_deref());
+    // Counted, because a patch leaves merges out: one that holds nothing else
+    // is empty, and the branch is then the only record of it.
+    let mut count = vec!["rev-list", "--count", &range];
+    count.extend(not_ours.as_deref());
+    count.extend(before.as_deref());
+    let no_work = git(city_root, &count).await.is_ok_and(|n| n.trim() == "0");
     let patch = match git(city_root, &args).await {
         Ok(body) if !body.trim().is_empty() => {
             let written = patch_path
@@ -1812,8 +2114,8 @@ pub async fn archive(
             written.then(|| patch_path.to_string_lossy().to_string())
         }
         // A plan that changed nothing has no patch, and that is not a failure.
-        // Nor is an unwritable path -- but in both cases the branch is then the
-        // only record there is, and must be left alone.
+        // Nor is an unwritable path -- but the branch is then the only record
+        // there is, and must be left alone.
         _ => None,
     };
 
@@ -1841,9 +2143,10 @@ pub async fn archive(
     };
 
     // Two conditions, both load-bearing. Without a patch the branch is the only
-    // copy of the work. And a branch Kingdom did not create is the user's own:
+    // copy of the work, unless there was no work. And a branch Kingdom did not create is the user's own:
     // deleting that would be destroying his work, not tidying up after ours.
-    let pruned = if warning.is_none() && patch.is_some() && branch.starts_with(BRANCH_PREFIX) {
+    let recorded = patch.is_some() || no_work;
+    let pruned = if warning.is_none() && recorded && branch.starts_with(BRANCH_PREFIX) {
         // `-D`, because the branch was never merged -- that is the whole point.
         // A failure here is untidiness, not lost work, so it does not fail the
         // archive; the branch simply stays, and the outcome says so.
@@ -2114,46 +2417,112 @@ fn exclude_worktree_dir(city_root: &Path) {
     );
 }
 
-/// Runs one git command in a repository, returning its stdout.
-/// After GitHub merged a pull request into `base`: fetches `remote`, and
-/// fast-forwards the project's own `base` when it is the branch checked out,
-/// has no local changes and can move forward without a merge. Anything else
-/// is left exactly as it was, and said. Returns what was done, for the record.
+/// After GitHub merged a pull request into `base`: [`level`], as a sentence for
+/// the record.
 pub async fn catch_up_after_merge(city_root: &Path, remote: &str, base: &str) -> String {
-    if let Err(e) = git(city_root, &["fetch", "--no-tags", remote, base]).await {
-        return format!("Could not fetch {remote}/{base} afterwards: {e}");
-    }
-    let upstream = format!("{remote}/{base}");
-    let on = git(city_root, &["rev-parse", "--abbrev-ref", "HEAD"])
-        .await
-        .map(|b| b.trim().to_string())
-        .unwrap_or_default();
-    if on != base {
-        return format!(
-            "Fetched {upstream}; {base} is not checked out here, so it was left alone."
-        );
-    }
-    let dirty = git(
-        city_root,
-        &["status", "--porcelain", "--untracked-files=no"],
-    )
-    .await
-    .map(|s| !s.trim().is_empty())
-    .unwrap_or(true);
-    if dirty {
-        return format!("Fetched {upstream}; {base} has local changes, so it was not moved.");
-    }
-    if !is_ancestor(city_root, "HEAD", &upstream).await {
-        return format!(
-            "Fetched {upstream}; {base} has commits of its own, so it was not fast-forwarded."
-        );
-    }
-    match git(city_root, &["merge", "--ff-only", &upstream]).await {
-        Ok(_) => format!("Fast-forwarded {base} to {upstream}."),
-        Err(e) => format!("Fetched {upstream}; fast-forwarding {base} failed: {e}"),
+    match level(city_root, remote, base).await {
+        Ok(None) => format!("{base} is up to date with {remote}/{base}."),
+        Ok(Some(said)) | Err(said) => said,
     }
 }
 
+/// Moves local `base` to where `remote` has it, when nothing would be lost by
+/// it. Says what it did, or `None` when there was nothing to do. `Err` is why
+/// `base` was left exactly where it was.
+///
+/// A pull request that was squashed or rebased on GitHub is a commit local
+/// `base` never had, so `base` can have diverged and still hold nothing of its
+/// own. That is so when merging the two would give what `remote` already has.
+pub async fn level(city_root: &Path, remote: &str, base: &str) -> Result<Option<String>, String> {
+    let theirs = format!("{remote}/{base}");
+    let left = |why: String| format!("Local {base} was left where it is: {why}");
+    // Orders start side by side, and git does not wait its turn for the index.
+    static TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _turn = TURN.lock().await;
+    fetch_quietly(city_root, remote, base, FETCH_PATIENCE)
+        .await
+        .map_err(|e| left(format!("{theirs} could not be fetched. {e}")))?;
+    let local = format!("refs/heads/{base}");
+    let Ok(at) = git(city_root, &["rev-parse", "--verify", "--quiet", &local]).await else {
+        return Ok(None);
+    };
+    let at = at.trim();
+    let tip = git(
+        city_root,
+        &["rev-parse", "--verify", &format!("refs/remotes/{theirs}")],
+    )
+    .await
+    .map_err(|e| left(e.to_string()))?;
+    let tip = tip.trim();
+    if is_ancestor(city_root, tip, at).await {
+        return Ok(None);
+    }
+
+    let behind = is_ancestor(city_root, at, tip).await;
+    if !behind {
+        let args = ["for-each-ref", "--format=%(upstream)", &local];
+        let tracks = git(city_root, &args).await.unwrap_or_default();
+        if !tracks.trim().is_empty() && tracks.trim() != format!("refs/remotes/{theirs}") {
+            return Err(left(format!("it follows {}, not {theirs}.", tracks.trim())));
+        }
+        let merged = git(city_root, &["merge-tree", "--write-tree", tip, at]).await;
+        let has = git(city_root, &["rev-parse", &format!("{tip}^{{tree}}")]).await;
+        let adds_nothing = matches!((&merged, &has), (Ok(m), Ok(h)) if m.trim() == h.trim());
+        if !adds_nothing {
+            let range = format!("{tip}...{at}");
+            let args = [
+                "log",
+                "--right-only",
+                "--cherry-pick",
+                "--no-merges",
+                "--format=%h %s",
+                &range,
+            ];
+            let own = git(city_root, &args).await.unwrap_or_default();
+            let named: Vec<&str> = own.lines().take(3).collect();
+            let more = own.lines().count().saturating_sub(named.len());
+            let more = if more > 0 {
+                format!(" and {more} more")
+            } else {
+                String::new()
+            };
+            return Err(left(format!(
+                "it has work that {theirs} does not: {}{more}.",
+                named.join("; ")
+            )));
+        }
+    }
+
+    if checked_out(city_root).await.as_deref() == Some(base) {
+        let edits = git(
+            city_root,
+            &["status", "--porcelain", "--untracked-files=no"],
+        )
+        .await
+        .map_err(|e| left(e.to_string()))?;
+        if !edits.trim().is_empty() {
+            return Err(left("you have uncommitted changes there.".into()));
+        }
+        // Refuses, and changes nothing, if an untracked file is in the way.
+        git(city_root, &["reset", "--quiet", "--keep", tip]).await
+    } else {
+        // Refuses if another worktree has it, or a rebase is under way on it.
+        git(city_root, &["branch", "--force", base, tip]).await
+    }
+    .map_err(|e| left(e.to_string()))?;
+
+    let was = at.get(..7).unwrap_or(at);
+    Ok(Some(if behind {
+        format!("Moved local {base} forward to {theirs}.")
+    } else {
+        format!(
+            "Moved local {base} to {theirs}. It had diverged, but held nothing {theirs} lacks. \
+             It was at {was}."
+        )
+    }))
+}
+
+/// Runs one git command in a repository, returning its stdout.
 async fn git(cwd: &Path, args: &[&str]) -> Result<String, WorktreeError> {
     let _turn = match args.first() {
         Some(&"fetch") => Some(fetch_turn(cwd).lock_owned().await),
@@ -3842,6 +4211,197 @@ mod tests {
             .await
             .unwrap();
         assert!(!root.join("extra.txt").exists());
+    }
+
+    /// WO-541: the user reset `main` to GitHub's while an order ran. The order
+    /// then landed the commits he had just dropped as if they were its own.
+    #[tokio::test]
+    async fn work_lands_only_its_own_changes_after_its_base_is_reset() {
+        let dir = repo().await;
+        let root = dir.path();
+        let first = head_of(root).await.unwrap();
+        save(root, "other-order.md", "somebody else's work").await;
+        let ws = prepare(root, &WorkspaceMode::Fresh, "mine").await.unwrap();
+        save(Path::new(&ws.path), "mine.md", "this order's work").await;
+        git(root, &["reset", "--hard", &first]).await.unwrap();
+
+        let commit = landed(merge(root, &ws, "Mine").await.unwrap());
+
+        assert_eq!(files_in(root, &commit).await, ["mine.md"]);
+    }
+
+    /// The same, when the agent has merged the reset `main` in meanwhile.
+    #[tokio::test]
+    async fn work_that_merged_its_reset_base_lands_only_its_own_changes() {
+        let dir = repo().await;
+        let root = dir.path();
+        let first = head_of(root).await.unwrap();
+        save(root, "other-order.md", "somebody else's work").await;
+        let ws = prepare(root, &WorkspaceMode::Fresh, "mine").await.unwrap();
+        let tree = Path::new(&ws.path);
+        save(tree, "mine.md", "this order's work").await;
+        git(root, &["reset", "--hard", &first]).await.unwrap();
+        save(root, "new.md", "what main has now").await;
+        git(tree, &["merge", "--no-edit", "main"]).await.unwrap();
+
+        let commit = landed(merge(root, &ws, "Mine").await.unwrap());
+
+        assert_eq!(files_in(root, &commit).await, ["mine.md"]);
+        assert!(root.join("new.md").exists());
+    }
+
+    /// A project cloned from `origin`, whose `main` then moves on by a commit
+    /// that holds `theirs`, as a squash merge does.
+    async fn behind_origin(theirs: &[(&str, &str)]) -> (tempfile::TempDir, PathBuf) {
+        let dir = repo().await;
+        let origin = dir.path().to_path_buf();
+        let root = origin.join("clone");
+        git(&origin, &["clone", "-q", ".", "clone"]).await.unwrap();
+        for (key, value) in [("user.email", "k@t"), ("user.name", "King")] {
+            git(&root, &["config", key, value]).await.unwrap();
+        }
+        let on = checked_out(&origin).await.unwrap();
+        git(&root, &["branch", "-M", &on]).await.unwrap();
+        for (name, text) in theirs {
+            std::fs::write(origin.join(name), text).unwrap();
+            git(&origin, &["add", name]).await.unwrap();
+        }
+        git(&origin, &["commit", "-qm", "Squashed (#12)"])
+            .await
+            .unwrap();
+        (dir, root)
+    }
+
+    async fn same(root: &Path, a: &str, b: &str) -> bool {
+        git(root, &["rev-parse", a]).await.unwrap() == git(root, &["rev-parse", b]).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_diverged_base_that_holds_nothing_new_is_levelled() {
+        let (_dir, root) = behind_origin(&[("a.md", "a"), ("b.md", "b")]).await;
+        let base = checked_out(&root).await.unwrap();
+        // The same work, as two commits GitHub never had.
+        save(&root, "a.md", "a").await;
+        save(&root, "b.md", "b").await;
+
+        let said = level(&root, "origin", &base).await.unwrap().unwrap();
+
+        assert!(said.contains("had diverged"), "{said}");
+        assert!(same(&root, "HEAD", &format!("origin/{base}")).await);
+        assert_eq!(level(&root, "origin", &base).await, Ok(None));
+    }
+
+    #[tokio::test]
+    async fn a_base_with_the_users_own_work_is_left_alone() {
+        let (_dir, root) = behind_origin(&[("a.md", "a")]).await;
+        let base = checked_out(&root).await.unwrap();
+        save(&root, "a.md", "a").await;
+        let own = save(&root, "own.md", "not pushed").await;
+
+        let why = level(&root, "origin", &base).await.unwrap_err();
+
+        assert!(why.contains("own.md"), "names the commit: {why}");
+        assert_eq!(head_of(&root).await.unwrap(), own);
+    }
+
+    #[tokio::test]
+    async fn a_base_under_uncommitted_edits_is_left_alone() {
+        let (_dir, root) = behind_origin(&[("a.md", "a")]).await;
+        let base = checked_out(&root).await.unwrap();
+        save(&root, "mine.md", "one").await;
+        git(&root, &["reset", "-q", "--soft", "HEAD^"])
+            .await
+            .unwrap();
+        let at = head_of(&root).await.unwrap();
+
+        let why = level(&root, "origin", &base).await.unwrap_err();
+        assert!(why.contains("uncommitted"), "{why}");
+        assert_eq!(head_of(&root).await.unwrap(), at);
+
+        // An untracked file GitHub's version would replace stops it too.
+        git(&root, &["reset", "-q"]).await.unwrap();
+        std::fs::write(root.join("a.md"), "my notes").unwrap();
+        assert!(level(&root, "origin", &base).await.is_err());
+        assert_eq!(head_of(&root).await.unwrap(), at);
+        assert_eq!(
+            std::fs::read_to_string(root.join("a.md")).unwrap(),
+            "my notes"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_base_that_is_not_checked_out_is_levelled_too() {
+        let (_dir, root) = behind_origin(&[("a.md", "a")]).await;
+        let base = checked_out(&root).await.unwrap();
+        git(&root, &["checkout", "-qb", "side"]).await.unwrap();
+
+        level(&root, "origin", &base).await.unwrap().unwrap();
+
+        assert!(same(&root, &base, &format!("origin/{base}")).await);
+        assert_eq!(checked_out(&root).await.as_deref(), Some("side"));
+    }
+
+    /// A reviewer's commit on the pull request's branch is not pushed over.
+    #[tokio::test]
+    async fn a_pull_request_branch_somebody_pushed_to_is_left_alone() {
+        let (_dir, root) = behind_origin(&[("a.md", "a")]).await;
+        let base = checked_out(&root).await.unwrap();
+        let ws = prepare_from_origin(&root, &base, "mine").await.unwrap();
+        let tree = PathBuf::from(&ws.path);
+        save(&tree, "mine.md", "work").await;
+        let ready = async || {
+            ready_for_pull_request(&root, &ws, &base, "topic", "Mine")
+                .await
+                .unwrap()
+        };
+        let Ready::Land { commit, .. } = ready().await else {
+            panic!("it is ready");
+        };
+        let pushed = push_for_pull_request(&root, &ws, &base, "topic", &commit).await;
+        assert_eq!(pushed.as_ref(), Ok(&commit));
+        assert_eq!(pushed_whole(&ws).await.unwrap(), Some(commit));
+
+        // More work goes on top of what is there.
+        save(&tree, "more.md", "more").await;
+        assert_eq!(pushed_whole(&ws).await.unwrap(), None);
+        let Ready::Land { commit, .. } = ready().await else {
+            panic!("it is ready again");
+        };
+        push_for_pull_request(&root, &ws, &base, "topic", &commit)
+            .await
+            .unwrap();
+
+        git(&root, &["fetch", "-q", "origin"]).await.unwrap();
+        git(&root, &["checkout", "-qb", "topic", "origin/topic"])
+            .await
+            .unwrap();
+        save(&root, "theirs.md", "a reviewer's").await;
+        git(&root, &["push", "-q", "origin", "topic"])
+            .await
+            .unwrap();
+        assert!(matches!(ready().await, Ready::Refused(why) if why.contains("topic")));
+    }
+
+    /// WO-552: a closed order that changed nothing left its branch behind, and
+    /// one project had collected 76 of them.
+    #[tokio::test]
+    async fn archiving_work_that_changed_nothing_leaves_no_branch() {
+        let dir = repo().await;
+        let root = dir.path();
+        let ws = prepare(root, &WorkspaceMode::Fresh, "only-looked")
+            .await
+            .unwrap();
+        let branch = ws.branch.clone().unwrap();
+        let patch = root.join("archive").join("plan-1.patch");
+
+        archive(root, &ws, &patch, "Only looked").await.unwrap();
+
+        // Not `branches`, which leaves out the ones cut for worktrees.
+        let left = git(root, &["branch", "--list", &branch]).await.unwrap();
+        assert!(
+            left.trim().is_empty(),
+            "{branch} has no work on it, and was left behind"
+        );
     }
 
     /// Archiving's whole promise: the checkout goes, the work does not.

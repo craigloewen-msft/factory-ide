@@ -35,6 +35,11 @@ use std::time::Duration;
 /// prints the JSON `gh` would.
 pub const GH_VAR: &str = "GH";
 
+/// What is said when there is no `gh` to run.
+const GH_MISSING: &str = "The GitHub CLI (`gh`) is not installed, and Kingdom reads pull \
+                          requests through it. Install it from https://cli.github.com and run \
+                          `gh auth login`.";
+
 /// How long one `gh` call may take before the user is told it did not answer.
 ///
 /// Generous, because the first call after a while can be slow on a cold token
@@ -687,6 +692,171 @@ pub async fn pull_state(city_root: &Path, number: u64) -> Result<PullState, Stri
     parse_pull_state(&json)
 }
 
+/// [`pull_state`], for a pull request known by its address.
+pub async fn pull_state_at(city_root: &Path, url: &str) -> Result<PullState, String> {
+    let fields = "state,mergeCommit,baseRefName";
+    parse_pull_state(&gh(city_root, &["pr", "view", url, "--json", fields]).await?)
+}
+
+/// The GitHub repository `origin` is, as `owner/name`, where its address says.
+/// Asking `gh` can name another one: for a fork it answers with the parent.
+async fn origin_repository(city_root: &Path) -> Result<String, String> {
+    match origin_url(city_root).await.as_deref().and_then(on_github) {
+        Some(name) => Ok(name),
+        None => repository(city_root).await,
+    }
+}
+
+async fn origin_url(city_root: &Path) -> Option<String> {
+    let out = crate::disk::git(city_root, &["remote", "get-url", "origin"]).await;
+    let out = out.ok().filter(|o| o.success)?;
+    Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+/// `owner/name` out of a `github.com` address, by HTTPS or SSH.
+fn on_github(url: &str) -> Option<String> {
+    let (_, path) = url.split_once("github.com")?;
+    let path = path.strip_prefix([':', '/'])?.trim_end_matches('/');
+    let path = path.strip_suffix(".git").unwrap_or(path);
+    let (owner, name) = path.split_once('/')?;
+    (!owner.is_empty() && !name.is_empty() && !name.contains('/')).then(|| path.to_string())
+}
+
+/// Whether the project has an `origin` that `gh` can speak for. Without `gh` no
+/// pull request could be opened, so nothing about one matters.
+pub async fn is_origin(city_root: &Path) -> bool {
+    let Some(url) = origin_url(city_root).await else {
+        return false;
+    };
+    // Any other host answers for itself, and says no here.
+    match gh(city_root, &["--version"]).await {
+        Err(why) if why == GH_MISSING => false,
+        _ => url.to_lowercase().contains("github") || repository(city_root).await.is_ok(),
+    }
+}
+
+/// Whether `origin` takes changes to `branch` only through a pull request, and
+/// the user can push the branch one needs. `Err` when GitHub could not say.
+pub async fn requires_pull_request(city_root: &Path, branch: &str) -> Result<bool, String> {
+    read_branch_rules(city_root, branch).await.map_err(|why| {
+        format!(
+            "GitHub could not say whether {branch} takes changes only through pull requests. {why}"
+        )
+    })
+}
+
+async fn read_branch_rules(city_root: &Path, branch: &str) -> Result<bool, String> {
+    let repository = origin_repository(city_root).await?;
+    let path = format!(
+        "repos/{repository}/rules/branches/{}",
+        branch.replace('/', "%2F")
+    );
+    let rules = match gh(city_root, &["api", &path]).await {
+        Ok(json) => json,
+        // A private repository on a free plan can have no rules at all.
+        Err(e) if e.contains("Upgrade to GitHub") => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    let (owner, name) = repository.split_once('/').unwrap_or_default();
+    let fields = [
+        format!("query={PROTECTION_QUERY}"),
+        format!("owner={owner}"),
+        format!("name={name}"),
+        format!("ref=refs/heads/{branch}"),
+    ];
+    let mut args = vec!["api", "graphql"];
+    for field in &fields {
+        args.extend(["-f", field]);
+    }
+    let protection = gh(city_root, &args).await?;
+    pull_requests_only(&rules, &protection)
+}
+
+/// What a ruleset does not say: the older branch protection, and what the user
+/// may do in the repository.
+const PROTECTION_QUERY: &str = "query($owner:String!,$name:String!,$ref:String!){\
+    repository(owner:$owner,name:$name){viewerPermission \
+    ref(qualifiedName:$ref){refUpdateRule{requiredApprovingReviewCount}}}}";
+
+/// Reads the answers [`requires_pull_request`] asked for.
+fn pull_requests_only(rules: &str, protection: &str) -> Result<bool, String> {
+    let read = |json: &str| {
+        serde_json::from_str::<Value>(json)
+            .map_err(|e| format!("gh answered with something unreadable: {e}"))
+    };
+    let (rules, protection) = (read(rules)?, read(protection)?);
+    let repository = &protection["data"]["repository"];
+    if matches!(
+        repository["viewerPermission"].as_str(),
+        Some("READ" | "TRIAGE")
+    ) {
+        return Ok(false);
+    }
+    let ruled = rules
+        .as_array()
+        .is_some_and(|all| all.iter().any(|r| r["type"] == "pull_request"));
+    let reviews = &repository["ref"]["refUpdateRule"]["requiredApprovingReviewCount"];
+    Ok(ruled || reviews.as_u64().is_some_and(|n| n > 0))
+}
+
+/// The pull request from `branch` that is open or merged, and whether it is
+/// merged. One that was closed unmerged is not coming back.
+pub async fn pull_request_from(
+    city_root: &Path,
+    branch: &str,
+) -> Result<Option<(String, bool)>, String> {
+    let repository = origin_repository(city_root).await?;
+    let json = gh(
+        city_root,
+        &[
+            "pr",
+            "list",
+            "--repo",
+            &repository,
+            "--head",
+            branch,
+            "--state",
+            "all",
+            "--json",
+            "url,state",
+        ],
+    )
+    .await?;
+    let rows: Value = serde_json::from_str(&json)
+        .map_err(|e| format!("gh answered with something unreadable: {e}"))?;
+    let of = |state: &str| {
+        let row = rows.as_array()?.iter().find(|r| r["state"] == state)?;
+        Some((row["url"].as_str()?.to_string(), state == "MERGED"))
+    };
+    Ok(of("OPEN").or_else(|| of("MERGED")))
+}
+
+/// Opens a pull request from `branch` into `base`, and returns its address.
+pub async fn open_pull_request(
+    city_root: &Path,
+    base: &str,
+    branch: &str,
+    title: &str,
+    body: &str,
+) -> Result<String, String> {
+    let repository = origin_repository(city_root).await?;
+    let args = [
+        "pr",
+        "create",
+        "--repo",
+        &repository,
+        "--head",
+        branch,
+        "--base",
+        base,
+        "--title",
+        title,
+        "--body",
+        body,
+    ];
+    Ok(gh(city_root, &args).await?.trim().to_string())
+}
+
 /// The tail of the failed steps' log of Actions run `run_id`.
 pub async fn failed_log(city_root: &Path, run_id: u64) -> Result<String, String> {
     let repository = repository(city_root).await?;
@@ -1327,12 +1497,7 @@ async fn gh_with(cwd: &Path, args: &[&str], input: Option<&[u8]>) -> Result<Stri
             ))
         }
         Ok(Err(e)) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Err(
-                "The GitHub CLI (`gh`) is not installed, and Kingdom reads pull \
-                        requests through it. Install it from https://cli.github.com and run \
-                        `gh auth login`."
-                    .to_string(),
-            )
+            return Err(GH_MISSING.to_string())
         }
         Ok(Err(e)) => return Err(format!("`{program}` could not be run: {e}")),
         Ok(Ok(output)) => output,
@@ -2040,5 +2205,46 @@ mod pull_state_strict {
         assert!(super::parse_pull_state("{}").is_err());
         assert!(super::parse_pull_state(r#"{"state":"DRAFTY"}"#).is_err());
         assert!(super::parse_pull_state(r#"{"state":"OPEN"}"#).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod branch_rules {
+    use super::{on_github, pull_requests_only};
+
+    fn protection(permission: &str, reviews: &str) -> String {
+        format!(
+            r#"{{"data":{{"repository":{{"viewerPermission":"{permission}",
+                "ref":{{"refUpdateRule":{reviews}}}}}}}}}"#
+        )
+    }
+
+    #[test]
+    fn a_ruleset_or_required_reviews_mean_pull_requests_only() {
+        let ruled = r#"[{"type":"deletion"},{"type":"pull_request"}]"#;
+        let reviews = |n: u32| format!(r#"{{"requiredApprovingReviewCount":{n}}}"#);
+        let read = |rules: &str, who: &str, reviews: &str| {
+            pull_requests_only(rules, &protection(who, reviews)).unwrap()
+        };
+        assert!(read(ruled, "MAINTAIN", "null"));
+        assert!(read("[]", "WRITE", &reviews(1)));
+        assert!(!read("[]", "WRITE", &reviews(0)));
+        assert!(!read("[]", "ADMIN", "null"));
+        // He could not push the branch a pull request is from.
+        assert!(!read(ruled, "READ", "null"));
+        assert!(pull_requests_only("<html>", "{}").is_err());
+    }
+
+    #[test]
+    fn origin_is_read_from_its_address() {
+        for url in [
+            "https://github.com/acme/tool.git",
+            "git@github.com:acme/tool.git",
+            "ssh://git@github.com/acme/tool",
+        ] {
+            assert_eq!(on_github(url).as_deref(), Some("acme/tool"), "{url}");
+        }
+        assert_eq!(on_github("/srv/git/tool.git"), None);
+        assert_eq!(on_github("https://git.example.com/acme/tool"), None);
     }
 }

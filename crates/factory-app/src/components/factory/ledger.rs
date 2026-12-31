@@ -122,6 +122,9 @@ fn LedgerRow(item: WorkItem) -> impl IntoView {
         .with_untracked(|k| k.city(&item.project).map(|c| c.name.clone()))
         .unwrap_or_else(|| item.project.to_string());
     let detail = match &item.state {
+        ItemState::Shipped { .. } if item.awaiting_merge().is_some() => {
+            "waiting for you to merge it".to_string()
+        }
         ItemState::Shipped { commit, into } => {
             format!("{} on {into}", commit.chars().take(8).collect::<String>())
         }
@@ -134,6 +137,7 @@ fn LedgerRow(item: WorkItem) -> impl IntoView {
     let shipped = item.clone();
     let outcome = move || outcome_of(&shipped, today.get());
     let escapable = matches!(item.state, ItemState::Shipped { .. })
+        && item.awaiting_merge().is_none()
         && !matches!(item.outcome, Some(WatchOutcome::Escaped { .. }));
     let id = item.id.to_string();
     let escaped = matches!(item.outcome, Some(WatchOutcome::Escaped { .. }));
@@ -153,6 +157,12 @@ fn LedgerRow(item: WorkItem) -> impl IntoView {
                     {item.external.clone().map(|e| view! {
                         " \u{b7} "
                         <a href=e.url.clone() target="_blank" rel="noopener">{e.label()}</a>
+                    })}
+                    {item.opened.clone().map(|pr| view! {
+                        " \u{b7} "
+                        <a href=pr.url target="_blank" rel="noopener">
+                            {format!("PR #{}", pr.number)}
+                        </a>
                     })}
                 </div>
             </td>

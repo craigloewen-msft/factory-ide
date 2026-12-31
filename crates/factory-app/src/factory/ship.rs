@@ -78,6 +78,25 @@ pub async fn ship(item: &WorkItem, cut_off: bool) -> Event {
     }
 
     let doing = |what: &str| super::engine::note_doing(&item.id, Some(what.to_string()));
+    match pull_request_base(item, &city_root).await {
+        Err(why) => return Event::ShipRefused { why },
+        // Work begun on a side branch lands there, unless it is an issue's fix.
+        Ok(Some(base))
+            if workspace.is_isolated()
+                && (item.issue_number().is_some() || workspace.base.as_ref() == Some(&base)) =>
+        {
+            let work = Work {
+                run: &run,
+                workspace: &workspace,
+                city_root: &city_root,
+                root: &root,
+                sealed,
+                cut_off,
+            };
+            return ship_in_pull_request(item, work, &base).await;
+        }
+        Ok(_) => {}
+    }
     doing("bringing the work onto the latest base");
     let message = commit_message(item);
     // Shipping runs no tests: Build's agent ran them. It brings the work onto
@@ -192,6 +211,253 @@ pub async fn ship(item: &WorkItem, cut_off: bool) -> Event {
             why: "The work did not land, and git gave no reason.".into(),
         },
         None => Event::ShipRefused { why },
+    }
+}
+
+/// The branch `item`'s work must reach by pull request: `origin`'s default
+/// branch, when that takes changes no other way. A commit on local `main` would
+/// then never be the one GitHub ends up with, and the two would diverge.
+///
+/// `None` for a security advisory, whose fix never leaves the machine. `Err`
+/// when GitHub could not be asked.
+pub(super) async fn pull_request_base(
+    item: &WorkItem,
+    city_root: &Path,
+) -> Result<Option<String>, String> {
+    if item.advisory().is_some() || !crate::github::is_origin(city_root).await {
+        return Ok(None);
+    }
+    let base = match crate::worktree::default_branch(city_root).await {
+        Ok(base) => base,
+        // GitHub may still answer for the branch last known to be the default.
+        // With no rule there, the work lands here and says it was not published.
+        Err(e) => {
+            return match crate::worktree::last_known_default(city_root).await {
+                Some(base)
+                    if crate::github::requires_pull_request(city_root, &base).await
+                        == Ok(false) =>
+                {
+                    Ok(None)
+                }
+                _ => Err(format!("origin could not be reached: {e}")),
+            }
+        }
+    };
+    let required = crate::github::requires_pull_request(city_root, &base).await?;
+    Ok(required.then_some(base))
+}
+
+/// A run's finished work, and where it is.
+struct Work<'a> {
+    run: &'a factory_core::PlanId,
+    workspace: &'a factory_core::Workspace,
+    city_root: &'a Path,
+    root: &'a Path,
+    sealed: bool,
+    cut_off: bool,
+}
+
+/// Ships work to a `base` that takes only pull requests: pushes it to a branch
+/// of its own and opens one, for the user to merge. Nothing lands on local
+/// `base`, which follows once he has (see `watch`).
+///
+/// The branch has the same name on every try, so one that was cut off is taken
+/// up where it was: its branch is pushed to again, and its pull request reused.
+async fn ship_in_pull_request(item: &WorkItem, work: Work<'_>, base: &str) -> Event {
+    use crate::worktree::{Finish, Ready};
+    let Work {
+        run,
+        workspace,
+        city_root,
+        root,
+        sealed,
+        cut_off,
+    } = work;
+    let id = &item.id;
+    let doing = |what: &str| super::engine::note_doing(id, Some(what.to_string()));
+    let refused = |why: String| Event::ShipRefused { why };
+
+    let branch = pull_request_branch(item, workspace);
+    doing("looking for its pull request on GitHub");
+    let found = match crate::github::pull_request_from(city_root, &branch).await {
+        Ok(found) => found,
+        Err(why) => return refused(why),
+    };
+    let merged = found.as_ref().is_some_and(|(_, merged)| *merged);
+
+    let mut commit;
+    if merged {
+        // The user merged what an earlier try had opened. Anything done since
+        // is not in it, and closing the workspace would lose that.
+        match crate::worktree::pushed_whole(workspace).await {
+            Ok(Some(pushed)) => commit = pushed,
+            Ok(None) => {
+                return refused(format!(
+                    "Its pull request from {branch} was merged, but the work has changed since. \
+                     The rest is in {}.",
+                    workspace.path
+                ))
+            }
+            Err(e) => return refused(format!("git failed while reading the work: {e}")),
+        }
+    } else {
+        doing("bringing the work onto the latest base");
+        super::engine::note_command_started(id, "ship: rebase onto base", "git rebase + squash");
+        let ready = {
+            let _whole = crate::self_update::unbreakable().await;
+            let message = commit_message(item);
+            crate::worktree::ready_for_pull_request(city_root, workspace, base, &branch, &message)
+                .await
+        };
+        super::engine::note_command_finished(id, Some(i32::from(ready.is_err())));
+        match ready {
+            Ok(Ready::Land {
+                rebased,
+                commit: made,
+            }) => {
+                if rebased || cut_off {
+                    if let Some(why) =
+                        check_after_rebase(id, Path::new(&workspace.path), sealed).await
+                    {
+                        return Event::ShipNeedsRework {
+                            why,
+                            results: Vec::new(),
+                        };
+                    }
+                }
+                commit = made;
+            }
+            Ok(Ready::Diverged(why)) => {
+                return Event::ShipNeedsRework {
+                    why: format!(
+                        "It no longer applies cleanly on the latest origin/{base}. Bring it up to \
+                         date and resolve the conflicts.\n\n{why}"
+                    ),
+                    results: Vec::new(),
+                }
+            }
+            Ok(Ready::Refused(why)) => return refused(why),
+            Ok(Ready::InPlace(_)) => return refused("The work has no branch of its own.".into()),
+            Err(e) => return refused(format!("git failed while preparing the work: {e}")),
+        }
+    }
+
+    // To the end: a restart must not cut this in half.
+    let _whole = crate::self_update::unbreakable().await;
+    if !super::engine::item(id).is_some_and(|i| i.state == ItemState::Running) {
+        return refused("Stopped before the work was pushed.".into());
+    }
+    crate::terminal::shutdown(run);
+    crate::namespaces::shutdown(run);
+    if sealed {
+        if let Err(e) = crate::worktree::discard_sealed_build(city_root, workspace).await {
+            return refused(format!(
+                "The sealed work's build folder could not be removed: {e}"
+            ));
+        }
+    }
+
+    let nothing_new =
+        found.is_none() && crate::worktree::is_on_origin(city_root, base, &commit).await;
+    let outcome = if nothing_new {
+        note(
+            id,
+            format!(
+                "origin/{base} already has everything in this work, so no pull request was opened."
+            ),
+        );
+        // An earlier try may have opened one that was closed since.
+        let _ = super::engine::amend(id, |i| {
+            let mut next = i.clone();
+            next.opened.take().map(|_| next)
+        });
+        factory_core::Outcome::Merged {
+            commit: commit.clone(),
+            into: base.to_string(),
+        }
+    } else {
+        doing("putting the work in a pull request");
+        super::engine::note_command_started(id, "ship: pull request", "git push + gh pr create");
+        let opened = async {
+            if !merged {
+                commit = crate::worktree::push_for_pull_request(
+                    city_root, workspace, base, &branch, &commit,
+                )
+                .await
+                .map_err(|e| format!("The work could not be pushed to {branch} on origin: {e}"))?;
+            }
+            if let Some((url, _)) = &found {
+                return Ok(url.clone());
+            }
+            let title = item.title.trim();
+            let title = if title.is_empty() { "Update" } else { title };
+            let body = item
+                .issue_number()
+                .map(|n| format!("Fixes #{n}"))
+                .unwrap_or_default();
+            crate::github::open_pull_request(city_root, base, &branch, title, &body)
+                .await
+                .map_err(|e| {
+                    format!("The work is on {branch}, but no pull request could be opened: {e}")
+                })
+        }
+        .await;
+        super::engine::note_command_finished(id, Some(i32::from(opened.is_err())));
+        let url = match opened {
+            Ok(url) => url,
+            Err(why) => return refused(why),
+        };
+        let number = url.rsplit('/').next().and_then(|n| n.parse().ok());
+        let Some(number) = number else {
+            return refused(format!(
+                "GitHub gave no address for the pull request from {branch}: {url:?}"
+            ));
+        };
+        let recorded = super::engine::amend(id, |i| {
+            let mut next = i.clone();
+            next.opened = Some(factory_core::OpenedPullRequest {
+                number,
+                url: url.clone(),
+                base: base.to_string(),
+            });
+            Some(next)
+        });
+        if let Err(why) = recorded {
+            return refused(why);
+        }
+        if let (Some(issue), None) = (item.issue_number(), &found) {
+            let body = format!("A fix is up for review: {url}");
+            if let Err(e) = crate::github::comment_issue(city_root, issue, &body).await {
+                eprintln!("issue #{issue}: could not comment: {e}");
+            }
+        }
+        factory_core::Outcome::Pushed {
+            number,
+            branch,
+            commit: commit.clone(),
+        }
+    };
+
+    let finish = match crate::worktree::close_published(city_root, workspace).await {
+        None => Finish::Settled(outcome),
+        Some(why) => Finish::CleanupPending(outcome, why),
+    };
+    note_warning(id, &finish);
+    let _ = crate::api::conclude(run, workspace, root, None, finish).await;
+    Event::Shipped {
+        commit,
+        into: base.to_string(),
+    }
+}
+
+/// The branch `item`'s pull request is from. Others see it on GitHub, so it
+/// names neither the factory nor the item, and it is the same on every try.
+fn pull_request_branch(item: &WorkItem, workspace: &factory_core::Workspace) -> String {
+    let id = workspace.id.as_deref().unwrap_or_default();
+    let tag: String = id.chars().take(7).collect();
+    match item.issue_number() {
+        Some(n) => format!("fix-issue-{n}-{tag}"),
+        None => format!("{}-{tag}", factory_core::slug_for_prompt(&item.title)),
     }
 }
 
@@ -719,7 +985,7 @@ fn note_warning(id: &factory_core::WorkItemId, finish: &crate::worktree::Finish)
 }
 
 /// Adds a note to `id`'s trail.
-fn note(id: &factory_core::WorkItemId, text: String) {
+pub(super) fn note(id: &factory_core::WorkItemId, text: String) {
     let _ = super::engine::amend(id, |i| {
         let mut next = i.clone();
         next.log(

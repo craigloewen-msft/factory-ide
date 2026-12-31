@@ -3637,6 +3637,413 @@ async fn a_pull_request_for_an_issue_fix_does_not_name_the_factory() {
     assert!(trail.contains("/pull/12"), "the order links it: {trail}");
 }
 
+/// Gives the project an `origin` whose `main` takes changes only through a
+/// pull request, as `MicrosoftDocs/WSL` does: a push to it is refused, and `gh`
+/// reports the rule. What a pull request was opened with is in `created`, in
+/// the returned folder. The caller installs [`FakeGh`] there first.
+fn origin_that_requires_pull_requests(floor: &Floor, gh: &Path) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt as _;
+    let script = gh.join("gh");
+    let original = std::fs::read_to_string(&script).unwrap();
+    let d = gh.display();
+    std::fs::write(
+        &script,
+        original.replacen(
+            "case \"$1 $2\" in\n",
+            &format!(
+                "case \"$1 $2\" in\n\
+                 \"pr create\") printf '%s\\n' \"$@\" > {d}/opening; mv {d}/opening {d}/created; \
+                 echo x >> {d}/creates; [ -e {d}/no-answer ] && exit 1; \
+                 echo https://github.com/acme/testburg/pull/$((11 + $(wc -l < {d}/creates))) ;;\n\
+                 \"pr view\") one={d}/pr${{3##*/}}.json; [ -e $one ] || one={d}/pr7.json; \
+                 cat $one ;;\n\
+                 \"issue comment\") cat > /dev/null ;;\n\
+                 \"api \"*/rules/branches/main) echo '[{{\"type\":\"pull_request\",\
+                 \"parameters\":{{\"allowed_merge_methods\":[\"squash\"]}}}}]' ;;\n"
+            ),
+            1,
+        ),
+    )
+    .unwrap();
+
+    let origin = floor._dir.path().join("origin-protected.git");
+    let g = origin.to_str().unwrap();
+    git(
+        floor._dir.path(),
+        &["init", "-q", "--bare", "--initial-branch=main", g],
+    );
+    git(&floor.project, &["remote", "add", "origin", g]);
+    git(&floor.project, &["push", "-q", "-u", "origin", "main"]);
+    let hook = origin.join("hooks/update");
+    std::fs::create_dir_all(origin.join("hooks")).unwrap();
+    std::fs::write(&hook, "#!/bin/sh\n[ \"$1\" != refs/heads/main ]\n").unwrap();
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    origin
+}
+
+/// WO-552: ships one order to a project whose `main` takes only pull requests,
+/// has the user squash-merge that pull request on GitHub, and checks that local
+/// `main` holds nothing `origin/main` lacks.
+async fn assert_shipping_to_a_protected_main_does_not_diverge(issue: Option<u64>) {
+    let _gate = GLOBAL_KINGDOM.lock().await;
+    let floor = floor();
+    let gh = floor._dir.path().join("gh-protected");
+    std::fs::create_dir_all(&gh).unwrap();
+    let _fake = FakeGh::install(&gh);
+    let origin = origin_that_requires_pull_requests(&floor, &gh);
+    let g = origin.to_str().unwrap();
+    let created = gh.join("created");
+
+    let id = engine::create_with(&CityId::new("c1"), "Add a greeting", line(), |i| {
+        i.external = issue.map(|number| factory_core::External {
+            key: format!("issue:acme/testburg#{number}"),
+            number,
+            url: format!("https://github.com/acme/testburg/issues/{number}"),
+        });
+    })
+    .unwrap()
+    .id;
+    until(&id, "QC", |i| matches!(i.state, ItemState::Waiting(_))).await;
+    engine::apply(&id, Event::Verdict(factory_core::Verdict::Accept)).unwrap();
+    until(&id, "a pull request", |i| {
+        created.exists() || i.state.is_settled()
+    })
+    .await;
+
+    // The user presses "Squash and merge": the same change, as a new commit.
+    if let Ok(args) = std::fs::read_to_string(&created) {
+        let head = args.lines().skip_while(|l| *l != "--head").nth(1).unwrap();
+        let tree = format!("{head}^{{tree}}");
+        let squashed = git(
+            &floor.project,
+            &[
+                "--git-dir",
+                g,
+                "-c",
+                "user.name=GitHub",
+                "-c",
+                "user.email=noreply@github.com",
+                "commit-tree",
+                &tree,
+                "-p",
+                "main",
+                "-m",
+                "Add a greeting (#12)",
+            ],
+        );
+        git(
+            &floor.project,
+            &["--git-dir", g, "update-ref", "refs/heads/main", &squashed],
+        );
+        std::fs::write(
+            gh.join("pr7.json"),
+            serde_json::json!({
+                "state": "MERGED", "mergeCommit": { "oid": squashed },
+                "baseRefName": "main",
+            })
+            .to_string(),
+        )
+        .unwrap();
+    }
+    git(&floor.project, &["fetch", "-q", "origin"]);
+
+    let extra = git(
+        &floor.project,
+        &["log", "--format=%h %s", "origin/main..main"],
+    );
+    assert!(
+        extra.is_empty(),
+        "local main has diverged: it has commits origin/main never will:\n{extra}"
+    );
+    assert!(
+        created.exists(),
+        "main takes only pull requests, and none was opened"
+    );
+}
+
+#[tokio::test]
+async fn an_issue_fix_for_a_protected_main_does_not_diverge() {
+    assert_shipping_to_a_protected_main_does_not_diverge(Some(9)).await;
+}
+
+/// An order that is not from an issue must reach GitHub too, or it stays on
+/// local `main` for good, as WO-541's did.
+#[tokio::test]
+async fn an_ordinary_order_for_a_protected_main_does_not_diverge() {
+    assert_shipping_to_a_protected_main_does_not_diverge(None).await;
+}
+
+/// WO-547: the project was still on a side branch, so the fix was built on that
+/// branch's files, then conflicted with GitHub's `main` and was not published.
+#[tokio::test]
+async fn an_issue_fix_for_a_protected_main_starts_from_origins_main() {
+    let _gate = GLOBAL_KINGDOM.lock().await;
+    let floor = floor();
+    let gh = floor._dir.path().join("gh-protected");
+    std::fs::create_dir_all(&gh).unwrap();
+    let _fake = FakeGh::install(&gh);
+    let _origin = origin_that_requires_pull_requests(&floor, &gh);
+    git(&floor.project, &["checkout", "-q", "-b", "old-feature"]);
+    std::fs::write(floor.project.join("OLD.md"), "old\n").unwrap();
+    git(&floor.project, &["add", "."]);
+    git(&floor.project, &["commit", "-qm", "old side branch"]);
+
+    let id = engine::create_with(&CityId::new("c1"), "Add a greeting", line(), |i| {
+        i.external = Some(factory_core::External {
+            key: "issue:acme/testburg#9".into(),
+            number: 9,
+            url: "https://github.com/acme/testburg/issues/9".into(),
+        });
+    })
+    .unwrap()
+    .id;
+    let built = until(&id, "QC", |i| matches!(i.state, ItemState::Waiting(_))).await;
+    let run = built.run.expect("the build ran");
+    let tree = PathBuf::from(crate::api::snapshot(&run).unwrap().workspace.path);
+    assert!(tree.join("README.md").exists(), "the workspace is there");
+    assert!(
+        !tree.join("OLD.md").exists(),
+        "the fix was built on the checked out side branch, not on origin's main"
+    );
+}
+
+/// A floor whose project's `main` takes only pull requests, and its fake `gh`.
+fn protected_floor() -> (Floor, PathBuf, FakeGh) {
+    let floor = floor();
+    let gh = floor._dir.path().join("gh-protected");
+    std::fs::create_dir_all(&gh).unwrap();
+    let fake = FakeGh::install(&gh);
+    origin_that_requires_pull_requests(&floor, &gh);
+    (floor, gh, fake)
+}
+
+/// Builds an order, accepts it and waits until Ship has done with it.
+async fn accepted(request: &str, issue: Option<u64>) -> WorkItem {
+    let id = engine::create_with(&CityId::new("c1"), request, line(), |i| {
+        i.external = issue.map(|number| factory_core::External {
+            key: format!("issue:acme/testburg#{number}"),
+            number,
+            url: format!("https://github.com/acme/testburg/issues/{number}"),
+        });
+    })
+    .unwrap()
+    .id;
+    until(&id, "QC", |i| matches!(i.state, ItemState::Waiting(_))).await;
+    engine::apply(&id, Event::Verdict(factory_core::Verdict::Accept)).unwrap();
+    until(&id, "the end of Ship", shipping_is_over).await
+}
+
+fn shipping_is_over(i: &WorkItem) -> bool {
+    i.state.is_settled() || matches!(i.state, ItemState::Stopped { .. })
+}
+
+/// The branch the last pull request was opened from.
+fn opened_from(gh: &Path) -> String {
+    let args = std::fs::read_to_string(gh.join("created")).unwrap();
+    args.lines()
+        .skip_while(|l| *l != "--head")
+        .nth(1)
+        .unwrap()
+        .to_string()
+}
+
+/// The user presses "Squash and merge" on the pull request from `head`: GitHub
+/// makes a commit of its own, and says it is merged.
+fn squash_merged(floor: &Floor, gh: &Path, number: u64, head: &str) -> String {
+    let origin = floor._dir.path().join("origin-protected.git");
+    let on_origin = |args: &[&str]| {
+        let at = [
+            "--git-dir",
+            origin.to_str().unwrap(),
+            "-c",
+            "user.name=GitHub",
+            "-c",
+            "user.email=noreply@github.com",
+        ];
+        git(&floor.project, &[&at, args].concat())
+    };
+    let tree = on_origin(&["merge-tree", "--write-tree", "main", head]);
+    let commit = on_origin(&["commit-tree", &tree, "-p", "main", "-m", "Squashed (#12)"]);
+    on_origin(&["update-ref", "refs/heads/main", &commit]);
+    std::fs::write(
+        gh.join(format!("pr{number}.json")),
+        serde_json::json!({
+            "state": "MERGED", "mergeCommit": { "oid": commit }, "baseRefName": "main",
+        })
+        .to_string(),
+    )
+    .unwrap();
+    commit
+}
+
+/// WO-552: orders shipped side by side, each merged on GitHub as a commit local
+/// `main` never had, leave local `main` exactly where GitHub's is.
+#[tokio::test]
+async fn orders_for_a_protected_main_leave_local_main_level_once_merged() {
+    let _gate = GLOBAL_KINGDOM.lock().await;
+    let (floor, gh, _fake) = protected_floor();
+    let before = git(&floor.project, &["rev-parse", "main"]);
+
+    // Every pull request is open until its own answer says otherwise.
+    std::fs::write(
+        gh.join("pr7.json"),
+        r#"{"state":"OPEN","baseRefName":"main"}"#,
+    )
+    .unwrap();
+
+    let mut shipped = Vec::new();
+    for (request, issue) in [
+        ("Fix one", Some(9)),
+        ("Add two", None),
+        ("Fix three", Some(10)),
+    ] {
+        let item = accepted(request, issue).await;
+        let pr = item.awaiting_merge().expect("it waits for the user");
+        assert_eq!(pr.base, "main");
+        let number = pr.number;
+        shipped.push((item.id, number, opened_from(&gh)));
+    }
+    assert_eq!(git(&floor.project, &["rev-parse", "main"]), before);
+    assert_eq!(super::watch::check().await, 0, "nothing to watch yet");
+
+    for (id, number, head) in shipped {
+        // Only this one is merged; the others' pull requests are still open.
+        let commit = squash_merged(&floor, &gh, number, &head);
+        super::watch::check_merges().await;
+        let item = engine::item(&id).unwrap();
+        assert!(
+            matches!(&item.state, ItemState::Shipped { commit: c, .. } if *c == commit),
+            "{:?}",
+            item.state
+        );
+        assert!(matches!(
+            item.outcome,
+            Some(factory_core::WatchOutcome::Watching { .. })
+        ));
+    }
+    let ends = git(&floor.project, &["rev-parse", "main", "origin/main"]);
+    let (local, origins) = ends.split_once('\n').unwrap();
+    assert_eq!(local, origins, "local main is level with GitHub's");
+    assert_eq!(git(&floor.project, &["status", "--porcelain"]), "");
+    let left = git(&floor.project, &["branch", "--list", "kingdom/*"]);
+    assert_eq!(left, "", "no branch is left behind");
+}
+
+/// Ship was cut off after GitHub took the pull request and before it said so.
+/// The next try finds that one instead of opening a second.
+#[tokio::test]
+async fn a_ship_tried_again_reuses_its_pull_request() {
+    let _gate = GLOBAL_KINGDOM.lock().await;
+    let (floor, gh, _fake) = protected_floor();
+    std::fs::write(gh.join("no-answer"), "").unwrap();
+
+    let stopped = accepted("Add a greeting", None).await;
+    assert!(matches!(stopped.state, ItemState::Stopped { .. }));
+    std::fs::remove_file(gh.join("no-answer")).unwrap();
+    let row = r#"[{"url":"https://github.com/acme/testburg/pull/12","state":"OPEN"}]"#;
+    std::fs::write(gh.join("pulls.json"), row).unwrap();
+    engine::apply(&stopped.id, Event::Resume).unwrap();
+    let shipped = until(&stopped.id, "shipped", shipping_is_over).await;
+
+    assert_eq!(shipped.awaiting_merge().map(|pr| pr.number), Some(12));
+    let creates = std::fs::read_to_string(gh.join("creates")).unwrap();
+    assert_eq!(creates.lines().count(), 1, "one pull request was opened");
+    let g = floor._dir.path().join("origin-protected.git");
+    let ahead = git(
+        &floor.project,
+        &[
+            "--git-dir",
+            g.to_str().unwrap(),
+            "rev-list",
+            "--count",
+            &format!("main..{}", opened_from(&gh)),
+        ],
+    );
+    assert_eq!(ahead, "1");
+}
+
+/// A pull request closed unmerged took its work nowhere, and says so.
+#[tokio::test]
+async fn an_order_whose_pull_request_is_closed_is_over() {
+    let _gate = GLOBAL_KINGDOM.lock().await;
+    let (_floor, gh, _fake) = protected_floor();
+    let shipped = accepted("Add a greeting", None).await;
+    std::fs::write(gh.join("pr7.json"), r#"{"state":"CLOSED"}"#).unwrap();
+    super::watch::check_merges().await;
+    let item = engine::item(&shipped.id).unwrap();
+    assert!(
+        matches!(&item.state, ItemState::Scrapped { reason } if reason.contains("#12")),
+        "{:?}",
+        item.state
+    );
+}
+
+/// Without an answer about the rule, Ship must not guess and land on `main`.
+#[tokio::test]
+async fn a_ship_that_cannot_read_the_rules_stops() {
+    let _gate = GLOBAL_KINGDOM.lock().await;
+    let (floor, gh, _fake) = protected_floor();
+    let script = std::fs::read_to_string(gh.join("gh")).unwrap();
+    std::fs::write(
+        gh.join("gh"),
+        script.replacen(
+            "case \"$1 $2\" in\n",
+            "case \"$1 $2\" in\n\"api \"*/rules/*) echo 'HTTP 502' >&2; exit 1 ;;\n",
+            1,
+        ),
+    )
+    .unwrap();
+    let before = git(&floor.project, &["rev-parse", "main"]);
+    let stopped = accepted("Add a greeting", None).await;
+    assert!(
+        matches!(&stopped.state, ItemState::Stopped { why, .. } if why.contains("502")),
+        "{:?}",
+        stopped.state
+    );
+    assert_eq!(git(&floor.project, &["rev-parse", "main"]), before);
+}
+
+/// A private flaw is not revealed: its fix lands here and goes nowhere.
+#[tokio::test]
+async fn an_advisorys_fix_never_goes_in_a_pull_request() {
+    let _gate = GLOBAL_KINGDOM.lock().await;
+    let (floor, gh, _fake) = protected_floor();
+    let id = engine::create_with(&CityId::new("c1"), "Close the hole", line(), |i| {
+        i.external = advisory_external("GHSA-aaaa");
+    })
+    .unwrap()
+    .id;
+    until(&id, "QC", |i| matches!(i.state, ItemState::Waiting(_))).await;
+    engine::apply(&id, Event::Verdict(factory_core::Verdict::Accept)).unwrap();
+    let shipped = until(&id, "shipped", shipping_is_over).await;
+    let ItemState::Shipped { commit, .. } = &shipped.state else {
+        panic!("{:?}", shipped.state)
+    };
+    assert_eq!(git(&floor.project, &["rev-parse", "main"]), *commit);
+    assert!(!gh.join("created").exists());
+    let g = floor._dir.path().join("origin-protected.git");
+    let theirs = git(
+        &floor.project,
+        &["--git-dir", g.to_str().unwrap(), "branch"],
+    );
+    assert_eq!(theirs, "* main", "nothing was pushed");
+}
+
+/// The user on a branch of his own is building there, and so is the order.
+#[tokio::test]
+async fn an_ordinary_order_on_a_side_branch_lands_there() {
+    let _gate = GLOBAL_KINGDOM.lock().await;
+    let (floor, gh, _fake) = protected_floor();
+    git(&floor.project, &["checkout", "-q", "-b", "feature"]);
+    let shipped = accepted("Add a greeting", None).await;
+    assert!(
+        matches!(&shipped.state, ItemState::Shipped { into, .. } if into == "feature"),
+        "{:?}",
+        shipped.state
+    );
+    assert!(!gh.join("created").exists());
+}
+
 /// An issue fix that cannot reach GitHub has still shipped, and the order says
 /// that it only landed locally.
 #[tokio::test]
@@ -3872,10 +4279,12 @@ fn stopped_by_user() -> Event {
     }
 }
 
-/// How many commits on the project's main carry the order's trailer.
+/// How many commits on the project's main are the order's, by their title.
 fn times_landed(floor: &Floor, id: &WorkItemId) -> usize {
-    git(&floor.project, &["log", "--format=%B", "main"])
-        .matches(&format!("Factory-Order: {id}"))
+    let title = engine::item(id).unwrap().title;
+    git(&floor.project, &["log", "--format=%s", "main"])
+        .lines()
+        .filter(|l| *l == title)
         .count()
 }
 

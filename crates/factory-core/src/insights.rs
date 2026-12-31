@@ -440,6 +440,9 @@ fn ended(item: &WorkItem) -> (&'static str, &'static str) {
         (ItemState::Shipped { .. }, Some(WatchOutcome::Watching { .. })) => {
             ("watching", "Shipped, still watched")
         }
+        (ItemState::Shipped { .. }, Some(WatchOutcome::AwaitingMerge)) => {
+            ("awaiting-merge", "Shipped, waiting to be merged")
+        }
         (ItemState::Shipped { .. }, None) => ("unknown", "Shipped, outcome unrecorded"),
         (ItemState::Done { .. }, _) => ("done", "Done without shipping"),
         (ItemState::Scrapped { .. }, _) => ("scrapped", "Scrapped"),

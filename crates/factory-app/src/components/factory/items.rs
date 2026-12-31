@@ -107,6 +107,9 @@ pub(crate) fn pill_of(item: &WorkItem) -> (&'static str, &'static str) {
         ItemState::Running => "green",
         ItemState::Waiting(_) => "blue",
         ItemState::Stopped { .. } => "red",
+        ItemState::Shipped { .. } if item.awaiting_merge().is_some() => {
+            return ("Awaiting merge", "blue")
+        }
         ItemState::Shipped { .. } | ItemState::Done { .. } => "green",
         ItemState::Scrapped { .. } => "",
     };
@@ -141,6 +144,10 @@ pub(crate) fn whereabouts(item: &WorkItem) -> String {
         ItemState::Running => format!("{stage} in progress"),
         ItemState::Waiting(gate) => factory_core::gate::without_line_rule(&gate.why),
         ItemState::Stopped { why, .. } => why.clone(),
+        ItemState::Shipped { .. } if item.awaiting_merge().is_some() => {
+            let number = item.awaiting_merge().map_or(0, |pr| pr.number);
+            format!("In pull request #{number}, waiting for you to merge it")
+        }
         ItemState::Shipped { commit, into } => {
             format!("Shipped to {into} as {}", &commit[..commit.len().min(8)])
         }
@@ -158,6 +165,11 @@ pub(crate) fn outcome_of(
     use factory_core::WatchOutcome;
     let clock = |at| when::short(at, today);
     Some(match item.outcome.as_ref()? {
+        o @ WatchOutcome::AwaitingMerge => (
+            o.label(),
+            "blue",
+            "Merge its pull request on GitHub. Its watch starts then.".into(),
+        ),
         o @ WatchOutcome::Watching { until } => (
             o.label(),
             "blue",

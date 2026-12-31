@@ -57,6 +57,7 @@ pub fn default_plans_with_review(cities: &[City]) -> Vec<Plan> {
             branch: Some("feature/scan-cache".into()),
             id: Some("mock-review-42".into()),
             base: Some("main".into()),
+            cut_at: None,
             upstream: None,
         },
         Isolation::Shared,
