@@ -447,7 +447,9 @@ The heart of "lights-out" is that the builder cannot grade its own homework.
   serialised, rebased onto the landing base and **re-verified there** before
   landing, Refinery-style (§1, Gas Town). What lands is always what was
   checked. Locally this is rebase → re-check → fast-forward; with PR transport
-  it's a PR through the same queue.
+  it's a PR through the same queue. A stop before the work lands keeps it from
+  landing. One that comes later does not undo it: the item is shipped once Ship
+  finishes, and resuming an item whose work has landed never ships it again.
 - **Watch** stays open for the line's window. Signals are: issue reopened,
   error rate on touched endpoints (Sentry), a revert, or the reporter saying
   "still broken". A fired signal marks the item an **escape**, demotes the line

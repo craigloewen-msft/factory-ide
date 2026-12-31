@@ -533,7 +533,8 @@ fn spawn(root: String, id: WorkItemId, effect: Effect, resumed: bool) {
         // is not on the floor any more, and its own file restarts it.
         if let Some(event) = event.filter(|_| still_open(&root)) {
             // Refused is ordinary here: the item was stopped or scrapped
-            // while the effect ran, and its answer no longer applies.
+            // while the effect ran, and its answer no longer applies. Work
+            // that landed all the same is not refused for a stop.
             let _ = apply(&id, event);
         }
         nudge();
@@ -589,16 +590,15 @@ async fn perform(id: &WorkItemId, effect: Effect, resumed: bool) -> Option<Event
             past_the_guards(&after, event).await
         }
         Effect::Ship { .. } => {
-            if resumed {
-                if let Some(event) = landed_already(&item) {
-                    return Some(event);
-                }
+            if let Some(event) = landed_already(&item) {
+                return Some(event);
             }
             if let Err(why) = super::leases::hold_ports(&item).await {
                 return Some(collision(why));
             }
             clear_leftover_lock(&item).await;
-            Some(super::ship::ship(&item, resumed).await)
+            let cut_off = resumed || stopped_here_before(&item);
+            Some(super::ship::ship(&item, cut_off).await)
         }
         Effect::ConfirmRed { attempt, .. } => {
             let Some(cmd) = item.repro.clone() else {
@@ -760,7 +760,16 @@ fn why_silent(item: &WorkItem) -> String {
     }
 }
 
-/// A ship interrupted after git landed the work but before the item heard.
+/// Whether an earlier try at the stage `item` is at was stopped. That Ship may
+/// have rebased the work and not compiled it.
+fn stopped_here_before(item: &WorkItem) -> bool {
+    item.trail
+        .iter()
+        .any(|t| t.stage == item.stage && t.kind == TrailKind::Stopped)
+}
+
+/// The landing of work an earlier Ship landed before the item heard, because
+/// a restart or a stop came in between.
 fn landed_already(item: &WorkItem) -> Option<Event> {
     let k = lock().ok()?;
     let plan = k.plan(item.run.as_ref()?)?;

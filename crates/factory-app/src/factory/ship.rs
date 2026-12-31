@@ -18,10 +18,10 @@ use std::path::Path;
 /// Lands `item`'s work, or says why not. Always returns an event: shipping
 /// cannot leave an item without an answer.
 ///
-/// `resumed` says an earlier try was cut off by a restart. It may have rebased
+/// `cut_off` says a restart or a stop ended an earlier try. It may have rebased
 /// the work and never compiled it, so the work is compiled whether or not this
 /// try finds the base moved.
-pub async fn ship(item: &WorkItem, resumed: bool) -> Event {
+pub async fn ship(item: &WorkItem, cut_off: bool) -> Event {
     // A pull request lands on GitHub, but still waits its turn in the
     // project's merge queue: two merged at once is how the second ends up
     // conflicting. Nothing of the user's branch is touched until it merged.
@@ -94,7 +94,7 @@ pub async fn ship(item: &WorkItem, resumed: bool) -> Event {
     super::engine::note_command_finished(id, Some(if ready.is_ok() { 0 } else { 1 }));
     let expected = match ready {
         Ok(crate::worktree::Ready::Land { rebased, commit }) => {
-            if rebased || resumed {
+            if rebased || cut_off {
                 if let Some(why) = check_after_rebase(id, Path::new(&workspace.path), sealed).await
                 {
                     return Event::ShipNeedsRework {
@@ -125,6 +125,12 @@ pub async fn ship(item: &WorkItem, resumed: bool) -> Event {
 
     // To the end: a restart must not cut a landing in half.
     let _whole = crate::self_update::unbreakable().await;
+    if !super::engine::item(id).is_some_and(|i| i.state == ItemState::Running) {
+        // This answer will be refused, as above.
+        return Event::ShipRefused {
+            why: "Stopped before the work landed.".into(),
+        };
+    }
     doing("landing the commit");
     crate::terminal::shutdown(&run);
     crate::namespaces::shutdown(&run);

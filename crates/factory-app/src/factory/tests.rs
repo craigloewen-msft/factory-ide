@@ -3539,6 +3539,167 @@ async fn an_issue_fix_on_a_stale_branch_publishes_only_the_fix_onto_main() {
     assert!(log.contains("issue close 9"), "issue closed: {log}");
 }
 
+/// An order fixing issue #9 whose Ship has landed the work on local main, been
+/// refused a push to origin's main, and is now opening a pull request. It waits
+/// there until [`Self::let_go`].
+struct LandedOrder {
+    _fake: FakeGh,
+    gh: PathBuf,
+    id: WorkItemId,
+}
+
+const FIX_PR: &str = "https://github.com/acme/testburg/pull/12";
+
+impl LandedOrder {
+    async fn new(floor: &Floor) -> Self {
+        let gh = floor._dir.path().join("gh-issue");
+        std::fs::create_dir_all(&gh).unwrap();
+        let fake = FakeGh::install(&gh);
+        let script = gh.join("gh");
+        let original = std::fs::read_to_string(&script).unwrap();
+        // The wait gives up by itself, so a failed test leaves nothing running.
+        let held = format!(
+            "case \"$1 $2\" in\n\
+             \"pr create\") echo x >> {d}/created; n=0\n\
+             while [ ! -e {d}/go ] && [ $n -lt 600 ]; do sleep 0.05; n=$((n+1)); done\n\
+             echo {FIX_PR} ;;\n\
+             \"issue comment\") cat > /dev/null ;;\n",
+            d = gh.display()
+        );
+        std::fs::write(&script, original.replacen("case \"$1 $2\" in\n", &held, 1)).unwrap();
+
+        let origin = floor._dir.path().join("origin-issue.git");
+        let g = origin.to_str().unwrap();
+        git(
+            floor._dir.path(),
+            &["init", "-q", "--bare", "--initial-branch=main", g],
+        );
+        git(&floor.project, &["remote", "add", "origin", g]);
+        git(&floor.project, &["push", "-q", "-u", "origin", "main"]);
+        let hook = origin.join("hooks/update");
+        std::fs::create_dir_all(origin.join("hooks")).unwrap();
+        std::fs::write(&hook, "#!/bin/sh\n[ \"$1\" != refs/heads/main ]\n").unwrap();
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let id = engine::create_with(&CityId::new("c1"), "Add a greeting", line(), |i| {
+            i.external = Some(factory_core::External {
+                key: "issue:acme/testburg#9".into(),
+                number: 9,
+                url: "https://github.com/acme/testburg/issues/9".into(),
+            });
+        })
+        .unwrap()
+        .id;
+        until(&id, "QC", |i| matches!(i.state, ItemState::Waiting(_))).await;
+        engine::apply(&id, Event::Verdict(factory_core::Verdict::Accept)).unwrap();
+        let order = LandedOrder {
+            _fake: fake,
+            gh,
+            id,
+        };
+        until(&order.id, "opening a pull request", |_| {
+            order.pull_requests() == 1
+        })
+        .await;
+        order
+    }
+
+    fn let_go(&self) {
+        std::fs::write(self.gh.join("go"), "").unwrap();
+    }
+
+    /// How many pull requests it has asked GitHub to open.
+    fn pull_requests(&self) -> usize {
+        std::fs::read_to_string(self.gh.join("created")).map_or(0, |c| c.lines().count())
+    }
+}
+
+/// What the user's Stop button sends.
+fn stopped_by_user() -> Event {
+    Event::Stop {
+        why: "Stopped by you.".into(),
+        kind: StopKind::Pulled,
+    }
+}
+
+/// How many commits on the project's main carry the order's trailer.
+fn times_landed(floor: &Floor, id: &WorkItemId) -> usize {
+    git(&floor.project, &["log", "--format=%B", "main"])
+        .matches(&format!("Factory-Order: {id}"))
+        .count()
+}
+
+/// WO-540: the user stopped an order while Ship was opening its pull request,
+/// after the work had landed. Ship finished, but its answer was dropped, and
+/// the order stayed stopped at Ship.
+#[tokio::test]
+async fn an_order_stopped_after_it_landed_is_shipped_once_ship_finishes() {
+    let _gate = GLOBAL_KINGDOM.lock().await;
+    let floor = floor();
+    let order = LandedOrder::new(&floor).await;
+    let id = &order.id;
+    assert_eq!(times_landed(&floor, id), 1, "it landed before the stop");
+
+    engine::apply(id, stopped_by_user()).unwrap();
+    order.let_go();
+    let published = until(id, "its pull request", |i| {
+        i.trail.iter().any(|t| t.note.contains(FIX_PR))
+    })
+    .await;
+    // Ship's answer follows the note above within moments.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut after = published;
+    while !after.state.is_settled() && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        after = engine::item(id).unwrap();
+    }
+
+    assert!(
+        matches!(after.state, ItemState::Shipped { .. }),
+        "its work is on main and in {FIX_PR}, but the order is {:?}",
+        after.state
+    );
+    assert_eq!(times_landed(&floor, id), 1);
+    assert_eq!(order.pull_requests(), 1);
+}
+
+/// WO-540: resuming an order that had landed, but was left stopped at Ship,
+/// started Ship again. That was refused because its workspace was closed.
+#[tokio::test]
+async fn an_order_stopped_after_it_landed_is_shipped_by_resume_without_shipping_again() {
+    let _gate = GLOBAL_KINGDOM.lock().await;
+    let floor = floor();
+    let order = LandedOrder::new(&floor).await;
+    let id = &order.id;
+    let mut stuck = engine::item(id).unwrap();
+    order.let_go();
+    until(id, "shipped", |i| i.state.is_settled()).await;
+    // Such an order as it is on disk: still at Ship, and stopped there.
+    stuck.state = ItemState::Stopped {
+        why: "Stopped by you.".into(),
+        kind: StopKind::Pulled,
+    };
+    stuck.pending_effect = None;
+    assert_eq!(stuck.stage_kind(), Some(StageKind::Ship));
+    engine::amend(id, |_| Some(stuck)).unwrap();
+    let tip = git(&floor.project, &["rev-parse", "main"]);
+
+    engine::apply(id, Event::Resume).unwrap();
+    let after = until(id, "an end to Ship", |i| {
+        i.state.is_settled() || matches!(i.state, ItemState::Stopped { .. })
+    })
+    .await;
+
+    assert!(
+        matches!(after.state, ItemState::Shipped { .. }),
+        "its work is on main, but after Resume the order is {:?}",
+        after.state
+    );
+    assert_eq!(git(&floor.project, &["rev-parse", "main"]), tip);
+    assert_eq!(order.pull_requests(), 1, "no second pull request");
+}
+
 /// Shipped work that is then reverted is an escape: the item says so, and
 /// a proposal is filed explaining why. Its line is left as it is.
 #[tokio::test]
@@ -4019,6 +4180,89 @@ async fn a_ship_cut_off_after_its_rebase_still_compiles_the_work() {
     git(&tree, &["commit", "-qm", "the rest", "--allow-empty"]);
     git(&tree, &["rebase", "-q", "main"]);
     is_not_shipped(&floor.project, &id).await;
+}
+
+/// The same when the user stopped Ship there and then resumed it.
+#[tokio::test]
+async fn a_ship_stopped_after_its_rebase_still_compiles_the_work_on_resume() {
+    let _gate = GLOBAL_KINGDOM.lock().await;
+    let floor = floor();
+    let (id, tree) = clashing_order(&floor.project).await;
+    engine::apply(&id, Event::Verdict(factory_core::Verdict::Accept)).unwrap();
+    engine::apply(&id, Event::Dispatched).unwrap();
+    git(&tree, &["add", "-A"]);
+    git(&tree, &["commit", "-qm", "the rest", "--allow-empty"]);
+    git(&tree, &["rebase", "-q", "main"]);
+    engine::apply(&id, stopped_by_user()).unwrap();
+    engine::apply(&id, Event::Resume).unwrap();
+    is_not_shipped(&floor.project, &id).await;
+}
+
+/// WO-540: a stop pressed before the work lands keeps it from landing, and
+/// leaves its workspace for Resume to land it from.
+#[tokio::test]
+async fn an_order_stopped_before_it_lands_does_not_land_until_it_is_resumed() {
+    let _gate = GLOBAL_KINGDOM.lock().await;
+    let floor = floor();
+    let project = &floor.project;
+    let (compiling, go) = (
+        floor._dir.path().join("compiling"),
+        floor._dir.path().join("go"),
+    );
+    // Compiling it waits for `go`, so the stop arrives during Ship's check. It
+    // gives up by itself, so a failed test leaves nothing running.
+    std::fs::create_dir_all(project.join("src")).unwrap();
+    std::fs::write(
+        project.join("Cargo.toml"),
+        "[package]\nname = \"testburg\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[workspace]\n",
+    )
+    .unwrap();
+    std::fs::write(project.join(".gitignore"), "target\n").unwrap();
+    std::fs::write(project.join("src/lib.rs"), "").unwrap();
+    std::fs::write(
+        project.join("build.rs"),
+        format!(
+            "fn main() {{\n    std::fs::write({compiling:?}, \"\").unwrap();\n    \
+             for _ in 0..600 {{\n        if std::path::Path::new({go:?}).exists() {{\n            \
+             return;\n        }}\n        \
+             std::thread::sleep(std::time::Duration::from_millis(50));\n    }}\n}}\n"
+        ),
+    )
+    .unwrap();
+    git(project, &["add", "."]);
+    git(project, &["commit", "-qm", "a crate"]);
+
+    let id = engine::create(&CityId::new("c1"), "Add a greeting", line())
+        .unwrap()
+        .id;
+    let waiting = until(&id, "QC", |i| matches!(i.state, ItemState::Waiting(_))).await;
+    let run = waiting.run.expect("a run did the work");
+    let tree = PathBuf::from(crate::api::snapshot(&run).unwrap().workspace.path);
+    // Main moves on, so Ship rebases the work and compiles it.
+    std::fs::write(project.join("OTHER.md"), "other work\n").unwrap();
+    git(project, &["add", "."]);
+    git(project, &["commit", "-qm", "other work"]);
+    let tip = git(project, &["rev-parse", "main"]);
+    engine::apply(&id, Event::Verdict(factory_core::Verdict::Accept)).unwrap();
+    until(&id, "compiling", |_| compiling.exists()).await;
+
+    engine::apply(&id, stopped_by_user()).unwrap();
+    std::fs::write(&go, "").unwrap();
+    let root = lock().unwrap().root.clone();
+    until(&id, "the end of that Ship", |_| {
+        engine::busy(&root, factory_core::SlotKind::General) == 0
+    })
+    .await;
+
+    let stopped = engine::item(&id).unwrap();
+    assert_eq!(git(project, &["rev-parse", "main"]), tip, "it landed");
+    assert!(tree.exists(), "its workspace is kept");
+    assert_eq!(stopped.stop_kind(), Some(StopKind::Pulled));
+
+    engine::apply(&id, Event::Resume).unwrap();
+    let after = until(&id, "shipped", |i| i.state.is_settled()).await;
+    assert!(matches!(after.state, ItemState::Shipped { .. }));
+    assert_eq!(times_landed(&floor, &id), 1);
 }
 
 /// Ship must not approve a pull request on GitHub that cannot merge: an

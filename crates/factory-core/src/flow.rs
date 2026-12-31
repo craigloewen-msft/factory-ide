@@ -693,10 +693,20 @@ pub fn advance(item: &WorkItem, event: Event, at: Option<Timestamp>) -> Result<W
             enter(&mut next, item.stage + 1, at);
         }
 
-        (ItemState::Running, Event::Shipped { commit, into })
-            if executor == Some(Executor::Ship) =>
-        {
+        // A stop does not call back work that is already landing, so this may
+        // find the item stopped, or stopped and resumed. It has shipped anyway.
+        (
+            ItemState::Running | ItemState::Stopped { .. } | ItemState::Queued,
+            Event::Shipped { commit, into },
+        ) if executor == Some(Executor::Ship) => {
             next.pending_effect = None;
+            if matches!(item.state, ItemState::Stopped { .. }) {
+                next.log(
+                    at,
+                    TrailKind::Note,
+                    "The stop came too late to keep the work from landing.",
+                );
+            }
             next.landed = Some(Landed {
                 commit: commit.clone(),
                 into: into.clone(),
@@ -2464,6 +2474,39 @@ mod tests {
             AT
         )
         .is_err());
+    }
+
+    #[test]
+    fn work_that_landed_despite_a_stop_has_shipped() {
+        let landed = || Event::Shipped {
+            commit: "abc123456".into(),
+            into: "main".into(),
+        };
+        let stop = || Event::Stop {
+            why: "Stopped by you.".into(),
+            kind: StopKind::Pulled,
+        };
+        let too_late = |i: &WorkItem| i.trail.iter().any(|t| t.note.contains("came too late"));
+
+        let shipping = go(
+            &go(&to_qc(1), Event::Verdict(Verdict::Accept)),
+            Event::Dispatched,
+        );
+        let stopped = go(&shipping, stop());
+        let resumed = go(&stopped, Event::Resume);
+        assert_eq!(resumed.state, ItemState::Queued);
+        for (i, told) in [(&shipping, false), (&stopped, true), (&resumed, false)] {
+            let after = go(i, landed());
+            assert!(matches!(after.state, ItemState::Shipped { .. }));
+            assert_eq!(too_late(&after), told, "{:?}", i.state);
+        }
+
+        // Only at Ship, and not once it was scrapped.
+        let building = go(&reproduced(&item(Pipeline::bug_fix(), 1)), stop());
+        assert_eq!(building.stage_kind(), Some(StageKind::Build));
+        assert!(advance(&building, landed(), AT).is_err());
+        let scrapped = remedy(&stopped, RemedyKind::Scrap, "not wanted");
+        assert!(advance(&scrapped, landed(), AT).is_err());
     }
 
     fn stop_kind(i: &WorkItem) -> StopKind {
