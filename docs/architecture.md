@@ -184,11 +184,11 @@ crates/
                     one place Permissions become a list of tools, and
                     child_environment — what a plan's bash/tmux children get
                     beyond what the server inherited: empty for an ordinary
-                    project, and for a checkout of this repo FACTORY_MODEL=mock
-                    and a FACTORY_HOME inside the workspace, so a rehearsal server
-                    cannot spend the user's credential or write into his
-                    profile), think (not offered to a model that reasons
-                    natively), read_file, read_image, search, skill,
+                    project, and for a checkout of this repo FACTORY_MODEL=mock,
+                    a FACTORY_HOME inside the workspace and no TLS, so a rehearsal
+                    server cannot spend the user's credential or write into his
+                    profile, and answers plain http), think (not offered to a
+                    model that reasons natively), read_file, read_image, search, skill,
                     bash, tmux, patch, browser, profile, propose_plan,
                     submit_review (a review's findings, ending the turn as
                     propose_plan does), spawn_agents, ask_user_question,

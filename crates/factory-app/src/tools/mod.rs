@@ -840,6 +840,9 @@ fn normalise(path: &Path) -> PathBuf {
 ///   for a rehearsal. A default rather than a restriction -- the picker still
 ///   offers everything, and a plan that genuinely needs a real model can
 ///   choose one or override this in the command it runs.
+/// - **`FACTORY_TLS_CERT`, `FACTORY_TLS_KEY` and `FACTORY_HOST`.** Inherited
+///   from a server that speaks TLS, they make the rehearsal refuse the plain
+///   `http://127.0.0.1:3000` that cargo-leptos prints.
 ///
 /// None of it is forced: these are applied to the child before it runs, so a
 /// command that names its own value inline still wins.
@@ -1065,6 +1068,11 @@ fn kingdom_environment(shop: &Sandbox) -> Vec<(String, String)> {
                 .to_string(),
         ),
         ("FACTORY_MODEL".to_string(), "mock".to_string()),
+        // Set and empty, so neither the environment nor the `.factory.env` of
+        // the checkout above has them.
+        ("FACTORY_TLS_CERT".to_string(), String::new()),
+        ("FACTORY_TLS_KEY".to_string(), String::new()),
+        ("FACTORY_HOST".to_string(), "127.0.0.1".to_string()),
         // An older checkout reads only the old names.
         (
             format!("{}HOME", crate::profile::LEGACY_PREFIX),
@@ -1461,6 +1469,31 @@ mod tests {
                 .any(|(key, value)| key == "FACTORY_MODEL" && value == "mock"),
             "a rehearsal must not open on a model that costs the user money"
         );
+    }
+
+    /// A server started in a workspace answers plain http where cargo-leptos
+    /// says it does, even when the one that started it speaks TLS. The pair has
+    /// to be set and empty: left out, it is inherited, and a server that finds
+    /// it unset reads it from the `.factory.env` of the checkout above.
+    #[test]
+    fn a_factory_checkout_serves_plain_http() {
+        let dir = tempfile::tempdir().expect("a temporary workspace");
+        let crates = dir.path().join("crates").join("factory-app");
+        std::fs::create_dir_all(&crates).expect("the marker's directory");
+        std::fs::write(crates.join("Cargo.toml"), "[package]\n").expect("the marker");
+
+        let shop = Sandbox::new(Workspace::in_place(dir.path().display().to_string()));
+        let environment = child_environment(&shop);
+        let value = |name: &str| {
+            environment
+                .iter()
+                .find(|(key, _)| key == name)
+                .map(|(_, value)| value.as_str())
+        };
+
+        assert_eq!(value("FACTORY_TLS_CERT"), Some(""));
+        assert_eq!(value("FACTORY_TLS_KEY"), Some(""));
+        assert_eq!(value("FACTORY_HOST"), Some("127.0.0.1"));
     }
 
     /// The crates were renamed at 1.0. A plan on a branch cut before that still
