@@ -21,7 +21,8 @@ const TICK_MS: u64 = 30_000;
 /// | under a minute | `just now` | still moving; a number here would be noise |
 /// | under an hour | `6m ago` | the range where quiet becomes suspicious |
 /// | under a day | `3h ago` | it stopped, and roughly when |
-/// | -- | `5d ago` | history |
+/// | under a year | `5d ago` | history |
+/// | -- | `2y ago` | an issue filed long before it came in |
 ///
 /// Empty for a moment nothing is known about, and that is deliberate: a plan
 /// recorded before the log was timed has no age, and every alternative --
@@ -49,7 +50,11 @@ pub(crate) fn since(now: Option<Timestamp>, at: Option<Timestamp>) -> String {
     if hours < 24 {
         return format!("{hours}h ago");
     }
-    format!("{}d ago", hours / 24)
+    let days = hours / 24;
+    if days < 365 {
+        return format!("{days}d ago");
+    }
+    format!("{}y ago", days / 365)
 }
 
 /// The rail's one clock, ticking every `TICK_MS`.
@@ -252,6 +257,9 @@ mod tests {
         assert_eq!(ago(23 * 3_600_000 + 3_599_000), "23h ago");
         assert_eq!(ago(24 * 3_600_000), "1d ago");
         assert_eq!(ago(5 * 86_400_000), "5d ago");
+        assert_eq!(ago(364 * 86_400_000), "364d ago");
+        assert_eq!(ago(365 * 86_400_000), "1y ago");
+        assert_eq!(ago(800 * 86_400_000), "2y ago");
     }
 
     /// Nothing known reads as nothing said.

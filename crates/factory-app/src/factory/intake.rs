@@ -394,6 +394,8 @@ pub struct Arrival {
     pub investigates: Option<InvestigatedStop>,
     /// What must finish before the order it becomes starts.
     pub depends_on: Vec<Dependency>,
+    /// When it was filed on GitHub, for one a source read there.
+    pub filed_at: Option<Timestamp>,
 }
 
 /// Records a new request for triage. `None` when it is already recorded --
@@ -459,6 +461,7 @@ fn receive_locked(
         not_duplicate_of: Vec::new(),
         unread: false,
         trouble: None,
+        filed_at: arrival.filed_at,
         received_at: at,
         updated_at: at,
     };
@@ -594,6 +597,7 @@ pub(crate) fn file_failed_update(
             filed_by: None,
             investigates: None,
             depends_on: Vec::new(),
+            filed_at: None,
         },
     )?;
     drop(k);
@@ -678,6 +682,7 @@ fn file_on(
                 filed_by: Some(item.id.clone()),
                 investigates: None,
                 depends_on: Vec::new(),
+                filed_at: None,
             },
         )?
         .ok_or("That request is already recorded.")?;
@@ -798,6 +803,7 @@ pub(super) fn investigate(item: &WorkItem) -> Result<Option<RequestId>, String> 
                     kind: *kind,
                     why: why.clone(),
                 }),
+                filed_at: None,
             },
         )?
         .ok_or("That stop is already recorded.")?;
@@ -983,6 +989,7 @@ pub fn order(project: &CityId, text: &str, after: &[String]) -> Result<Request, 
         filed_by: None,
         investigates: None,
         depends_on,
+        filed_at: None,
     };
     let request = receive_locked(&mut k, arrival)?;
     drop(k);
@@ -1063,6 +1070,7 @@ pub async fn review_pull_request(project: &CityId, number: u64) -> Result<WorkIt
         filed_by: None,
         investigates: None,
         depends_on: Vec::new(),
+        filed_at: None,
     })?
     .ok_or("That pull request is already taken in; see Intake.")?;
     dispatch(&received.id, Dispatch::DirectReview)
@@ -1270,6 +1278,7 @@ pub async fn fix_line(project: &CityId, pr: &External, title: &str, findings: &s
         passed_by_auto_run: None,
         confirmed: true,
         trouble: None,
+        filed_at: None,
         received_at: None,
         updated_at: None,
     };
@@ -1403,38 +1412,34 @@ async fn poll_all() -> Result<usize, String> {
     if root.as_os_str().is_empty() {
         return Ok(0);
     }
+    let sources: Vec<&SourceSpec> = file.sources.iter().filter(|s| s.enabled).collect();
+    // What went wrong, for each of `sources`.
+    let mut trouble = vec![Vec::new(); sources.len()];
     let mut arrived = 0;
-    for source in file.sources.iter().filter(|s| s.enabled) {
-        let mut trouble = Vec::new();
-        for (id, name, path) in projects.iter().filter(|(_, n, _)| source.covers(n)) {
-            if !path.join(".git").exists() {
-                if !source.projects.is_empty() {
-                    trouble.push(format!("{name} is not a git repository."));
-                }
-                continue;
-            }
-            let mut held = 0;
-            // One failing says nothing about the other: each is read on its own.
-            for kind in polled_kinds(source) {
-                match poll_source(source, *kind, id, path, file.most_open()).await {
-                    Ok((n, h)) => {
-                        arrived += n;
-                        held += h;
-                    }
-                    Err(e) if *kind == ExternalKind::Advisory => {
-                        trouble.push(format!("{name} security advisories: {e}"))
-                    }
-                    Err(e) => trouble.push(format!("{name}: {e}")),
-                }
-            }
-            if held > 0 {
-                trouble.push(format!(
-                    "{name}: holding {held} new at the limit of {} open; \
-                     more come in as open ones finish.",
-                    file.most_open()
-                ));
+    for (id, name, path) in &projects {
+        let covering: Vec<usize> = (0..sources.len())
+            .filter(|&n| sources[n].covers(name))
+            .collect();
+        if path.join(".git").exists() {
+            arrived += poll_project(
+                &sources,
+                &covering,
+                id,
+                name,
+                path,
+                file.most_open(),
+                &mut trouble,
+            )
+            .await;
+            continue;
+        }
+        for n in covering {
+            if !sources[n].projects.is_empty() {
+                trouble[n].push(format!("{name} is not a git repository."));
             }
         }
+    }
+    for (source, trouble) in sources.iter().zip(trouble) {
         desk().polls.insert(
             source.name.clone(),
             PollStatus {
@@ -1449,12 +1454,130 @@ async fn poll_all() -> Result<usize, String> {
     Ok(arrived)
 }
 
+/// Brings one project into line with GitHub, then takes in what is new from
+/// all of its sources together, oldest filed first, until `most_open` are
+/// open. `covering` are the `sources` that read it, and `trouble` is kept for
+/// each of those. Returns how many requests arrived.
+async fn poll_project(
+    sources: &[&SourceSpec],
+    covering: &[usize],
+    project: &CityId,
+    name: &str,
+    path: &Path,
+    most_open: usize,
+    trouble: &mut [Vec<String>],
+) -> usize {
+    // One failing says nothing about the others: each is read on its own.
+    let said = |kind: ExternalKind, e: String| match kind {
+        ExternalKind::Advisory => format!("{name} security advisories: {e}"),
+        _ => format!("{name}: {e}"),
+    };
+    let mut new: Vec<(usize, Found)> = Vec::new();
+    let mut longer = Vec::new();
+    for &n in covering {
+        for &kind in polled_kinds(sources[n]) {
+            let mut listing = match read_listing(sources[n], kind, project, path).await {
+                Ok(listing) => listing,
+                Err(e) => {
+                    trouble[n].push(said(kind, e));
+                    continue;
+                }
+            };
+            let listed = std::mem::take(&mut listing.listed);
+            for l in listed {
+                match follow(sources[n], &listing, l, project, path).await {
+                    Ok(found) => new.extend(found.map(|f| (n, f))),
+                    Err(e) => trouble[n].push(said(kind, e)),
+                }
+            }
+            if listing.more {
+                longer.push((n, listing));
+            }
+        }
+    }
+
+    // Only now is it known what GitHub closed, and so how much room there is.
+    for (n, listing) in longer {
+        let room = most_open.saturating_sub(open_in(project));
+        if room == 0 {
+            break;
+        }
+        let unseen = match unseen_backlog(sources[n], &listing, project, path).await {
+            Ok(unseen) => unseen,
+            // What the listing showed can still come in.
+            Err(e) => {
+                trouble[n].push(said(listing.kind, format!("the oldest were not read: {e}")));
+                continue;
+            }
+        };
+        // One that turns out to need nothing takes no room, so the next
+        // oldest is read in its place.
+        let mut found = 0;
+        for reference in unseen.iter().take(room.max(MOST_LOOKED_UP)) {
+            if found == room {
+                break;
+            }
+            // One that cannot be read is tried again on the next poll.
+            let Ok(l) = read_one(path, listing.kind, reference).await else {
+                continue;
+            };
+            match follow(sources[n], &listing, l, project, path).await {
+                Ok(Some(f)) => {
+                    found += 1;
+                    new.push((n, f));
+                }
+                Ok(None) => {}
+                Err(e) => trouble[n].push(said(listing.kind, e)),
+            }
+        }
+    }
+
+    new.sort_by_key(|(_, f)| (f.listed.filed_at, f.listed.number));
+    let mut arrived = 0;
+    let mut held = vec![0; sources.len()];
+    let mut full = false;
+    for (n, f) in new {
+        // Asked again: another source may have brought it in since.
+        let (local, action) = match decide_on(project, &f) {
+            Ok((local, Some(action))) if takes_in(&action) => (local, action),
+            Ok(_) => continue,
+            Err(e) => {
+                trouble[n].push(format!("{name}: {e}"));
+                continue;
+            }
+        };
+        if is_recorded(project, &arrival_key(&f, local.as_ref(), &action)) {
+            continue;
+        }
+        // Once one is held so is every later one, or room made meanwhile
+        // would go to a newer one.
+        full = full || open_in(project) >= most_open;
+        if full {
+            held[n] += 1;
+            continue;
+        }
+        match apply_sync(sources[n], project, f, local, action) {
+            Ok(came) => arrived += usize::from(came),
+            Err(e) => trouble[n].push(format!("{name}: {e}")),
+        }
+    }
+    for &n in covering {
+        if held[n] > 0 {
+            trouble[n].push(format!(
+                "{name}: holding {} new at the limit of {most_open} open; \
+                 the oldest come in as open ones finish.",
+                held[n]
+            ));
+        }
+    }
+    arrived
+}
+
 /// How many items a listing no longer shows one poll reads one by one. Each
 /// is a `gh` call; the rest wait for the next poll.
 const MOST_LOOKED_UP: usize = 20;
 
-/// What `source` takes in, in the order it is polled: advisories ahead of
-/// issues, so they get the room first.
+/// What `source` takes in.
 fn polled_kinds(source: &SourceSpec) -> &'static [ExternalKind] {
     match source.kind {
         SourceKind::GithubIssues if source.reads_advisories() => {
@@ -1466,19 +1589,35 @@ fn polled_kinds(source: &SourceSpec) -> &'static [ExternalKind] {
     }
 }
 
-/// Brings the factory into line with what GitHub says about the source's
-/// pull requests, issues or advisories, whichever `kind` is:
-/// [`factory_core::sync::reconcile`] decides, this reads and does. Returns
-/// how many requests arrived, and how many new ones were held back because
-/// `most_open` were already open.
-async fn poll_source(
+/// What one source shows of one kind of thing on a project's repository.
+struct Listing {
+    kind: ExternalKind,
+    /// What every key of this kind starts with, on this repository.
+    prefix: String,
+    /// Who `gh` is signed in as; empty when unread, or not a pull request.
+    viewer: String,
+    listed: Vec<github::Listed>,
+    /// The references GitHub listed as open.
+    shown: HashSet<String>,
+    /// GitHub gave as many as were asked for, so there may be older ones.
+    more: bool,
+}
+
+/// One thing on GitHub, and how it stands there.
+struct Found {
+    base: String,
+    listed: github::Listed,
+    remote: factory_core::sync::Remote,
+}
+
+/// Reads what `source` shows of `kind`, and what it no longer shows that the
+/// factory still has a stake in.
+async fn read_listing(
     source: &SourceSpec,
     kind: ExternalKind,
     project: &CityId,
     path: &Path,
-    most_open: usize,
-) -> Result<(usize, usize), String> {
-    let pull = kind == ExternalKind::PullRequest;
+) -> Result<Listing, String> {
     let (repository, mut listed) = match kind {
         ExternalKind::Issue => github::issues(path, &source.labels).await?,
         ExternalKind::Advisory => github::advisories(path).await?,
@@ -1486,10 +1625,9 @@ async fn poll_source(
             github::review_requests(path, source.kind == SourceKind::ReviewRequests).await?
         }
     };
-    // Oldest first, so a backlog held at the limit drains in order. Advisories
-    // have no number, and come in that order already.
-    listed.sort_by_key(|l| l.number);
     let prefix = format!("{}:{repository}#", kind.prefix());
+    // Every advisory is read, however many there are.
+    let more = kind != ExternalKind::Advisory && listed.len() >= github::MOST_POLLED;
 
     // What the listing no longer shows -- reviewed, closed, merged -- is
     // read one by one, while the factory still has a stake in it.
@@ -1502,104 +1640,156 @@ async fn poll_source(
         }
     }
 
-    let viewer = if pull {
+    let viewer = if kind == ExternalKind::PullRequest {
         github::viewer(path).await.unwrap_or_default()
     } else {
         String::new()
     };
-    let mut arrived = 0;
-    let mut held = 0;
-    for mut l in listed {
-        // Published is an advisory's proper end, not its closing: it starts
-        // nothing, and leaves an order under way to finish.
-        if l.state == github::PUBLISHED {
-            continue;
-        }
-        let base = format!("{prefix}{}", l.reference);
-        // The listing's reviews do not say which commit each was of; the
-        // REST API does. Asked only where the user has reviewed at all, or
-        // anyone has requested changes.
-        if pull
-            && l.reviews.iter().any(|r| {
-                (!viewer.is_empty() && r.author.eq_ignore_ascii_case(&viewer))
-                    || (l.decision == "CHANGES_REQUESTED" && r.state == "CHANGES_REQUESTED")
-            })
-        {
-            match github::reviews(path, l.number).await {
-                Ok(rows) => l.reviews = rows,
-                // Unread is no news: without the commits the reviews were
-                // of, nothing about this one is decided until a later poll.
-                Err(_) => continue,
-            }
-        }
-        // Only an advisory set aside as seen comes back on a new comment, so
-        // only then are they counted.
-        if kind == ExternalKind::Advisory && watched_as_seen(project, &base) {
-            match github::advisory_comments(path, &l.reference).await {
-                Ok(n) => l.comments = n,
-                Err(_) => continue,
-            }
-        }
-        let remote = factory_core::sync::Remote {
-            state: factory_core::sync::RemoteState::from_github(&l.state),
-            draft: l.draft,
-            head: l.head.clone(),
-            activity: l.comments,
-            reviewed: factory_core::sync::reviewed_at_head(&viewer, &l.head, &l.reviews, &l.said),
-            reviewed_since: factory_core::sync::latest_review_at(&viewer, &l.reviews),
-            awaiting_author: pull
-                && factory_core::sync::awaiting_author(
-                    &l.decision,
-                    &l.author,
-                    &l.head,
-                    &l.reviews,
-                    &l.said,
-                ),
-            heard_from_viewer: !viewer.is_empty()
-                && (l
-                    .reviews
-                    .iter()
-                    .any(|r| r.author.eq_ignore_ascii_case(&viewer))
-                    || l.said
-                        .iter()
-                        .any(|c| c.author.eq_ignore_ascii_case(&viewer))),
-        };
-        // A request still in intake follows GitHub too: one for something
-        // closed, merged, already reviewed, a draft or waiting on its author
-        // there is declined.
-        let settled = match remote.state {
-            factory_core::sync::RemoteState::Closed => Some(factory_core::sync::CLOSED_NOTE),
-            factory_core::sync::RemoteState::Merged => Some(factory_core::sync::MERGED_NOTE),
-            factory_core::sync::RemoteState::Open => match remote.reviewed {
-                Some(_) => Some("Already reviewed on GitHub."),
-                None if pull && remote.draft => Some(factory_core::sync::DRAFT_NOTE),
-                None if remote.awaiting_author => Some(factory_core::sync::AWAITING_NOTE),
-                None => None,
-            },
-        };
-        if let Some(reason) = settled {
-            decline_waiting(project, &base, reason)?;
-        }
-        if pull {
-            backfill_accepted(project, &base)?;
-        }
-        let local = {
-            let k = lock().map_err(|e| e.to_string())?;
-            factory_core::sync::Local::of(&k.items, project, &base).map(|(i, l)| (i.id.clone(), l))
-        };
-        let Some(action) = factory_core::sync::reconcile(&remote, local.as_ref().map(|(_, l)| l))
-        else {
-            continue;
-        };
-        if takes_in(&action) && !may_take_in(project, most_open) {
-            held += 1;
-            continue;
-        }
-        arrived += usize::from(apply_sync(
-            source, project, &base, l, &remote, local, action,
-        )?);
+    Ok(Listing {
+        kind,
+        prefix,
+        viewer,
+        listed,
+        shown,
+        more,
+    })
+}
+
+/// The references of what GitHub has open that `listing` was too short to
+/// show and the factory has never taken in, oldest filed first.
+async fn unseen_backlog(
+    source: &SourceSpec,
+    listing: &Listing,
+    project: &CityId,
+    path: &Path,
+) -> Result<Vec<String>, String> {
+    let open = github::oldest_open(
+        path,
+        listing.kind == ExternalKind::PullRequest,
+        &source.labels,
+        source.kind == SourceKind::ReviewRequests,
+    )
+    .await?;
+    Ok(open
+        .into_iter()
+        .map(|number| number.to_string())
+        .filter(|r| !listing.shown.contains(r))
+        .filter(|r| !is_known(project, &format!("{}{r}", listing.prefix)))
+        .collect())
+}
+
+/// Brings the factory into line with what GitHub says about one thing:
+/// [`factory_core::sync::reconcile`] decides, this reads and does. Returned
+/// when it would open new work, which the caller takes in as it has room.
+async fn follow(
+    source: &SourceSpec,
+    listing: &Listing,
+    mut l: github::Listed,
+    project: &CityId,
+    path: &Path,
+) -> Result<Option<Found>, String> {
+    let kind = listing.kind;
+    let viewer = &listing.viewer;
+    let pull = kind == ExternalKind::PullRequest;
+    // Published is an advisory's proper end, not its closing: it starts
+    // nothing, and leaves an order under way to finish.
+    if l.state == github::PUBLISHED {
+        return Ok(None);
     }
-    Ok((arrived, held))
+    let base = format!("{}{}", listing.prefix, l.reference);
+    // The listing's reviews do not say which commit each was of; the
+    // REST API does. Asked only where the user has reviewed at all, or
+    // anyone has requested changes.
+    if pull
+        && l.reviews.iter().any(|r| {
+            (!viewer.is_empty() && r.author.eq_ignore_ascii_case(viewer))
+                || (l.decision == "CHANGES_REQUESTED" && r.state == "CHANGES_REQUESTED")
+        })
+    {
+        match github::reviews(path, l.number).await {
+            Ok(rows) => l.reviews = rows,
+            // Unread is no news: without the commits the reviews were
+            // of, nothing about this one is decided until a later poll.
+            Err(_) => return Ok(None),
+        }
+    }
+    // Only an advisory set aside as seen comes back on a new comment, so
+    // only then are they counted.
+    if kind == ExternalKind::Advisory && watched_as_seen(project, &base) {
+        match github::advisory_comments(path, &l.reference).await {
+            Ok(n) => l.comments = n,
+            Err(_) => return Ok(None),
+        }
+    }
+    let remote = factory_core::sync::Remote {
+        state: factory_core::sync::RemoteState::from_github(&l.state),
+        draft: l.draft,
+        head: l.head.clone(),
+        activity: l.comments,
+        reviewed: factory_core::sync::reviewed_at_head(viewer, &l.head, &l.reviews, &l.said),
+        reviewed_since: factory_core::sync::latest_review_at(viewer, &l.reviews),
+        awaiting_author: pull
+            && factory_core::sync::awaiting_author(
+                &l.decision,
+                &l.author,
+                &l.head,
+                &l.reviews,
+                &l.said,
+            ),
+        heard_from_viewer: !viewer.is_empty()
+            && (l
+                .reviews
+                .iter()
+                .any(|r| r.author.eq_ignore_ascii_case(viewer))
+                || l.said.iter().any(|c| c.author.eq_ignore_ascii_case(viewer))),
+    };
+    // A request still in intake follows GitHub too: one for something
+    // closed, merged, already reviewed, a draft or waiting on its author
+    // there is declined.
+    let settled = match remote.state {
+        factory_core::sync::RemoteState::Closed => Some(factory_core::sync::CLOSED_NOTE),
+        factory_core::sync::RemoteState::Merged => Some(factory_core::sync::MERGED_NOTE),
+        factory_core::sync::RemoteState::Open => match remote.reviewed {
+            Some(_) => Some("Already reviewed on GitHub."),
+            None if pull && remote.draft => Some(factory_core::sync::DRAFT_NOTE),
+            None if remote.awaiting_author => Some(factory_core::sync::AWAITING_NOTE),
+            None => None,
+        },
+    };
+    if let Some(reason) = settled {
+        decline_waiting(project, &base, reason)?;
+    }
+    if pull {
+        backfill_accepted(project, &base)?;
+    }
+    let found = Found {
+        base,
+        listed: l,
+        remote,
+    };
+    match decide_on(project, &found)? {
+        (_, None) => Ok(None),
+        (_, Some(action)) if takes_in(&action) => Ok(Some(found)),
+        (local, Some(action)) => {
+            apply_sync(source, project, found, local, action)?;
+            Ok(None)
+        }
+    }
+}
+
+/// The newest item about a thing on GitHub, as reconciling reads it.
+type LocalItem = (WorkItemId, factory_core::sync::Local);
+
+/// What to do about `found`, given the newest item for it.
+fn decide_on(
+    project: &CityId,
+    found: &Found,
+) -> Result<(Option<LocalItem>, Option<factory_core::sync::Sync>), String> {
+    let k = lock().map_err(|e| e.to_string())?;
+    let local = factory_core::sync::Local::of(&k.items, project, &found.base)
+        .map(|(i, l)| (i.id.clone(), l));
+    let action = factory_core::sync::reconcile(&found.remote, local.as_ref().map(|(_, l)| l));
+    Ok((local, action))
 }
 
 /// Whether `action` opens new work, and so counts against the limit.
@@ -1608,11 +1798,34 @@ fn takes_in(action: &factory_core::sync::Sync) -> bool {
     matches!(action, Sync::Create | Sync::Reopen | Sync::Rereview { .. })
 }
 
-/// Whether `project` has room for another GitHub issue or pull request.
-fn may_take_in(project: &CityId, most_open: usize) -> bool {
+/// How many GitHub issues, pull requests and advisories `project` has open.
+/// Unread counts as full: nothing is taken in on a guess.
+fn open_in(project: &CityId) -> usize {
     lock()
-        .map(|k| factory_core::intake::open_external(&k.requests, &k.items, project) < most_open)
-        .unwrap_or(false)
+        .map(|k| factory_core::intake::open_external(&k.requests, &k.items, project))
+        .unwrap_or(usize::MAX)
+}
+
+/// Whether a request is recorded under exactly `key`, whatever became of it.
+fn is_recorded(project: &CityId, key: &str) -> bool {
+    lock().is_ok_and(|k| {
+        k.requests
+            .iter()
+            .any(|r| &r.project == project && r.external.as_ref().is_some_and(|e| e.key == key))
+    })
+}
+
+/// Whether the factory has ever had a request or an item about `base`.
+fn is_known(project: &CityId, base: &str) -> bool {
+    lock().is_ok_and(|k| {
+        factory_core::sync::Local::of(&k.items, project, base).is_some()
+            || k.requests.iter().any(|r| {
+                &r.project == project
+                    && r.external
+                        .as_ref()
+                        .is_some_and(|e| factory_core::sync::about(base, &e.key))
+            })
+    })
 }
 
 /// Whether the newest item about `base` was set aside as seen.
@@ -1690,17 +1903,38 @@ fn decline_waiting(project: &CityId, base: &str, reason: &str) -> Result<(), Str
     Ok(())
 }
 
+/// The key a request for `found` is recorded under, when `action` opens one.
+fn arrival_key(
+    found: &Found,
+    local: Option<&LocalItem>,
+    action: &factory_core::sync::Sync,
+) -> String {
+    use factory_core::sync::Sync;
+    let Found { base, remote, .. } = found;
+    match action {
+        Sync::Reopen => format!("{base}~{}", local.map(|(_, l)| l.number).unwrap_or(0)),
+        Sync::Rereview { .. } => {
+            factory_core::ReviewedMark::rereview_key(base, &remote.head, remote.activity)
+        }
+        _ => base.clone(),
+    }
+}
+
 /// Carries out what reconciling decided. Whether a request arrived.
 fn apply_sync(
     source: &SourceSpec,
     project: &CityId,
-    base: &str,
-    l: github::Listed,
-    remote: &factory_core::sync::Remote,
-    local: Option<(WorkItemId, factory_core::sync::Local)>,
+    found: Found,
+    local: Option<LocalItem>,
     action: factory_core::sync::Sync,
 ) -> Result<bool, String> {
     use factory_core::sync::Sync;
+    let key = arrival_key(&found, local.as_ref(), &action);
+    let Found {
+        base,
+        listed: l,
+        remote,
+    } = found;
     let mark = || factory_core::ReviewedMark {
         head: remote.head.clone(),
         comments: remote.activity,
@@ -1708,7 +1942,7 @@ fn apply_sync(
         seen_only: false,
     };
     let item = local.as_ref().map(|(id, _)| id.clone());
-    let arrive = |key: String, title: String, since: Option<String>| {
+    let arrive = |title: String, since: Option<String>| {
         receive(Arrival {
             project: project.clone(),
             source: source.name.clone(),
@@ -1729,26 +1963,16 @@ fn apply_sync(
             filed_by: None,
             investigates: None,
             depends_on: Vec::new(),
+            filed_at: l.filed_at,
         })
         .map(|r| r.is_some())
     };
     match action {
-        Sync::Create => arrive(base.to_string(), l.title.clone(), None),
-        Sync::Reopen => {
-            let n = local.as_ref().map(|(_, l)| l.number).unwrap_or(0);
-            arrive(
-                format!("{base}~{n}"),
-                format!("Reopened: {}", l.title),
-                None,
-            )
-        }
-        Sync::Rereview { since } => arrive(
-            factory_core::ReviewedMark::rereview_key(base, &remote.head, remote.activity),
-            format!("Re-review: {}", l.title),
-            Some(since),
-        ),
+        Sync::Create => arrive(l.title.clone(), None),
+        Sync::Reopen => arrive(format!("Reopened: {}", l.title), None),
+        Sync::Rereview { since } => arrive(format!("Re-review: {}", l.title), Some(since)),
         Sync::CreateReviewed => {
-            record_reviewed(source, project, base, &l, mark())?;
+            record_reviewed(source, project, &base, &l, mark())?;
             Ok(false)
         }
         Sync::MarkAndClose { verdict } => {

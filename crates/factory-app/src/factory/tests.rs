@@ -3089,6 +3089,174 @@ async fn an_issue_source_takes_in_security_advisories_too() {
     assert!(trouble.contains("security advisories"), "{trouble}");
 }
 
+/// `value` as filed on GitHub on `day`.
+fn filed_on(mut value: serde_json::Value, day: &str) -> serde_json::Value {
+    value["createdAt"] = format!("{day}T00:00:00Z").into();
+    value
+}
+
+fn pull_request(number: u64, day: &str) -> serde_json::Value {
+    let pull = serde_json::json!({
+        "number": number, "title": format!("Change {number}"), "body": "b", "labels": [],
+        "author": { "login": "author" }, "url": "u", "headRefOid": "h", "state": "OPEN",
+        "isDraft": false, "reviewDecision": "", "reviews": [], "comments": [],
+    });
+    filed_on(pull, day)
+}
+
+const ISSUES_THEN_PULLS: &str = "[[source]]\nname = \"Issues\"\nkind = \"github-issues\"\n\
+     [[source]]\nname = \"PRs\"\nkind = \"pull-requests\"\n";
+
+/// Issues, pull requests and advisories come in as one list by the date each
+/// was filed, whichever source is written first, and a place that frees up
+/// goes to the oldest one left -- even one freed by the same poll.
+#[tokio::test]
+async fn the_oldest_filed_comes_in_first_whatever_kind_it_is() {
+    let _gate = GLOBAL_KINGDOM.lock().await;
+    let floor = floor();
+    let gh = floor._dir.path().join("gh-dates");
+    let _fake = advisory_gh(&gh);
+    sources(&floor, &format!("most_open = 3\n{ISSUES_THEN_PULLS}"));
+    let issues = [
+        filed_on(issue(20, "Newest", "b"), "2026-01-09"),
+        filed_on(issue(12, "Middle", "b"), "2026-01-04"),
+        filed_on(issue(10, "Oldest", "b"), "2026-01-01"),
+    ];
+    write_json(gh.join("issues.json"), serde_json::json!(issues));
+    write_json(
+        gh.join("pulls.json"),
+        serde_json::json!([
+            pull_request(15, "2026-01-05"),
+            pull_request(11, "2026-01-02")
+        ]),
+    );
+    write_json(
+        gh.join("draft.json"),
+        serde_json::json!([advisory("GHSA-aaaa", "draft", 3)]),
+    );
+
+    assert_eq!(intake::poll().await, Ok(3));
+    let first = [
+        "issue:acme/testburg#10",
+        "pr:acme/testburg#11",
+        "advisory:acme/testburg#GHSA-aaaa",
+    ];
+    assert_eq!(keys(), first);
+    let filed = factory_core::range::parse_rfc3339_ms("2026-01-01T00:00:00Z").unwrap();
+    assert_eq!(requests()[0].filed_at, Some(factory_core::Timestamp(filed)));
+    let trouble = |n: usize| intake::overview().sources[n].trouble.clone().unwrap();
+    assert!(trouble(0).contains("holding 2 new"), "{}", trouble(0));
+    assert!(trouble(1).contains("holding 1 new"), "{}", trouble(1));
+
+    // Merged on GitHub: the pull request is read after the issues, yet the
+    // place it frees goes to the issue filed next.
+    let mut merged = pull_request(11, "2026-01-02");
+    merged["state"] = "MERGED".into();
+    write_json(gh.join("pr7.json"), merged);
+    write_json(
+        gh.join("pulls.json"),
+        serde_json::json!([pull_request(15, "2026-01-05")]),
+    );
+    assert_eq!(intake::poll().await, Ok(1));
+    assert_eq!(keys()[3..], ["issue:acme/testburg#12"]);
+
+    // One source that cannot be read holds up no other, and says so itself.
+    intake::decline(&requests()[0].id, "done").unwrap();
+    std::fs::write(gh.join("issues.json"), "not json").unwrap();
+    assert_eq!(intake::poll().await, Ok(1));
+    assert_eq!(keys()[4..], ["pr:acme/testburg#15"]);
+    assert!(trouble(0).contains("gh answered"), "{}", trouble(0));
+    assert_eq!(intake::overview().sources[1].trouble, None);
+}
+
+/// A listing shows the newest fifty. With more open than that, the oldest
+/// are found all the same, past those already dealt with; a project with
+/// fewer, or with no room, asks GitHub nothing more.
+#[tokio::test]
+async fn the_oldest_of_a_long_backlog_comes_in_first() {
+    let _gate = GLOBAL_KINGDOM.lock().await;
+    let floor = floor();
+    let gh = floor._dir.path().join("gh-backlog");
+    let _fake = advisory_gh(&gh);
+    let script = gh.join("gh");
+    let original = std::fs::read_to_string(&script).unwrap();
+    let d = gh.display();
+    std::fs::write(
+        &script,
+        original.replacen(
+            "case \"$*\" in\n",
+            &format!(
+                "case \"$*\" in\n\
+                 \"issue list\"*\"--limit 5000\"*) cat {d}/all.json; exit ;;\n\
+                 \"issue view\"*) cat {d}/issue-$3.json; exit ;;\n"
+            ),
+            1,
+        ),
+    )
+    .unwrap();
+    sources(&floor, &format!("most_open = 2\n{ISSUES_THEN_PULLS}"));
+    let counted = |n: u64| {
+        let day = format!("2026-{:02}-{:02}", n / 28 + 1, n % 28 + 1);
+        filed_on(issue(n, &format!("Report {n}"), "b"), &day)
+    };
+    // The newest fifty of `n` open, as `gh` lists them.
+    let newest =
+        |n: u64| serde_json::json!((1..=n).rev().take(50).map(counted).collect::<Vec<_>>());
+    let asked = |what: &str| {
+        let calls = std::fs::read_to_string(gh.join("calls")).unwrap();
+        calls.lines().filter(|c| c.contains(what)).count()
+    };
+
+    write_json(gh.join("issues.json"), newest(49));
+    assert_eq!(intake::poll().await, Ok(2));
+    assert_eq!(asked("--limit 5000"), 0, "the listing showed them all");
+    let decline_all = || {
+        for r in requests().iter().filter(|r| r.state.is_open()) {
+            intake::decline(&r.id, "done").unwrap();
+        }
+    };
+    decline_all();
+
+    // Ten more, so the oldest ten are out of sight: 1 and 2 are dealt with.
+    write_json(gh.join("issues.json"), newest(60));
+    write_json(
+        gh.join("all.json"),
+        serde_json::json!((1..=60).map(counted).collect::<Vec<_>>()),
+    );
+    for n in 3..=6 {
+        write_json(gh.join(format!("issue-{n}.json")), counted(n));
+    }
+    // Closed since it was listed: the next oldest comes in instead of it.
+    let mut closed = counted(3);
+    closed["state"] = "CLOSED".into();
+    write_json(gh.join("issue-3.json"), closed);
+    assert_eq!(intake::poll().await, Ok(2));
+    assert_eq!(
+        keys()[2..],
+        ["issue:acme/testburg#4", "issue:acme/testburg#5"]
+    );
+    assert_eq!(
+        asked("issue view"),
+        3,
+        "no more are read than there is room for"
+    );
+    assert_eq!(asked("--limit 5000"), 1);
+    // Those two are still open, and no longer in the listing.
+    assert_eq!(intake::poll().await, Ok(0));
+    assert_eq!(asked("--limit 5000"), 1, "full, so nothing more is asked");
+
+    // With the oldest unread, what the listing shows still comes in.
+    decline_all();
+    std::fs::write(gh.join("all.json"), "not json").unwrap();
+    assert_eq!(intake::poll().await, Ok(2));
+    assert_eq!(
+        keys()[4..],
+        ["issue:acme/testburg#11", "issue:acme/testburg#12"]
+    );
+    let trouble = intake::overview().sources[0].trouble.clone().unwrap();
+    assert!(trouble.contains("the oldest were not read"), "{trouble}");
+}
+
 /// A shipped advisory stays a draft until the user publishes it, so finished
 /// ones can fill the first page. New ones on the next page still arrive.
 #[tokio::test]

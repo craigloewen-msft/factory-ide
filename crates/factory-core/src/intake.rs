@@ -689,6 +689,10 @@ pub struct Request {
     /// Why triage itself failed last, if it did.
     #[serde(default)]
     pub trouble: Option<String>,
+    /// When it was filed where it came from, for one from GitHub. Read it
+    /// through [`Request::filed`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filed_at: Option<Timestamp>,
     #[serde(default)]
     pub received_at: Option<Timestamp>,
     #[serde(default)]
@@ -747,6 +751,18 @@ impl Request {
 
     pub fn number(&self) -> u64 {
         self.id.number().unwrap_or(0)
+    }
+
+    /// When it was filed: on GitHub for what came from there, and otherwise,
+    /// or when that was never recorded, when it came in.
+    pub fn filed(&self) -> Option<Timestamp> {
+        self.filed_at.or(self.received_at)
+    }
+
+    /// Sorts by when each was filed, oldest first: the order requests are
+    /// reviewed in.
+    pub fn sort_oldest_filed_first(requests: &mut [Request]) {
+        requests.sort_by_key(|r| (r.filed(), r.number()));
     }
 
     /// When it left intake: dispatched, declined or held as a duplicate. Each
@@ -1407,6 +1423,29 @@ mod tests {
         );
     }
 
+    /// One saved before filing dates were kept goes by when it came in.
+    #[test]
+    fn requests_sort_by_when_they_were_filed() {
+        let numbered = |n, filed: Option<i64>, received| {
+            let mut r = request(RequestState::Triaging);
+            r.id = RequestId::numbered(n);
+            r.filed_at = filed.map(Timestamp);
+            r.received_at = Some(Timestamp(received));
+            r
+        };
+        let old = request(RequestState::Triaging);
+        assert_eq!((old.filed_at, old.filed()), (None, Some(Timestamp(100))));
+        let mut all = vec![
+            numbered(1, None, 500),
+            numbered(2, Some(300), 600),
+            numbered(4, Some(200), 700),
+            numbered(3, Some(200), 700),
+        ];
+        Request::sort_oldest_filed_first(&mut all);
+        let order: Vec<u64> = all.iter().map(Request::number).collect();
+        assert_eq!(order, [3, 4, 2, 1]);
+    }
+
     #[test]
     fn requests_filed_by_projects_are_not_a_source_to_configure() {
         let text = "[[source]]\nname = \"x\"\nkind = \"agent-report\"\n";
@@ -1441,6 +1480,7 @@ mod tests {
             not_duplicate_of: Vec::new(),
             unread: false,
             trouble: None,
+            filed_at: None,
             received_at: None,
             updated_at: None,
         };
@@ -1561,6 +1601,7 @@ mod tests {
             not_duplicate_of: Vec::new(),
             unread: false,
             trouble: None,
+            filed_at: None,
             received_at: None,
             updated_at: None,
         };

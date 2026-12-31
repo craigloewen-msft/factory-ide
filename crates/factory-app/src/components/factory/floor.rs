@@ -115,10 +115,13 @@ pub fn Floor() -> impl IntoView {
     let requests = Memo::new(move |_| {
         let project = state.project.get();
         state.requests.with(|rs| {
-            rs.iter()
+            let mut rs: Vec<_> = rs
+                .iter()
                 .filter(|r| project.includes(&r.project))
                 .cloned()
-                .collect::<Vec<_>>()
+                .collect();
+            Request::sort_oldest_filed_first(&mut rs);
+            rs
         })
     });
 

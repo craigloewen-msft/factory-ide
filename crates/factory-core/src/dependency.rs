@@ -497,6 +497,7 @@ mod tests {
             not_duplicate_of: Vec::new(),
             unread: false,
             trouble: None,
+            filed_at: None,
             received_at: None,
             updated_at: None,
         }

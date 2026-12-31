@@ -19,7 +19,10 @@
 //! Every ordinary absence -- no `gh`, not logged in, no GitHub remote -- is an
 //! [`PullRequestList::Unavailable`] with what to do about it, never an `Err`.
 
-use factory_core::{PullRequest, PullRequestList, ReviewComment, ReviewDecision, ReviewEvent};
+use factory_core::range::parse_rfc3339_ms;
+use factory_core::{
+    PullRequest, PullRequestList, ReviewComment, ReviewDecision, ReviewEvent, Timestamp,
+};
 use serde_json::Value;
 use std::path::Path;
 use std::time::Duration;
@@ -155,7 +158,7 @@ pub async fn discussion(city_root: &Path, number: u64) -> Result<factory_core::D
     )
     .await?;
     let mut d = parse_discussion(&json)?;
-    d.fetched_at = factory_core::Timestamp::now();
+    d.fetched_at = Timestamp::now();
     Ok(d)
 }
 
@@ -878,6 +881,8 @@ pub struct Listed {
     pub author: String,
     pub labels: Vec<String>,
     pub url: String,
+    /// When it was filed on GitHub.
+    pub filed_at: Option<Timestamp>,
     /// A pull request's head commit. Empty for an issue.
     pub head: String,
     /// How many comments and reviews it has. Zero for an advisory:
@@ -896,9 +901,9 @@ pub struct Listed {
 
 /// What intake asks `gh` for about a pull request.
 const PR_FIELDS: &str =
-    "number,title,body,author,labels,url,headRefOid,comments,reviews,state,isDraft,reviewDecision";
+    "number,title,body,author,labels,url,createdAt,headRefOid,comments,reviews,state,isDraft,reviewDecision";
 /// What intake asks `gh` for about an issue.
-const ISSUE_FIELDS: &str = "number,title,body,author,labels,url,state,comments";
+const ISSUE_FIELDS: &str = "number,title,body,author,labels,url,createdAt,state,comments";
 
 /// The login `gh` is signed in as: whose reviews count as the user's.
 pub async fn viewer(city_root: &Path) -> Result<String, String> {
@@ -1050,6 +1055,7 @@ fn advisory(v: &Value) -> Option<Listed> {
         author: text(v, &["author", "login"]),
         labels: Vec::new(),
         url: text(v, &["html_url"]),
+        filed_at: time(v, "created_at"),
         head: String::new(),
         comments: 0,
         state: match text(v, &["state"]).as_str() {
@@ -1066,12 +1072,68 @@ fn advisory(v: &Value) -> Option<Listed> {
 }
 
 /// How many issues or pull requests one poll asks for.
-const MOST_POLLED: &str = "50";
+pub const MOST_POLLED: usize = 50;
+
+/// How many [`oldest_open`] asks for: more than any project has open.
+const MOST_OPEN_LISTED: &str = "5000";
+
+/// The numbers of every open issue or pull request (`pull`), oldest filed
+/// first, narrowed as [`issues`] and [`review_requests`] narrow theirs. A pull
+/// request that needs no review yet -- a draft, or with changes requested --
+/// is left out. Reads no bodies or comments, so a backlog the size of
+/// microsoft/WSL's answers in seconds.
+pub async fn oldest_open(
+    city_root: &Path,
+    pull: bool,
+    labels: &[String],
+    asked_of_me: bool,
+) -> Result<Vec<u64>, String> {
+    let repository = repository(city_root).await?;
+    let (what, fields) = if pull {
+        ("pr", "number,createdAt,isDraft,reviewDecision")
+    } else {
+        ("issue", "number,createdAt")
+    };
+    let mut args = vec![
+        what,
+        "list",
+        "--repo",
+        &repository,
+        "--state",
+        "open",
+        "--limit",
+        MOST_OPEN_LISTED,
+        "--json",
+        fields,
+    ];
+    for label in labels {
+        args.extend(["--label", label]);
+    }
+    if asked_of_me {
+        // GitHub's search stops at a thousand: they had better be the oldest.
+        args.extend(["--search", "review-requested:@me sort:created-asc"]);
+    }
+    parse_oldest_open(&gh(city_root, &args).await?)
+}
+
+fn parse_oldest_open(json: &str) -> Result<Vec<u64>, String> {
+    let rows: Vec<Value> = serde_json::from_str(json)
+        .map_err(|e| format!("gh answered with something that is not a list: {e}"))?;
+    let mut open: Vec<_> = rows
+        .iter()
+        .filter(|v| v.get("isDraft").and_then(Value::as_bool) != Some(true))
+        .filter(|v| text(v, &["reviewDecision"]) != "CHANGES_REQUESTED")
+        .filter_map(|v| Some((time(v, "createdAt"), v.get("number")?.as_u64()?)))
+        .collect();
+    open.sort_unstable();
+    Ok(open.into_iter().map(|(_, number)| number).collect())
+}
 
 /// Open issues on the project's repository carrying every one of `labels`.
 /// Returns the repository's name with them.
 pub async fn issues(city_root: &Path, labels: &[String]) -> Result<(String, Vec<Listed>), String> {
     let repository = repository(city_root).await?;
+    let limit = MOST_POLLED.to_string();
     let mut args = vec![
         "issue",
         "list",
@@ -1080,7 +1142,7 @@ pub async fn issues(city_root: &Path, labels: &[String]) -> Result<(String, Vec<
         "--state",
         "open",
         "--limit",
-        MOST_POLLED,
+        &limit,
         "--json",
         ISSUE_FIELDS,
     ];
@@ -1099,6 +1161,7 @@ pub async fn review_requests(
     asked_of_me: bool,
 ) -> Result<(String, Vec<Listed>), String> {
     let repository = repository(city_root).await?;
+    let limit = MOST_POLLED.to_string();
     let mut args = vec![
         "pr",
         "list",
@@ -1107,7 +1170,7 @@ pub async fn review_requests(
         "--state",
         "open",
         "--limit",
-        MOST_POLLED,
+        &limit,
         "--json",
         PR_FIELDS,
     ];
@@ -1154,6 +1217,7 @@ pub(crate) fn parse_listed(json: &str) -> Result<Vec<Listed>, String> {
                     .and_then(Value::as_str)
                     .unwrap_or_default()
                     .to_string(),
+                filed_at: time(v, "createdAt"),
                 head: v
                     .get("headRefOid")
                     .and_then(Value::as_str)
@@ -1194,6 +1258,11 @@ fn text(v: &Value, path: &[&str]) -> String {
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_string()
+}
+
+/// The time GitHub gives at `key` in `v`, if it can be read.
+fn time(v: &Value, key: &str) -> Option<Timestamp> {
+    parse_rfc3339_ms(v.get(key)?.as_str()?).map(Timestamp)
 }
 
 /// The rows of the array `key` in `v`, or none.
@@ -1753,6 +1822,18 @@ mod tests {
         assert_eq!(r.reviews[0].at, "T2");
         let bare = parse_listed(r#"[{"number":4,"title":"t"}]"#).unwrap();
         assert!(bare[0].state.is_empty() && bare[0].reviews.is_empty() && !bare[0].draft);
+    }
+
+    #[test]
+    fn everything_open_is_listed_oldest_filed_first() {
+        let json = r#"[
+            {"number":9,"createdAt":"2026-01-01T00:00:00Z","isDraft":false,"reviewDecision":""},
+            {"number":8,"createdAt":"2025-01-01T00:00:00Z","isDraft":true,"reviewDecision":""},
+            {"number":7,"createdAt":"2025-02-01T00:00:00Z","isDraft":false,
+             "reviewDecision":"CHANGES_REQUESTED"},
+            {"number":12,"createdAt":"2024-01-01T00:00:00Z"}]"#;
+        assert_eq!(parse_oldest_open(json), Ok(vec![12, 9]));
+        assert!(parse_oldest_open("{}").is_err());
     }
 
     #[test]

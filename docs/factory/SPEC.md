@@ -138,6 +138,11 @@ Each `Source` has a **default line**, a **trust level** (trusted / untrusted)
 and a **filter** (labels, repos, error-rate threshold, branch). Intake turns
 every signal into a `Request` and keeps the raw payload.
 
+What a project's GitHub sources find is taken in as one list, by the date each
+was filed, **oldest first**, whichever source or kind it is, until the project
+has `most_open` open. The Intake page and the Floor show what is open in the
+same order.
+
 | Source | First version | Trust | Default line |
 |---|---|---|---|
 | Manual "+ Work order" | P1 | trusted | chosen by triage |

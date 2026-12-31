@@ -40,6 +40,15 @@ fn in_tab(r: &Request, tab: &str) -> bool {
     }
 }
 
+/// Puts `list`, newest arrival first, in the order `tab` shows it: what is
+/// still open by when it was filed, oldest first, and history as it is.
+fn in_order(mut list: Vec<Request>, tab: &str) -> Vec<Request> {
+    if TABS.iter().any(|(key, _)| *key == tab) {
+        Request::sort_oldest_filed_first(&mut list);
+    }
+    list
+}
+
 // A linked request may first arrive on a later poll, already in history. One
 // the user is `settling` leaves the tab without taking the page with it.
 fn active_tab(
@@ -280,7 +289,7 @@ pub fn IntakePage() -> impl IntoView {
     let tab = active_tab(preferred, current, settling);
     let shown = Memo::new(move |_| {
         let tab = tab.get();
-        mine.get()
+        in_order(mine.get(), tab)
             .into_iter()
             .filter(|r| in_tab(r, tab))
             .collect::<Vec<_>>()
@@ -306,7 +315,8 @@ pub fn IntakePage() -> impl IntoView {
             });
             // Unless he has already opened something else.
             if chosen.get_untracked().as_ref() == Some(&id) {
-                let next = mine.with_untracked(|all| next_to_review(all, tab.get_untracked(), &id));
+                let tab = tab.get_untracked();
+                let next = next_to_review(&in_order(mine.get_untracked(), tab), tab, &id);
                 set_chosen.set(next.clone());
                 if next.is_some() {
                     scroll_to_open_request();
@@ -411,6 +421,7 @@ pub fn IntakePage() -> impl IntoView {
                 };
                 let triage = r.triage.clone();
                 let received = r.received_at;
+                let filed = r.filed_at;
                 let unread = r.is_unread_duplicate();
                 let detail = {
                     let sel = sel.clone();
@@ -450,6 +461,9 @@ pub fn IntakePage() -> impl IntoView {
                                 })}
                                 {filed_by(&r)}
                                 {(r.trust == Trust::Untrusted).then_some(" \u{b7} untrusted")}
+                                {filed.map(|_| view! {
+                                    " \u{b7} filed "<Ago at=filed now=clock/>
+                                })}
                                 {received.map(|_| view! {
                                     " \u{b7} came in "<Ago at=received now=clock/>
                                 })}
@@ -1380,6 +1394,7 @@ mod tests {
             not_duplicate_of: Vec::new(),
             unread: false,
             trouble: None,
+            filed_at: None,
             received_at: None,
             updated_at: None,
         }
@@ -1459,6 +1474,33 @@ mod tests {
         assert_eq!(next("duplicate", 1), None);
         let last = [numbered(2, needs_you())];
         assert_eq!(next_to_review(&last, "open", &RequestId::numbered(2)), None);
+    }
+
+    #[test]
+    fn open_tabs_go_by_date_filed_and_history_by_arrival() {
+        let filed = |n, at| Request {
+            id: RequestId::numbered(n),
+            filed_at: Some(factory_core::Timestamp(at)),
+            ..request(RequestState::NeedsYou { why: "w".into() })
+        };
+        // Newest arrival first, as the page holds them.
+        let list = vec![filed(3, 20), filed(2, 10), filed(1, 30)];
+        let order = |tab| {
+            let list = in_order(list.clone(), tab);
+            list.iter().map(Request::number).collect::<Vec<_>>()
+        };
+        for (tab, _) in TABS {
+            assert_eq!(order(tab), [2, 3, 1], "{tab}");
+        }
+        for (tab, _) in HISTORY {
+            assert_eq!(order(tab), [3, 2, 1], "{tab}");
+        }
+        let open = in_order(list.clone(), "open");
+        assert_eq!(
+            next_to_review(&open, "open", &RequestId::numbered(2)),
+            Some(RequestId::numbered(3)),
+            "finishing one opens the next oldest"
+        );
     }
 
     #[test]

@@ -139,7 +139,11 @@ crates/
                     (file_failed_update)
                     And the GitHub projects no source reads (uncovered).
                     An issue source reads the repository's open security
-                    advisories too; their fixes are never pushed
+                    advisories too; their fixes are never pushed.
+                    A project's sources are read together and taken in by
+                    the date filed, oldest first, up to most_open
+                    (poll_project); past the 50 a listing shows, one light
+                    call finds the oldest (unseen_backlog)
     factory_api.rs  The work-item, intake, remedy and plant server fns the
                     factory screens use                  (both targets)
     events.rs       Publishing a plan's changes to its watchers, and a digest
