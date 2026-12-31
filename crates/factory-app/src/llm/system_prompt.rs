@@ -139,7 +139,11 @@ impl SystemPrompt {
             permissions: permissions_block(permissions, approved),
             guidance: discover_guidance(root, kingdom_root),
             skills: crate::skills::discover(root),
-            shared_machine: shared_machine_block(isolation),
+            shared_machine: format!(
+                "{}\n\n{}",
+                shared_machine_block(isolation),
+                temporary_files_block(plan, isolation, root)
+            ),
             services: services_block_in(plan, city_root, isolation),
             notes: notes_block(&city.name),
         }
@@ -364,6 +368,49 @@ fn shared_machine_block(isolation: factory_core::Isolation) -> String {
          If a port you need is already taken, say so rather than working \
          around it."
             .to_string()
+    }
+}
+
+/// Where scratch files go, worded for the `/tmp` this plan really has: two
+/// agents that both write `/tmp/core.py` otherwise run each other's.
+fn temporary_files_block(
+    plan: &factory_core::PlanId,
+    isolation: factory_core::Isolation,
+    workspace: &Path,
+) -> String {
+    use crate::namespaces::tmp::{private_folder, TempFiles, MACHINE_TMP};
+
+    // As the file tools take it.
+    let named = |dir: &Path| {
+        dir.strip_prefix(workspace)
+            .unwrap_or(dir)
+            .display()
+            .to_string()
+    };
+    if crate::windows::project(workspace).is_some() {
+        return format!(
+            "On temporary files. `/tmp` is shared with other work orders, and one that picks \
+             the same file name would overwrite yours. Put scratch files in `{}/` in this \
+             workspace instead, and make that folder first. Delete only what you created.",
+            named(&private_folder(plan, workspace))
+        );
+    }
+    match crate::namespaces::temp_files_of(plan, isolation, workspace) {
+        TempFiles::Sealed => "On temporary files. `/tmp` is private to this work order and its \
+             helpers, so put scratch files there under any name. The file tools cannot reach it."
+            .to_string(),
+        TempFiles::Private(dir) => format!(
+            "On temporary files. `/tmp` is private to this work order and its helpers, so put \
+             scratch files there under any name. The file tools reach the same folder as `{}/`. \
+             The machine's own `/tmp` is read-only at `{MACHINE_TMP}`: look there for a file \
+             the user says is in `/tmp`. Delete only what you created.",
+            named(&dir)
+        ),
+        TempFiles::Own(_) => "On temporary files. `/tmp` is shared with other work orders, and \
+             one that picks the same file name would overwrite yours. Put scratch files in \
+             `$TMPDIR`, a folder of your own that `mktemp` uses too, and never directly in \
+             `/tmp`. Delete only what you created."
+            .to_string(),
     }
 }
 
@@ -1376,6 +1423,33 @@ mod tests {
                 "{isolation:?} shares no process table with the user"
             );
         }
+    }
+
+    /// A plan is told where its scratch files go, and only a plan that has a
+    /// `/tmp` of its own is told to use that.
+    #[test]
+    fn a_plan_is_told_where_its_scratch_files_go() {
+        use factory_core::Isolation;
+
+        let said = |isolation| {
+            temporary_files_block(
+                &factory_core::PlanId::new("plan-told-of-tmp"),
+                isolation,
+                Path::new("/dev/city"),
+            )
+        };
+        let isolated = said(Isolation::Isolated);
+        assert!(isolated.contains("`/tmp` is private"), "{isolated}");
+        assert!(
+            isolated.contains("`.kingdom/tmp/plan-told-of-tmp/`"),
+            "{isolated}"
+        );
+        let sealed = said(Isolation::Sealed);
+        assert!(sealed.contains("`/tmp` is private"), "{sealed}");
+        assert!(!sealed.contains(crate::namespaces::tmp::MACHINE_TMP));
+        let shared = said(Isolation::Shared);
+        assert!(shared.contains("never directly in `/tmp`"), "{shared}");
+        assert!(shared.contains("$TMPDIR"), "{shared}");
     }
 
     /// The agent is asked to batch calls that do not depend on each other.

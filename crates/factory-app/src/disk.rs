@@ -344,6 +344,13 @@ pub async fn remove_worktree(project: &Path, tree: &Path) -> Result<()> {
         Some(_) => Some(in_use(tree).write_owned().await),
         None => None,
     };
+    if windows::project(tree).is_none() {
+        let tmp = tree.join(".kingdom/tmp");
+        let _ = tokio::task::spawn_blocking(move || {
+            crate::namespaces::tmp::make_removable(&tmp);
+        })
+        .await;
+    }
     let path = tree.to_string_lossy();
     let out = git(project, &["worktree", "remove", "--force", &path]).await?;
     if out.success {

@@ -472,7 +472,7 @@ pub(crate) fn home_directory() -> String {
 ///
 /// `/tmp` inside a sealed plan is a private tmpfs, which is what stops two
 /// plans colliding over a scratch file. This is the deliberate exception.
-fn tmux_socket_dir() -> PathBuf {
+pub(super) fn tmux_socket_dir() -> PathBuf {
     let uid = unsafe { libc::getuid() };
     std::env::temp_dir().join(format!("kingdom-tmux-{uid}"))
 }
@@ -633,7 +633,7 @@ const SLIRP_RESOLVER: &str = "10.0.2.3";
 /// quote. Hand-rolled because the alternative is a dependency for six lines,
 /// and the rule is the whole of POSIX quoting: inside `'...'` everything is
 /// literal, so only `'` itself has to be broken out.
-fn shell_quote(value: &str) -> String {
+pub(super) fn shell_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', r"'\''"))
 }
 
@@ -1652,6 +1652,77 @@ mod live {
         let _ = std::fs::remove_dir_all(std::env::temp_dir().join("kingdom-sealed-toolchain"));
     }
 
+    /// Two plans that pick the same scratch name in `/tmp` each keep their own.
+    ///
+    /// They used to share the machine's: one plan's script replaced another's
+    /// between two of its commands, and was then applied to the wrong worktree.
+    /// Through the `bash` tool, because that is how an agent gets there.
+    #[tokio::test]
+    #[ignore = "creates a real namespace; needs unshare, nsenter and user namespaces"]
+    async fn two_plans_do_not_share_a_scratch_file_in_tmp() {
+        use crate::tools::Tool as _;
+        use factory_core::ToolOutcome;
+
+        let scratch = format!("/tmp/factory-scratch-{}.py", uuid::Uuid::new_v4());
+        let mut plans = Vec::new();
+        for name in ["first", "second"] {
+            let dir = tempfile::tempdir().unwrap();
+            let workspace = dir.path().canonicalize().unwrap();
+            let plan = PlanId::new(format!("plan-tmp-{name}-{}", uuid::Uuid::new_v4()));
+            let request = crate::namespaces::Request {
+                workspace: workspace.clone(),
+                ..crate::namespaces::Request::network_only()
+            };
+            crate::namespaces::ensure(&plan, &request)
+                .await
+                .expect("a namespace must come up");
+            let shop = crate::tools::Sandbox::new(factory_core::Workspace::in_place(
+                workspace.to_string_lossy(),
+            ))
+            .for_plan(plan)
+            .walled_off_by(Isolation::Isolated);
+            plans.push((name, shop, dir));
+        }
+
+        // Both write before either reads, as two agents working at once do.
+        let mut ran = Vec::new();
+        for (name, shop, _) in &plans {
+            let cmd = format!("echo 'edits of the {name} plan' > {scratch}");
+            ran.push(
+                crate::tools::bash::Bash
+                    .run(serde_json::json!({ "cmd": cmd }), shop)
+                    .await,
+            );
+        }
+        for (_, shop, _) in &plans {
+            let cmd = format!("cat {scratch} > applied");
+            ran.push(
+                crate::tools::bash::Bash
+                    .run(serde_json::json!({ "cmd": cmd }), shop)
+                    .await,
+            );
+        }
+
+        let on_the_machine = std::path::Path::new(&scratch).exists();
+        let _ = std::fs::remove_file(&scratch);
+        for (_, shop, _) in &plans {
+            crate::namespaces::shutdown(shop.plan());
+        }
+
+        for outcome in ran {
+            assert!(matches!(outcome, ToolOutcome::Done { .. }), "{outcome:?}");
+        }
+        for (name, _, dir) in &plans {
+            let applied = std::fs::read_to_string(dir.path().join("applied")).unwrap();
+            assert_eq!(
+                applied.trim(),
+                format!("edits of the {name} plan"),
+                "the {name} plan applied another plan's scratch file to its worktree"
+            );
+        }
+        assert!(!on_the_machine, "a plan's scratch file is its own");
+    }
+
     /// A plan with only a network of its own still has the user's filesystem.
     ///
     /// The other half of the ladder, and worth pinning because the two modes
@@ -1661,8 +1732,13 @@ mod live {
     #[ignore = "creates a real namespace; needs unshare, nsenter and user namespaces"]
     async fn a_network_only_plan_still_sees_the_machine() {
         let plan = PlanId::new("plan-network-only-live-test");
+        let dir = tempfile::tempdir().unwrap();
+        let request = crate::namespaces::Request {
+            workspace: dir.path().canonicalize().unwrap(),
+            ..crate::namespaces::Request::network_only()
+        };
 
-        crate::namespaces::ensure(&plan, &crate::namespaces::Request::network_only())
+        crate::namespaces::ensure(&plan, &request)
             .await
             .expect("a network namespace must come up");
 

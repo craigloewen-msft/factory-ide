@@ -372,7 +372,7 @@ and the user's terminal all prepend `namespaces::enter_prefix`, which is **empty
 for a shared-network plan** — that emptiness is what makes the shared path
 behave exactly as it did before this existed.
 
-Eight things learned by running it:
+Nine things learned by running it:
 
 - **`nsenter` needs `--preserve-credentials`.** Re-entering a namespace you made
   yourself otherwise fails with `setgroups failed`. A test pins the flag: its
@@ -415,12 +415,25 @@ Eight things learned by running it:
     process group, or by whoever still holds the profile.
   - A process id means nothing without its table. Browser profiles and the
     holder's pidfile record both, because a copy of the factory rehearsed inside
-    a plan shares `/tmp` and the runtime directory but not the numbers.
+    a plan shares the runtime directory but not the numbers.
   - The plan's tmux starts without the user's session bus. tmux asks systemd
     there to move each new pane by its process id, and systemd moved unrelated
     processes of the user's that had the same number.
   - The holder ignores the signal that stops everything else, so `main` calls
     `namespaces::shutdown_all` on the way out, except into an update.
+- **Every plan has temporary files of its own** (`namespaces/tmp.rs`). Two
+  agents each wrote `/tmp/core.py`, and one applied the other's edits to its own
+  worktree. The holder mounts `<workspace>/.kingdom/tmp/<plan>/` over `/tmp`,
+  and a plan whose mount fails is refused. A `TMPDIR` in the workspace is not
+  enough: agents type `/tmp` themselves, and Cargo and Git take a project in
+  there for part of the worktree. The tmux sockets, the display's, whatever in
+  `/tmp` the server's environment names, and a project that is in `/tmp` stay at
+  their usual paths. The rest of the machine's `/tmp` is read-only at
+  `/tmp/.machine`. A plan on the machine's network has no mount namespace, so it
+  gets a `TMPDIR` in `/tmp/factory-tmp-<uid>/` and is told to use it. There
+  `sccache` runs through a wrapper that keeps the server's own `TMPDIR`, because
+  its daemon outlives the plan that started it. The files go when the plan lands
+  or is archived.
 - **Teardown is defined over the namespace, not over a list of pids.** A
   namespace dies when its *last* process does, so one survivor keeps it alive
   for the life of the machine. Killing the holder ends the plan's process table,

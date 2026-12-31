@@ -70,6 +70,7 @@
 pub mod handover;
 pub mod mount;
 pub mod net;
+pub mod tmp;
 
 use factory_core::PlanId;
 use std::collections::HashMap;
@@ -124,6 +125,9 @@ pub struct Namespace {
     /// Where `cargo` keeps its downloads in here, for a sealed Rust worktree.
     /// See [`mount::private_cargo_home`].
     cargo_home: Option<PathBuf>,
+    /// The folder mounted over `/tmp` in here. `None` for a sealed plan, whose
+    /// `/tmp` is private anyway, and for a namespace made before there was one.
+    tmp: Option<PathBuf>,
 }
 
 /// The variable telling a plan's commands where its block of ports that keep
@@ -276,6 +280,35 @@ pub fn holder_ns(plan: &PlanId) -> Option<PathBuf> {
     let registry = lock();
     let namespace = registry.get(&owner)?;
     std::fs::read_link(format!("/proc/{}/ns/net", namespace.holder)).ok()
+}
+
+/// Where the temporary files of a plan in `workspace` are, or will be once it
+/// has a namespace. A subagent's are with its parent's, in the same `/tmp`.
+///
+/// Reads the plan's record, so never call it holding the factory's lock.
+pub fn temp_files_of(
+    plan: &PlanId,
+    isolation: factory_core::Isolation,
+    workspace: &Path,
+) -> tmp::TempFiles {
+    use tmp::TempFiles;
+
+    let owner = owner_of(plan);
+    if let Some(namespace) = lock().get(&owner) {
+        return match &namespace.tmp {
+            _ if namespace.scratch.is_some() => TempFiles::Sealed,
+            Some(dir) => TempFiles::Private(dir.clone()),
+            // Made by a version that left it the machine's `/tmp`.
+            None => TempFiles::Own(tmp::own_folder(&owner)),
+        };
+    }
+    match isolation {
+        factory_core::Isolation::Sealed => TempFiles::Sealed,
+        factory_core::Isolation::Isolated => {
+            TempFiles::Private(tmp::private_folder(&owner, workspace))
+        }
+        factory_core::Isolation::Shared => TempFiles::Own(tmp::own_folder(&owner)),
+    }
 }
 
 impl Namespace {
@@ -544,6 +577,7 @@ mod tests {
             scratch: None,
             host_ports: None,
             cargo_home: None,
+            tmp: None,
         };
         let prefix = namespace.enter_prefix(None);
 
@@ -636,6 +670,7 @@ mod tests {
                 scratch: None,
                 host_ports: Some(20_000),
                 cargo_home: None,
+                tmp: None,
             },
         );
 
@@ -652,6 +687,16 @@ mod tests {
             enter_prefix(&parent_id),
             "and must land in exactly the network its parent is in, not a second one"
         );
+
+        // Its scratch files are its parent's too. That namespace has no `/tmp`,
+        // so it is one from before they did, and must not be called private.
+        let files =
+            |plan| temp_files_of(plan, factory_core::Isolation::Isolated, Path::new("/work"));
+        assert_eq!(
+            files(&subagent_id),
+            tmp::TempFiles::Own(tmp::own_folder(&parent_id))
+        );
+        assert_eq!(files(&subagent_id), files(&parent_id));
 
         // Leave the process-global registries as they were found: these are
         // shared with every other test in this binary.

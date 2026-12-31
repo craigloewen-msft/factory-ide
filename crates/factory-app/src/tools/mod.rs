@@ -861,6 +861,12 @@ fn normalise(path: &Path) -> PathBuf {
 /// The merges in a pull request's fix are pushed as they are -- see
 /// [`fix_environment`].
 ///
+/// # Temporary files
+///
+/// `TMPDIR` is the plan's private `/tmp`, or where it has none a folder of its
+/// own -- see [`crate::namespaces::tmp`]. Not on Windows, whose Git Bash has a
+/// `/tmp` of its own.
+///
 /// # Rust build artifacts
 ///
 /// Rust worktrees get separate target directories so builds don't wait on
@@ -879,6 +885,21 @@ pub fn child_environment(shop: &Sandbox) -> Vec<(String, String)> {
     if runs_the_factory(shop.root()) {
         out.extend(kingdom_environment(shop));
     }
+    let on_windows = crate::windows::project(shop.root()).is_some();
+    // Shared by whoever has no `/tmp` of their own, so each gets a folder in it.
+    let mut shares_tmp = false;
+    if !shop.plan().as_str().is_empty() && !on_windows {
+        use crate::namespaces::tmp::{self, TempFiles};
+        let dir = match crate::namespaces::temp_files_of(shop.plan(), shop.isolation(), shop.root())
+        {
+            TempFiles::Sealed | TempFiles::Private(_) => Some(PathBuf::from("/tmp")),
+            TempFiles::Own(dir) => {
+                shares_tmp = true;
+                tmp::make_own_folder(&dir)
+            }
+        };
+        out.extend(dir.map(|dir| ("TMPDIR".to_string(), dir.display().to_string())));
+    }
     if let Some(dir) = plan_cargo_target(shop.root()) {
         out.push(("CARGO_TARGET_DIR".to_string(), dir.display().to_string()));
         // Incremental output is local to this target directory, cannot be
@@ -888,8 +909,12 @@ pub fn child_environment(shop: &Sandbox) -> Vec<(String, String)> {
         if shop.isolation().is_sealed() {
             // Empty rather than absent, which also overrides an inherited one.
             out.push(("RUSTC_WRAPPER".to_string(), String::new()));
-        } else if which("sccache") && crate::windows::project(shop.root()).is_none() {
-            out.push(("RUSTC_WRAPPER".to_string(), "sccache".to_string()));
+        } else if which("sccache") && !on_windows {
+            let wrapper = shares_tmp
+                .then(|| crate::namespaces::tmp::sccache().ok())
+                .flatten()
+                .map_or_else(|| "sccache".to_string(), |p| p.display().to_string());
+            out.push(("RUSTC_WRAPPER".to_string(), wrapper));
         }
     }
     out
@@ -1185,6 +1210,31 @@ mod tests {
             assert!(env
                 .iter()
                 .any(|(key, value)| key == "CARGO_INCREMENTAL" && value == "0"));
+        }
+    }
+
+    #[test]
+    fn a_plans_temporary_files_are_its_own() {
+        use factory_core::Isolation;
+
+        let dir = tempfile::tempdir().unwrap();
+        let tmpdir = |plan: &str, isolation| {
+            let shop = Sandbox::new(Workspace::in_place(dir.path().display().to_string()))
+                .for_plan(factory_core::PlanId::new(plan))
+                .walled_off_by(isolation);
+            let env = child_environment(&shop);
+            let found = env.into_iter().find(|(key, _)| key == "TMPDIR");
+            PathBuf::from(found.expect("every plan has one").1)
+        };
+        for isolation in [Isolation::Isolated, Isolation::Sealed] {
+            assert_eq!(tmpdir("plan-tmpdir-1", isolation), Path::new("/tmp"));
+        }
+        let first = tmpdir("plan-tmpdir-1", Isolation::Shared);
+        let second = tmpdir("plan-tmpdir-2", Isolation::Shared);
+        assert!(first.is_dir() && second.is_dir());
+        assert_ne!(first, second);
+        for own in [first, second] {
+            std::fs::remove_dir(own).unwrap();
         }
     }
 

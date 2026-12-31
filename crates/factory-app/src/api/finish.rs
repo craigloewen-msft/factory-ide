@@ -189,6 +189,7 @@ pub(crate) async fn conclude(
         crate::factory::leases::release_all(plan_id.as_str());
         crate::tools::tmux::dismiss(plan_id).await;
         crate::tools::browser::dismiss(plan_id).await;
+        crate::namespaces::tmp::forget(plan_id, std::path::Path::new(&workspace.path)).await;
     }
 
     let mut kingdom = lock()?;

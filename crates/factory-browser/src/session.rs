@@ -429,7 +429,7 @@ impl BrowserSession {
 
         // The profile is this session's alone -- named from the plan id -- so
         // it goes with it. This is the reclaim that keeps /tmp from filling.
-        // From inside too: a sealed plan's profile is in its private /tmp. If
+        // From inside too: a walled-off plan's profile is in its private /tmp. If
         // its namespace has gone, that went with it.
         if !enter_prefix(plan).is_empty() {
             let _ = inside(plan, r#"rm -rf -- "$1""#, &[&self.profile]).await;
@@ -518,7 +518,7 @@ impl BrowserSession {
         // "Chrome missing" -- so the profile is removed before every launch.
         //
         // From inside the plan's namespace first, because that is where Chrome
-        // keeps it: a sealed plan's `/tmp` is its own. This directory, at the
+        // keeps it: a walled-off plan's `/tmp` is its own. This directory, at the
         // same path out here, then holds only the claim and the launcher.
         let profile = profile_dir(plan);
         let chrome = prepare_inside(plan, &profile, &chrome).await?;
@@ -1670,7 +1670,7 @@ fn cached_chrome() -> Option<PathBuf> {
 /// this process, so that a directory left behind yesterday is recognisable
 /// today. [`sweep_orphans`] depends on exactly that.
 ///
-/// For a sealed plan this names two directories. Chrome's is in the plan's
+/// For a walled-off plan this names two directories. Chrome's is in the plan's
 /// private `/tmp`; the one out here holds the claim and the launcher. Nothing is
 /// shared between them, so either can be deleted and made again at any time.
 pub fn profile_dir(plan: &str) -> PathBuf {

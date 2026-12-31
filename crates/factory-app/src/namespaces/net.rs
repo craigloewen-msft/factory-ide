@@ -606,7 +606,7 @@ impl Namespace {
 
         // What the holder will be, which is the whole of the difference
         // between the two isolated kinds. A sealed plan's script builds it a
-        // filesystem, where the other's only mounts a fresh `/proc`; everything
+        // filesystem, where the other's mounts a fresh `/proc` and `/tmp`; everything
         // below this point -- slirp, the api socket, the pidfile, the registry
         // entry -- is identical for both, which is the point of building it
         // this way rather than as two `create`s.
@@ -643,6 +643,20 @@ impl Namespace {
             None
         };
 
+        // A sealed plan's `/tmp` is private already.
+        let tmp = match sealed {
+            true => None,
+            false => Some(
+                super::tmp::prepare(plan, &request.workspace, request.city_root.as_deref())
+                    .map_err(|e| {
+                        NetworkError::Failed(format!(
+                            "its own /tmp could not be made in {}: {e}",
+                            request.workspace.display()
+                        ))
+                    })?,
+            ),
+        };
+
         // `--pid` gives the plan a process table of its own, so a `pkill` in it
         // cannot reach the user's server or another plan's. `--mount` is what
         // lets it have a `/proc` that shows that table. The holder is pid 1.
@@ -663,9 +677,10 @@ impl Namespace {
         // `lo` up: a plan's own server on 127.0.0.1 is the entire point, and a
         // fresh namespace's loopback is DOWN. A sealed plan's script does the
         // same thing at its end, after it has a filesystem to do it from.
-        let script = match &mount_plan {
-            Some(mount_plan) => super::mount::holder_script(mount_plan),
-            None => ISOLATED_HOLDER.to_string(),
+        let script = match (&mount_plan, &tmp) {
+            (Some(mount_plan), _) => super::mount::holder_script(mount_plan),
+            (None, Some((_, mounts))) => isolated_holder(mounts),
+            (None, None) => unreachable!("a plan is sealed or has a /tmp made for it"),
         };
 
         // The holder. `--map-root-user` so the agent is root *inside* its own
@@ -680,7 +695,12 @@ impl Namespace {
             .arg(&script)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
+            // Read only if it fails. An isolated plan's script lets go of it
+            // before anything runs in there.
+            .stderr(match sealed {
+                true => std::process::Stdio::null(),
+                false => std::process::Stdio::piped(),
+            })
             .kill_on_drop(false)
             .spawn()
             .map_err(|e| NetworkError::Failed(format!("could not run unshare: {e}")))?;
@@ -695,9 +715,10 @@ impl Namespace {
             Some(pid) => pid,
             None => {
                 kill(holder_pid);
-                return Err(NetworkError::Unprivileged(
-                    "unshare could not create the namespace".to_string(),
-                ));
+                return Err(NetworkError::Unprivileged(format!(
+                    "unshare could not create the namespace{}",
+                    last_words(holder).await
+                )));
             }
         };
 
@@ -738,9 +759,10 @@ impl Namespace {
             // Killing `unshare` alone would leave the holder behind.
             kill(inner);
             let _ = holder.start_kill();
-            return Err(NetworkError::Failed(
-                "slirp4netns did not come up; its API socket never appeared".to_string(),
-            ));
+            return Err(NetworkError::Failed(format!(
+                "slirp4netns did not come up; its API socket never appeared{}",
+                last_words(holder).await
+            )));
         }
 
         // Recorded so a future server can find these two again. Written only
@@ -766,14 +788,15 @@ impl Namespace {
             kill(slirp_pid);
             kill(inner);
             let _ = holder.start_kill();
-            return Err(NetworkError::Failed(
-                if sealed {
-                    "the sealed plan's filesystem was never finished"
-                } else {
-                    "this machine would not give it a process list of its own"
-                }
-                .to_string(),
-            ));
+            let what = if sealed {
+                "the sealed plan's filesystem was never finished"
+            } else {
+                "this machine would not give it a process list and a /tmp of its own"
+            };
+            return Err(NetworkError::Failed(format!(
+                "{what}{}",
+                last_words(holder).await
+            )));
         }
 
         Ok(Self {
@@ -788,6 +811,7 @@ impl Namespace {
             // its own.
             scratch: mount_plan.as_ref().map(|plan| plan.root.clone()),
             cargo_home: mount_plan.as_ref().and_then(|p| p.cargo_home.clone()),
+            tmp: tmp.map(|(folder, _)| folder),
             workdir: mount_plan.map_or_else(|| request.workspace.clone(), |plan| plan.workdir),
             // `ensure` picks these, once it can see what other plans hold.
             host_ports: None,
@@ -1089,16 +1113,33 @@ async fn wait_for_socket(path: &std::path::Path) -> bool {
     false
 }
 
+/// What a holder that failed had to say, to go after the error it caused.
+async fn last_words(holder: tokio::process::Child) -> String {
+    let said = tokio::time::timeout(std::time::Duration::from_secs(2), holder.wait_with_output());
+    match said.await {
+        Ok(Ok(out)) if !out.stderr.is_empty() => {
+            format!(": {}", String::from_utf8_lossy(&out.stderr).trim())
+        }
+        _ => String::new(),
+    }
+}
+
 /// The script an isolated plan's holder runs, as pid 1 of its process table.
+/// `mounts` gives it its `/tmp`: see [`super::tmp`].
 ///
 /// It must outlive anything the plan does, so it ignores the signals a plan's
 /// command could send it. It stays a shell because pid 1 inherits every orphan
 /// and has to collect it: a bare `sleep` there leaves each one a zombie.
-const ISOLATED_HOLDER: &str = "set -e; mount -t proc proc /proc; ip link set lo up; \
-     trap '' HUP INT QUIT TERM; set +e; printf plan-init > /proc/self/comm; \
-     while :; do sleep infinity & wait; done";
+fn isolated_holder(mounts: &str) -> String {
+    format!(
+        "set -e\nmount -t proc proc /proc\n{mounts}ip link set lo up\n\
+         trap '' HUP INT QUIT TERM; set +e; exec 2>/dev/null\n\
+         printf {ISOLATED_READY} > /proc/self/comm\n\
+         while :; do sleep infinity & wait; done"
+    )
+}
 
-/// What [`ISOLATED_HOLDER`] calls itself once it is ready.
+/// What [`isolated_holder`] calls itself once it is ready.
 const ISOLATED_READY: &str = "plan-init";
 
 /// Waits for a holder's script to finish, which it reports by becoming `ready`.
@@ -1107,7 +1148,7 @@ const ISOLATED_READY: &str = "plan-init";
 /// **in place** -- so the moment `/proc/<holder>/comm` reads `sleep`, every
 /// mount is made and the `pivot_root` is done. Before that it reads `sh`, and
 /// anything entering lands in a namespace that is still being assembled. An
-/// isolated plan's names itself instead: see [`ISOLATED_HOLDER`].
+/// isolated plan's names itself instead: see [`isolated_holder`].
 ///
 /// Read from the host's `/proc` on purpose: from out here `holder` names the
 /// holder by its real pid; inside its own PID namespace it is pid 1.
@@ -1482,6 +1523,7 @@ pub(crate) fn pretend_wells_are_open(plan: &PlanId, targets: &[&str]) {
         scratch: None,
         host_ports: None,
         cargo_home: None,
+        tmp: None,
     });
     for (index, target) in targets.iter().enumerate() {
         let port = target
@@ -1870,6 +1912,7 @@ mod tests {
                 scratch: None,
                 host_ports: None,
                 cargo_home: None,
+                tmp: None,
             },
         );
         *namespaces().lock().unwrap() = registry;
@@ -2093,6 +2136,7 @@ mod tests {
                 scratch: None,
                 host_ports: None,
                 cargo_home: None,
+                tmp: None,
             },
         );
 
@@ -2212,7 +2256,12 @@ mod tests {
         };
 
         let plan = PlanId::new("plan-pkill-live");
-        super::super::ensure(&plan, &Request::network_only())
+        let dir = tempfile::tempdir().unwrap();
+        let request = Request {
+            workspace: dir.path().canonicalize().unwrap(),
+            ..Request::network_only()
+        };
+        super::super::ensure(&plan, &request)
             .await
             .expect("a network namespace must come up");
         let enter = super::super::enter_prefix(&plan);

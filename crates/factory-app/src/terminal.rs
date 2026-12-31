@@ -366,6 +366,7 @@ async fn start(plan_id: &PlanId, copilot: bool) -> Result<Arc<Session>, String> 
     // `cargo` he uses every day is a shell he will not use twice.
     let mut environment = crate::tools::child_environment(
         &crate::tools::Sandbox::new(plan.workspace.clone())
+            .for_plan(plan_id.clone())
             .under(shell_permissions(copilot, plan.permissions))
             .walled_off_by(plan.isolation),
     );

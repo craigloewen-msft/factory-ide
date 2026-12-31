@@ -144,6 +144,9 @@ pub async fn plan_briefing(plan: String) -> Result<String, ServerFnError> {
     // nothing. This viewer must render what `turn::converse` sends, so it
     // resolves the city root the same way.
     let city_root = city.checkout(&root);
+    let plan = plan.clone();
+    // Assembling looks the plan up again, which waits for this lock.
+    drop(kingdom);
 
     Ok(SystemPrompt::assemble(
         &plan_id,

@@ -70,9 +70,11 @@ async fn run_one(
     let enter = enter(bench).await?;
     let entered = !enter.is_empty();
     let env = bench.workspace.as_ref().map_or_else(Vec::new, |ws| {
-        crate::tools::child_environment(
-            &crate::tools::Sandbox::new(ws.clone()).walled_off_by(bench.isolation),
-        )
+        let mut shop = crate::tools::Sandbox::new(ws.clone()).walled_off_by(bench.isolation);
+        if let Some(run) = &bench.run {
+            shop = shop.for_plan(run.clone());
+        }
+        crate::tools::child_environment(&shop)
     });
     let job = format!("factory-check-{}", uuid::Uuid::new_v4());
     let (argv, env) = crate::windows::shell(&job, &bench.dir, enter, &["-lc", cmd], env)

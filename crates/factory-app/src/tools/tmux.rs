@@ -736,7 +736,7 @@ fn socket_of(plan: &factory_core::PlanId) -> PathBuf {
 /// Not a cryptographic hash and does not need to be: nothing here defends
 /// against a chosen collision, it only has to keep two honest ids apart. A
 /// crypto hash would mean a dependency for eight lines of arithmetic.
-fn fingerprint(s: &str) -> u64 {
+pub(crate) fn fingerprint(s: &str) -> u64 {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for byte in s.as_bytes() {
         hash ^= u64::from(*byte);

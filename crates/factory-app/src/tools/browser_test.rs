@@ -704,7 +704,7 @@ mod live {
                     .unwrap();
                 assert!(title.contains("only in here"), "{isolation:?}: {title}");
                 let private = !profile.join("Default").exists();
-                assert_eq!(private, isolation.is_sealed(), "{isolation:?}, {launch}");
+                assert_eq!(private, isolation.is_isolated(), "{isolation:?}, {launch}");
                 browsers.close(helper.as_str()).await;
                 assert!(!profile.exists(), "{isolation:?}, {launch}");
                 let left = inside(&format!("ls -d '{}'", profile.display()));
