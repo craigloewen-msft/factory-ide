@@ -378,32 +378,46 @@ impl MountPlan {
     }
 
     /// Lets the plan see the browser its helpers test pages with, wherever on
-    /// this machine that is. Locked, because it is the user's own.
+    /// this machine that is: the folder `program` is in, and `folders`, which
+    /// are the ones it loads from if it is only a script that starts another.
+    /// Locked, because they are the user's own.
     ///
-    /// Not if the folder is already there, and not if letting it in would show
-    /// the plan what it is walled off from. The browser then does not start,
-    /// and says why.
-    pub fn with_browser(mut self, program: &Path, workspace: &Path, home: &str) -> Self {
+    /// Not a folder that is already there, and not one that would show the plan
+    /// what it is walled off from. The browser then does not start, and says
+    /// why.
+    pub fn with_browser(
+        mut self,
+        program: &Path,
+        folders: &[factory_browser::BrowserFolder],
+        workspace: &Path,
+        home: &str,
+    ) -> Self {
         // Where its links lead: `/usr/bin/google-chrome` is one into `/opt`,
         // and the files Chrome needs are beside the real program.
         let real = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
         let program = real(program);
-        let Some(folder) = program.parent() else {
-            return self;
-        };
-        let seen = self.binds.iter().any(|b| folder.starts_with(b.target()));
         let private = [workspace, Path::new(home), &std::env::temp_dir()]
-            .iter()
-            .any(|p| real(p).starts_with(folder));
-        if !seen && !private {
+            .map(|p| [p.to_path_buf(), real(p)])
+            .concat();
+        let own = program.parent().map(|folder| (folder, folder));
+        let loaded = folders.iter().map(|f| (f.source.as_path(), f.at.as_path()));
+        for (source, at) in own.into_iter().chain(loaded) {
+            let seen = self.binds.iter().any(|b| at.starts_with(b.target()))
+                // `/bin` and the like, which the root is given as links.
+                || self.layout.symlinks.iter().any(|(name, _)| at.starts_with(Path::new("/").join(name)));
+            let shows_too_much = private
+                .iter()
+                .any(|p| p.starts_with(source) || p.starts_with(at));
+            if seen || shows_too_much {
+                continue;
+            }
+            let bind = Bind {
+                locked: true,
+                at: (at != source).then(|| at.to_path_buf()),
+                ..Bind::read_only(source)
+            };
             // First, so that anything let in from below it lands on top.
-            self.binds.insert(
-                0,
-                Bind {
-                    locked: true,
-                    ..Bind::read_only(folder)
-                },
-            );
+            self.binds.insert(0, bind);
         }
         self
     }
@@ -1104,7 +1118,7 @@ mod tests {
         let added = |program: PathBuf| {
             let plan = MountPlan::built_in("plan-browser", &workspace, None);
             let before = plan.binds.len();
-            let plan = plan.with_browser(&program, &workspace, home.to_str().unwrap());
+            let plan = plan.with_browser(&program, &[], &workspace, home.to_str().unwrap());
             (plan.binds.len() > before).then(|| plan.binds[0].clone())
         };
 
@@ -1127,8 +1141,76 @@ mod tests {
         let program = linked.join("chrome-here");
         let after =
             plan.clone()
-                .with_browser(&program, Path::new("/work"), linked.to_str().unwrap());
+                .with_browser(&program, &[], Path::new("/work"), linked.to_str().unwrap());
         assert_eq!(after, plan);
+    }
+
+    /// What a script starts is let in under the same rules as the script.
+    #[test]
+    fn the_folders_behind_a_browser_script_are_let_in_and_locked() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let home = root.join("him");
+        let workspace = home.join("dev/work");
+        for dir in ["him/dev/work", "him/bin", "him/chrome/v1/widevine"] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        std::fs::write(home.join("bin/chrome"), "#!/bin/sh\n").unwrap();
+        let mut plan = MountPlan::built_in("plan-script", &workspace, None);
+        plan.layout.symlinks = vec![("bin".into(), "usr/bin".into())];
+        let before = plan.binds.len();
+        let added = |folders: &[(&Path, &Path)]| {
+            let folders: Vec<_> = folders
+                .iter()
+                .map(|(source, at)| factory_browser::BrowserFolder {
+                    source: source.to_path_buf(),
+                    at: at.to_path_buf(),
+                })
+                .collect();
+            let program = home.join("bin/chrome");
+            let home = home.to_str().unwrap();
+            let plan = plan
+                .clone()
+                .with_browser(&program, &folders, &workspace, home);
+            let new = plan.binds.len() - before;
+            plan.binds[..new].to_vec()
+        };
+        let locked = |source: &Path| Bind {
+            locked: true,
+            ..Bind::read_only(source)
+        };
+        let script = locked(&home.join("bin"));
+        let version = home.join("chrome/v1");
+        let current = home.join("chrome/current");
+
+        assert_eq!(
+            added(&[
+                (&version, &version),
+                (&version, &current),
+                (&version.join("widevine"), &version.join("widevine")),
+            ]),
+            [
+                locked(&version).mounted_at(&current),
+                locked(&version),
+                script.clone(),
+            ],
+            "and nothing twice"
+        );
+        let usr = Path::new("/usr/bin");
+        for (source, at) in [
+            (usr, usr),
+            (usr, Path::new("/bin")),
+            (home.as_path(), home.as_path()),
+            (home.as_path(), current.as_path()),
+            (version.as_path(), home.as_path()),
+            (&std::env::temp_dir(), &std::env::temp_dir()),
+        ] {
+            assert_eq!(
+                added(&[(source, at)]),
+                std::slice::from_ref(&script),
+                "{source:?} {at:?}"
+            );
+        }
     }
 
     /// A directory Kingdom owns is created before it is mounted.

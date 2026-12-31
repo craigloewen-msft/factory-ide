@@ -611,7 +611,7 @@ impl Namespace {
         // entry -- is identical for both, which is the point of building it
         // this way rather than as two `create`s.
         let sealed = request.isolation.is_sealed();
-        let mount_plan = sealed.then(|| {
+        let mount_plan = if sealed {
             let mounts = super::mount::MountPlan::with_allowed(
                 plan.as_str(),
                 &request.workspace,
@@ -619,15 +619,29 @@ impl Namespace {
                 &request.allowed,
             );
             // A machine with no browser is not a reason to refuse the plan.
-            match factory_browser::browser_program() {
-                Ok(program) => mounts.with_browser(
-                    &program,
-                    &request.workspace,
-                    &super::mount::home_directory(),
-                ),
+            Some(match factory_browser::browser_program() {
+                Ok(program) => {
+                    let folders = factory_browser::browser_folders(&program).await;
+                    let folders = folders.unwrap_or_else(|why| {
+                        leptos::logging::warn!(
+                            "{plan} may not be able to start a browser: what {} runs could not \
+                             be found out. {why}",
+                            program.display()
+                        );
+                        Vec::new()
+                    });
+                    mounts.with_browser(
+                        &program,
+                        &folders,
+                        &request.workspace,
+                        &super::mount::home_directory(),
+                    )
+                }
                 Err(_) => mounts,
-            }
-        });
+            })
+        } else {
+            None
+        };
 
         // `--pid` gives the plan a process table of its own, so a `pkill` in it
         // cannot reach the user's server or another plan's. `--mount` is what

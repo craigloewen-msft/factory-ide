@@ -533,7 +533,11 @@ each a silent wrong answer rather than an error:
 - **The browser's folder is let in, and its profile is not shared.** The folder
   Chrome is in is mounted with a read-only overlay the plan cannot remount
   (`MountPlan::with_browser`), unless that would show it the user's home, the
-  workspace's parents or the whole of `/tmp`. The profile stays in the plan's
+  workspace's parents or the whole of `/tmp`. A browser on `PATH` is often a
+  script that starts a Chrome installed elsewhere, so a script is started once
+  outside, as the plan's root is planned, and the folders the kernel says it
+  loaded from are let in on the same terms (`factory_browser::browser_folders`).
+  The profile stays in the plan's
   private `/tmp` and is cleared from inside. It used to be bound in by the
   plan's id, which failed for every helper, because a helper has an id of its
   own; and a bind holds an inode, so the sweep at a restart broke it for the
@@ -574,9 +578,10 @@ a bare machine:
 cargo test-all -- --ignored live::
 ```
 
-Two of them need the server binary built first, because the helper below *is*
-that binary and `current_exe` under the test harness is the harness. The second,
-`a_helpers_browser_opens_its_parents_page`, also needs a Chrome:
+Three of them need the server binary built first, because the helper below *is*
+that binary and `current_exe` under the test harness is the harness. Two of
+those, `a_helpers_browser_opens_its_parents_page` and
+`a_browser_behind_a_script_opens_the_page`, also need a Chrome:
 
 ```bash
 cargo build -p factory-app --bin factory-app --no-default-features --features ssr

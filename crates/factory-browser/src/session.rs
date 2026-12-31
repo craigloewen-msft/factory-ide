@@ -1237,33 +1237,43 @@ async fn start(
     config: &BrowserConfig,
     viewport: Viewport,
 ) -> Result<(Browser, Child, Handler), String> {
+    let (mut child, address, said) = run_until_ready(config).await?;
+    let config = HandlerConfig {
+        viewport: Some(viewport),
+        ..HandlerConfig::default()
+    };
+    let connected = Browser::connect_with_config(address, config);
+    let problem = match tokio::time::timeout(INIT_TIMEOUT, connected).await {
+        Ok(Ok((browser, handler))) => return Ok((browser, child, handler)),
+        Ok(Err(error)) => format!("Chrome started but could not be reached: {error}"),
+        Err(_) => "Chrome started but could not be reached in time".to_string(),
+    };
+    let _ = child.kill().await;
+    Err(with_output(&problem, &said))
+}
+
+/// Starts Chrome and waits until it can be connected to. Returns the address it
+/// gave for that, and everything it had printed by then.
+async fn run_until_ready(config: &BrowserConfig) -> Result<(Child, String, Vec<u8>), String> {
     let mut child = config
         .launch()
         .map_err(|error| format!("Chrome could not be run: {error}"))?;
     let mut said = Vec::new();
     let address = tokio::time::timeout(INIT_TIMEOUT, devtools_address(&mut child, &mut said)).await;
     let problem = match address {
-        Ok(Some(address)) => {
-            let config = HandlerConfig {
-                viewport: Some(viewport),
-                ..HandlerConfig::default()
-            };
-            let connected = Browser::connect_with_config(address, config);
-            match tokio::time::timeout(INIT_TIMEOUT, connected).await {
-                Ok(Ok((browser, handler))) => return Ok((browser, child, handler)),
-                Ok(Err(error)) => format!("Chrome started but could not be reached: {error}"),
-                Err(_) => "Chrome started but could not be reached in time".to_string(),
-            }
-        }
-        Ok(None) => "Chrome stopped before it was ready".to_string(),
-        Err(_) => "Chrome was not ready in time".to_string(),
+        Ok(Some(address)) => return Ok((child, address, said)),
+        Ok(None) => "Chrome stopped before it was ready",
+        Err(_) => "Chrome was not ready in time",
     };
     let _ = child.kill().await;
-    let said = String::from_utf8_lossy(&said);
-    Err(match said.trim() {
+    Err(with_output(problem, &said))
+}
+
+fn with_output(problem: &str, said: &[u8]) -> String {
+    match String::from_utf8_lossy(said).trim() {
         "" => format!("{problem}. It printed no reason."),
         said => format!("{problem}. It printed: {said}"),
-    })
+    }
 }
 
 /// The address Chrome prints once it can be connected to, or `None` if its
@@ -1375,6 +1385,192 @@ pub fn browser_program() -> Result<PathBuf, BrowserError> {
         None => chromiumoxide::detection::default_executable(Default::default())
             .map_err(BrowserError::ChromeUnavailable),
     }
+}
+
+/// A folder a running Chrome was loaded from.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct BrowserFolder {
+    /// The folder itself, with no links in its path.
+    pub source: PathBuf,
+    /// Where it is looked for, which differs when there is a link on the way.
+    pub at: PathBuf,
+}
+
+/// The folders the browser behind a script is loaded from, or none if `program`
+/// is not a script: then its own folder is all there is to know.
+///
+/// Found by starting it, on a blank page with a profile of its own, and asking
+/// the kernel what it loaded. A script can work out its path in any way it
+/// likes, and can add a folder of libraries, so reading it would be a guess.
+pub async fn browser_folders(program: &Path) -> Result<Vec<BrowserFolder>, BrowserError> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static TRIALS: AtomicU64 = AtomicU64::new(0);
+
+    if !is_script(program) {
+        return Ok(Vec::new());
+    }
+    let trial = TRIALS.fetch_add(1, Ordering::Relaxed);
+    let owner = owner_record(std::process::id());
+    let profile = TrialProfile(profile_dir(&format!("trial {trial} of {owner}")));
+    let _ = std::fs::remove_dir_all(&profile.0);
+    let _ = std::fs::create_dir_all(&profile.0);
+    claim(&profile.0);
+
+    let config = BrowserConfig::builder()
+        .new_headless_mode()
+        .no_sandbox()
+        .arg("disable-gpu")
+        .user_data_dir(&profile.0)
+        // Chrome is killed here, and would leave its scratch folder behind.
+        .env("TMPDIR", profile.0.to_string_lossy())
+        .chrome_executable(program)
+        .build()
+        .map_err(BrowserError::ChromeUnavailable)?;
+    // Held until the end, because dropping it kills Chrome.
+    let _running = run_until_ready(&config)
+        .await
+        .map_err(BrowserError::ChromeUnavailable)?;
+
+    let mut folders = std::collections::BTreeSet::new();
+    let mut asked = Vec::new();
+    for pid in holders_of(&profile.0) {
+        let maps = std::fs::read(format!("/proc/{pid}/maps")).unwrap_or_default();
+        folders.extend(folders_loaded(&String::from_utf8_lossy(&maps)));
+        asked.extend(started_as(pid));
+    }
+    let mut found: Vec<BrowserFolder> = folders
+        .iter()
+        .map(|folder| BrowserFolder {
+            source: folder.clone(),
+            at: folder.clone(),
+        })
+        .collect();
+    for program in asked {
+        let Some(folder) = program.parent().and_then(without_steps_up) else {
+            continue;
+        };
+        if let Ok(real) = std::fs::canonicalize(&folder) {
+            found.extend(through_links(&folders, &folder, &real));
+        }
+    }
+    found.sort();
+    found.dedup();
+    Ok(found)
+}
+
+/// The profile of a browser started only to be looked at. Both go when this is
+/// dropped, so a caller that is cancelled leaves neither.
+struct TrialProfile(PathBuf);
+
+impl Drop for TrialProfile {
+    fn drop(&mut self) {
+        // A process that is still going could write to the folder as it is
+        // deleted. They are gone within milliseconds.
+        for _ in 0..50 {
+            kill_holders_of(&self.0);
+            if !is_held(&self.0) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn is_script(program: &Path) -> bool {
+    use std::io::Read as _;
+    let mut start = [0; 2];
+    std::fs::File::open(program)
+        .and_then(|mut file| file.read_exact(&mut start))
+        .is_ok_and(|()| start == *b"#!")
+}
+
+/// The folders of the programs and libraries in one `/proc/<pid>/maps`.
+fn folders_loaded(maps: &str) -> Vec<PathBuf> {
+    maps.lines()
+        .filter(|line| {
+            let access = line.split_whitespace().nth(1);
+            access.is_some_and(|access| access.contains('x'))
+        })
+        .filter_map(|line| Path::new(&line[line.find('/')?..]).parent())
+        .map(Path::to_path_buf)
+        .collect()
+}
+
+/// The path a process was started by, which its `exe` link gives only with the
+/// links in it followed. `None` if that was not a full path.
+///
+/// Read from the process's memory, where the kernel puts it. Not from its
+/// command line, which Chrome overwrites.
+fn started_as(pid: u32) -> Option<PathBuf> {
+    use std::os::unix::{ffi::OsStringExt as _, fs::FileExt as _};
+    const WORD: usize = size_of::<usize>();
+    /// `AT_EXECFN` in `<linux/auxvec.h>`.
+    const STARTED_AS: usize = 31;
+
+    let facts = std::fs::read(format!("/proc/{pid}/auxv")).ok()?;
+    let word = |bytes: &[u8]| bytes.try_into().ok().map(usize::from_ne_bytes);
+    let address = facts
+        .chunks_exact(2 * WORD)
+        .find(|fact| word(&fact[..WORD]) == Some(STARTED_AS))
+        .and_then(|fact| word(&fact[WORD..]))?;
+    let mut path = vec![0; 4096];
+    let memory = std::fs::File::open(format!("/proc/{pid}/mem")).ok()?;
+    let read = memory.read_at(&mut path, address as u64).ok()?;
+    path.truncate(path[..read].iter().position(|byte| *byte == 0)?);
+    let path = PathBuf::from(std::ffi::OsString::from_vec(path));
+    path.is_absolute().then_some(path)
+}
+
+/// The same path with each `..` followed, as in `bin/../share`. Its other links
+/// are kept. Somewhere to mount a folder must not have a `..` in it, because
+/// below another root that can lead back out.
+fn without_steps_up(path: &Path) -> Option<PathBuf> {
+    let mut plain = PathBuf::new();
+    for part in path.components() {
+        if part == std::path::Component::ParentDir {
+            plain = std::fs::canonicalize(&plain).ok()?;
+            plain.pop();
+        } else {
+            plain.push(part);
+        }
+    }
+    Some(plain)
+}
+
+/// Where a script that starts Chrome from `asked`, which leads to `real`, looks
+/// for each of `folders`. Empty if there is no link in between.
+///
+/// A link such as `current` usually stands for a whole version, so libraries
+/// beside Chrome are looked for through it too.
+fn through_links(
+    folders: &std::collections::BTreeSet<PathBuf>,
+    asked: &Path,
+    real: &Path,
+) -> Vec<BrowserFolder> {
+    if asked == real {
+        return Vec::new();
+    }
+    let (mut link, mut target) = (asked, real);
+    while link.file_name() == target.file_name() {
+        let (Some(above_link), Some(above_target)) = (link.parent(), target.parent()) else {
+            break;
+        };
+        (link, target) = (above_link, above_target);
+    }
+    let beside = folders.iter().filter_map(|folder| {
+        let rest = folder.strip_prefix(target).ok()?;
+        Some(BrowserFolder {
+            source: folder.clone(),
+            at: link.join(rest),
+        })
+    });
+    // Chrome's own may be missing from those, if the link was to the program.
+    let own = BrowserFolder {
+        source: real.to_path_buf(),
+        at: asked.to_path_buf(),
+    };
+    beside.chain([own]).collect()
 }
 
 /// Which Chrome to launch, or `None` to let chromiumoxide decide.
@@ -2132,6 +2328,97 @@ mod tests {
         // And an unrelated browser is not a holder either.
         let other = b"/usr/bin/chromium --user-data-dir=/tmp/factory-chrome-zzz";
         assert!(!mentions(other, wanted), "an unrelated profile matched");
+    }
+
+    #[test]
+    fn only_what_was_loaded_to_run_counts_as_the_browsers() {
+        let maps = "\
+55d0-55d1 r--p 00000000 08:20 11   /opt/data/icudtl.dat
+55d1-55d2 r-xp 00001000 08:20 12   /home/him/My Apps/v1/chrome
+7f00-7f01 r-xp 00000000 08:20 13   /home/him/libs/libnss3.so
+7f01-7f02 rwxp 00000000 00:00 0
+7ffc-7ffd r-xp 00000000 00:00 0    [vdso]
+";
+        let folders = ["/home/him/My Apps/v1", "/home/him/libs"].map(PathBuf::from);
+        assert_eq!(folders_loaded(maps), folders);
+    }
+
+    #[test]
+    fn a_linked_version_is_looked_for_through_its_link() {
+        let folders = ["/c/v1/bin", "/c/v1/lib", "/usr/lib"].map(PathBuf::from);
+        let folders = std::collections::BTreeSet::from(folders);
+        let through = |asked: &str, real: &str| -> Vec<(String, String)> {
+            through_links(&folders, Path::new(asked), Path::new(real))
+                .iter()
+                .map(|f| (f.source.display().to_string(), f.at.display().to_string()))
+                .collect()
+        };
+        let pair = |a: &str, b: &str| (a.to_string(), b.to_string());
+
+        assert_eq!(through("/c/v1/bin", "/c/v1/bin"), []);
+        let found = through("/c/current/bin", "/c/v1/bin");
+        assert!(found.contains(&pair("/c/v1/bin", "/c/current/bin")));
+        assert!(found.contains(&pair("/c/v1/lib", "/c/current/lib")));
+        assert!(!found.iter().any(|(source, _)| source == "/usr/lib"));
+    }
+
+    /// A stand-in browser: a script that starts a real program, a copy of the
+    /// shell, in another folder and through a link.
+    #[tokio::test]
+    async fn the_browser_behind_a_script_is_found_by_starting_it() {
+        let root = std::fs::canonicalize(test_dir("behind-a-script")).unwrap();
+        let write = |name: &str, text: &str| {
+            use std::os::unix::fs::PermissionsExt as _;
+            let path = root.join(name);
+            std::fs::write(&path, text).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            path
+        };
+        let version = root.join("v1");
+        std::fs::create_dir_all(&version).unwrap();
+        std::fs::copy("/bin/sh", version.join("chrome")).unwrap();
+        std::os::unix::fs::symlink("v1", root.join("current")).unwrap();
+        let arguments = root.join("arguments");
+        let pretend = |then: &str| format!("echo \"$@\" > '{}'\n{then}\n", arguments.display());
+        write(
+            "ready",
+            &pretend("echo 'DevTools listening on ws://127.0.0.1:9/' >&2; read _ < /dev/zero"),
+        );
+        write("broken", &pretend("echo 'no such thing' >&2"));
+        // By way of a `..`, as a script that looks beside itself does.
+        let starts = |what: &str| {
+            let root = root.display();
+            format!("#!/bin/sh\nexec '{root}/v1/../current/chrome' '{root}/{what}' \"$@\"\n")
+        };
+        // Its folder, which has to be gone with everything that was using it.
+        let profile = || {
+            let said = std::fs::read_to_string(&arguments).unwrap();
+            let (_, after) = said.split_once("--user-data-dir=").unwrap();
+            PathBuf::from(after.split_whitespace().next().unwrap())
+        };
+
+        let found = browser_folders(&write("good.sh", &starts("ready"))).await;
+        let found = found.unwrap();
+        for at in ["v1", "current"] {
+            let at = root.join(at);
+            let source = version.clone();
+            assert!(found.contains(&BrowserFolder { source, at }), "{found:?}");
+        }
+        let up = std::path::Component::ParentDir;
+        assert!(found.iter().all(|f| f.at.components().all(|c| c != up)));
+        assert!(!profile().exists() && !is_held(&profile()));
+
+        let failed = browser_folders(&write("bad.sh", &starts("broken"))).await;
+        assert!(failed.unwrap_err().to_string().contains("no such thing"));
+        assert!(!profile().exists() && !is_held(&profile()));
+
+        // A program that is not a script says where it is by itself.
+        std::fs::remove_file(&arguments).unwrap();
+        let none = browser_folders(&version.join("chrome")).await.unwrap();
+        assert_eq!(none, []);
+        assert!(!arguments.exists());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// The sweep only ever considers directories that are ours.

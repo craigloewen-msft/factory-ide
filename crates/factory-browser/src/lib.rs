@@ -29,7 +29,7 @@ mod session;
 pub use profile::{PerfReading, ProfilingState};
 pub use screencast::{ScreencastBroker, ScreencastEvent};
 pub use session::{
-    browser_program, disown_all, on_enter_namespace, on_reserve_cdp_port, profile_dir,
-    sweep_namespace, sweep_orphans, BrowserError, BrowserSessionManager, ConsoleEntry, KeyMethod,
-    Screenshot,
+    browser_folders, browser_program, disown_all, on_enter_namespace, on_reserve_cdp_port,
+    profile_dir, sweep_namespace, sweep_orphans, BrowserError, BrowserFolder,
+    BrowserSessionManager, ConsoleEntry, KeyMethod, Screenshot,
 };

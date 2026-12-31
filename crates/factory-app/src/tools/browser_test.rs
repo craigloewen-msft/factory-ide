@@ -278,7 +278,11 @@ mod tests {
     }
 
     const STAND_IN_DIR: &str = "STAND_IN_BROWSER_DIR";
-    const PARENT: &str = "plan-that-tests-a-page";
+    /// Numbered by process, because a plan's namespace is found by its id and
+    /// two of these tests may each have one up at once.
+    fn parent_id() -> factory_core::PlanId {
+        factory_core::PlanId::new(format!("plan-that-tests-a-page-{}", std::process::id()))
+    }
 
     /// Runs the named test again in a child process whose browser is a program
     /// that notes which filesystem it was started in and then exits. The child
@@ -287,6 +291,22 @@ mod tests {
     /// In a child because the browser is chosen by an environment variable. The
     /// program is outside the workspace, as a real Chrome is.
     fn with_a_browser_that_exits(test: &str) -> Option<std::path::PathBuf> {
+        with_a_browser(test, |dir| {
+            let script = format!(
+                "#!/bin/sh\nreadlink /proc/self/ns/mnt >> '{}/dev/testburg/started'\n\
+                 echo 'the stand-in browser gave up' >&2\nexit 1\n",
+                dir.display()
+            );
+            std::fs::write(dir.join("browser/chrome"), script).unwrap();
+        })
+    }
+
+    /// The same, with `browser/chrome` and whatever it needs written by
+    /// `install`.
+    fn with_a_browser(
+        test: &str,
+        install: impl FnOnce(&std::path::Path),
+    ) -> Option<std::path::PathBuf> {
         use std::os::unix::fs::PermissionsExt;
         if let Some(dir) = std::env::var_os(STAND_IN_DIR) {
             return Some(dir.into());
@@ -296,12 +316,7 @@ mod tests {
         std::fs::create_dir_all(&workspace).unwrap();
         std::fs::create_dir(dir.path().join("browser")).unwrap();
         let browser = dir.path().join("browser/chrome");
-        let script = format!(
-            "#!/bin/sh\nreadlink /proc/self/ns/mnt >> '{}/started'\n\
-             echo 'the stand-in browser gave up' >&2\nexit 1\n",
-            workspace.display()
-        );
-        std::fs::write(&browser, script).unwrap();
+        install(dir.path());
         std::fs::set_permissions(&browser, PermissionsExt::from_mode(0o755)).unwrap();
 
         let output = std::process::Command::new(std::env::current_exe().unwrap())
@@ -323,7 +338,7 @@ mod tests {
     /// Has a plan of `isolation` call `browser_test` on one page. Its namespace,
     /// if it has one, must be up already.
     async fn test_a_page(dir: &std::path::Path, isolation: factory_core::Isolation) -> ToolOutcome {
-        use factory_core::{City, CityId, CityKind, Kingdom, PlanId, Workspace};
+        use factory_core::{City, CityId, CityKind, Kingdom, Workspace};
 
         // Profiles are named after the helper's number, so stay clear of those a
         // factory on this machine, or another of these tests, may be using.
@@ -342,7 +357,7 @@ mod tests {
             dirty_files: 0,
         }];
         kingdom.plans = vec![Plan::opened(
-            PlanId::new(PARENT),
+            parent_id(),
             CityId::new("c1"),
             "Check the page",
             &ModelChoice::new(crate::llm::mock::MODEL_ID, None),
@@ -352,7 +367,7 @@ mod tests {
         *crate::api::lock().unwrap() = kingdom;
 
         let shop = Sandbox::new(workspace)
-            .for_plan(PlanId::new(PARENT))
+            .for_plan(parent_id())
             .walled_off_by(isolation)
             .for_tool_call("call-1");
         let input = json!({ "tasks": [{ "task": "Open http://127.0.0.1:3000 and look" }] });
@@ -364,50 +379,106 @@ mod tests {
         outcome
     }
 
-    /// WO-508: a helper works in its parent's namespace but has an id of its
-    /// own, and everything its browser is started from must be visible there.
-    #[tokio::test]
-    #[ignore = "creates a real namespace; needs unshare, nsenter and user namespaces"]
-    async fn a_sealed_plans_tester_starts_its_browser_inside() {
+    /// Opens a sealed plan's namespace, and says which filesystem it has.
+    async fn seal(parent: &factory_core::PlanId, workspace: &std::path::Path) -> String {
         use factory_core::{Isolation, PlanId};
-        let Some(dir) = with_a_browser_that_exits(
-            "tools::browser_test::tests::a_sealed_plans_tester_starts_its_browser_inside",
-        ) else {
-            return;
-        };
         // As `start_housekeeping` does, without its sweep of the real `/tmp`.
         factory_browser::on_enter_namespace(|plan| {
             crate::namespaces::enter_prefix(&PlanId::new(plan))
         });
-        let parent = PlanId::new(PARENT);
-        let workspace = dir.join("dev/testburg");
         let request = crate::namespaces::Request {
             isolation: Isolation::Sealed,
-            workspace: workspace.clone(),
+            workspace: workspace.to_path_buf(),
             city_root: None,
             allowed: Vec::new(),
         };
-        crate::namespaces::ensure(&parent, &request).await.unwrap();
-        let mut argv = crate::namespaces::enter_prefix(&parent);
+        crate::namespaces::ensure(parent, &request).await.unwrap();
+        let mut argv = crate::namespaces::enter_prefix(parent);
         argv.extend(["readlink", "/proc/self/ns/mnt"].map(String::from));
         let inside = std::process::Command::new(&argv[0])
             .args(&argv[1..])
             .output()
             .unwrap();
+        let inside = String::from_utf8(inside.stdout).unwrap();
+        assert!(inside.starts_with("mnt:["), "{inside}");
+        inside.trim().to_string()
+    }
+
+    /// WO-508: a helper works in its parent's namespace but has an id of its
+    /// own, and everything its browser is started from must be visible there.
+    #[tokio::test]
+    #[ignore = "creates a real namespace; needs unshare, nsenter and user namespaces"]
+    async fn a_sealed_plans_tester_starts_its_browser_inside() {
+        use factory_core::Isolation;
+        let Some(dir) = with_a_browser_that_exits(
+            "tools::browser_test::tests::a_sealed_plans_tester_starts_its_browser_inside",
+        ) else {
+            return;
+        };
+        let parent = parent_id();
+        let workspace = dir.join("dev/testburg");
+        let inside = seal(&parent, &workspace).await;
+        // It is a script, so opening the plan started it out here once.
+        let _ = std::fs::remove_file(workspace.join("started"));
 
         let outcome = test_a_page(&dir, Isolation::Sealed).await;
         crate::namespaces::shutdown(&parent);
 
-        let inside = String::from_utf8(inside.stdout).unwrap();
-        assert!(inside.starts_with("mnt:["), "{inside}");
         let started = std::fs::read_to_string(workspace.join("started")).unwrap_or_default();
         assert!(
             !started.is_empty(),
             "the browser program was never started: {outcome:#?}"
         );
         assert!(
-            started.lines().all(|l| l == inside.trim()),
+            started.lines().all(|l| l == inside),
             "started outside the sealed filesystem {inside}: {started}"
+        );
+    }
+
+    /// WO-563: the browser on `PATH` may be a script that starts one installed
+    /// somewhere else, and a sealed plan must be let see that one too.
+    #[tokio::test]
+    #[ignore = "creates a real namespace; needs unshare, nsenter and user namespaces"]
+    async fn a_sealed_plans_tester_starts_the_browser_behind_a_script() {
+        use factory_core::Isolation;
+        let Some(dir) = with_a_browser(
+            "tools::browser_test::tests::a_sealed_plans_tester_starts_the_browser_behind_a_script",
+            |dir| {
+                // A real program, as Chrome is, that stays up once it has said
+                // it is ready: a copy of the shell, with what to do beside it.
+                let version = dir.join("installed/1.0");
+                std::fs::create_dir_all(&version).unwrap();
+                std::fs::copy("/bin/sh", version.join("chrome")).unwrap();
+                let pretend = format!(
+                    "readlink /proc/self/ns/mnt >> '{}/dev/testburg/started'\n\
+                     echo 'DevTools listening on ws://127.0.0.1:9/' >&2\n\
+                     for i in 1 2 3 4 5 6 7 8 9 10; do sleep 1; done\n",
+                    dir.display()
+                );
+                std::fs::write(version.join("pretend"), pretend).unwrap();
+                let wrapper = format!(
+                    "#!/bin/sh\nroot='{}/installed'\n\
+                     exec \"$root/1.0/chrome\" \"$root/1.0/pretend\" \"$@\"\n",
+                    dir.display()
+                );
+                std::fs::write(dir.join("browser/chrome"), wrapper).unwrap();
+            },
+        ) else {
+            return;
+        };
+        let parent = parent_id();
+        let workspace = dir.join("dev/testburg");
+        let inside = seal(&parent, &workspace).await;
+
+        let outcome = test_a_page(&dir, Isolation::Sealed).await;
+        crate::namespaces::shutdown(&parent);
+
+        // Only that it was started in there: finding out what the script
+        // starts may mean starting it out here first.
+        let started = std::fs::read_to_string(workspace.join("started")).unwrap_or_default();
+        assert!(
+            started.lines().any(|l| l == inside),
+            "the browser behind the script never started inside: {outcome:#?}"
         );
     }
 
@@ -485,6 +556,81 @@ mod tests {
 #[cfg(test)]
 mod live {
     use super::*;
+
+    /// Folders a sealed plan must see and be unable to change, as `PATH` lists
+    /// them. Set for the child that [`a_browser_behind_a_script_opens_the_page`]
+    /// starts.
+    const LOADED_FROM: &str = "BROWSER_LOADED_FROM";
+
+    /// WO-563: the same again, with the browser a script that starts Chrome from
+    /// another folder, through a link, with a folder of libraries beside it.
+    ///
+    /// In a child because the browser is chosen by an environment variable.
+    #[test]
+    #[ignore = "launches a real browser in real namespaces; needs FACTORY_HELPER_BINARY"]
+    fn a_browser_behind_a_script_opens_the_page() {
+        use std::os::unix::fs::PermissionsExt;
+        let chrome = factory_browser::browser_program().expect("this test needs a Chrome");
+        let chrome = chrome.canonicalize().unwrap();
+        let needs = std::process::Command::new("ldd")
+            .arg(&chrome)
+            .output()
+            .unwrap();
+        let needs = String::from_utf8_lossy(&needs.stdout).into_owned();
+        let library = needs
+            .lines()
+            .find(|line| line.contains("libnss3.so"))
+            .and_then(|line| line.split_whitespace().find(|word| word.starts_with('/')))
+            .expect("this test needs Chrome itself, not a script that starts it");
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        for folder in ["bin", "v1/lib"] {
+            std::fs::create_dir_all(root.join(folder)).unwrap();
+        }
+        let copied = std::process::Command::new("cp")
+            .arg("-r")
+            .arg(chrome.parent().unwrap())
+            .arg(root.join("v1/chrome"))
+            .status()
+            .unwrap();
+        assert!(copied.success());
+        std::fs::copy(library, root.join("v1/lib/libnss3.so")).unwrap();
+        std::os::unix::fs::symlink("v1", root.join("current")).unwrap();
+        let script = root.join("bin/chrome");
+        let program = chrome.file_name().unwrap().to_str().unwrap();
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nroot=\"$(dirname \"$0\")/../current\"\n\
+                 LD_LIBRARY_PATH=\"$root/lib\" exec \"$root/chrome/{program}\" \"$@\"\n"
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let loaded_from = ["v1/chrome", "v1/lib", "current/chrome", "current/lib"];
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "tools::browser_test::live::a_helpers_browser_opens_its_parents_page",
+                "--include-ignored",
+                "--nocapture",
+            ])
+            .env("FACTORY_CHROME_EXECUTABLE", &script)
+            .env(
+                LOADED_FROM,
+                std::env::join_paths(loaded_from.map(|f| root.join(f))).unwrap(),
+            )
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
 
     /// A real Chrome, for a helper of each kind of plan: it opens a page only
     /// its parent's network has, and starts again after being closed and after
@@ -571,13 +717,22 @@ mod live {
             }
 
             if isolation.is_sealed() {
-                let folder = program.parent().unwrap().display().to_string();
-                let write = format!(
-                    "mount -o remount,rw '{folder}'; mount -o remount,bind,rw '{folder}'; \
-                     touch '{folder}/changed'"
-                );
-                assert!(!inside(&write).output().unwrap().status.success());
-                assert!(!program.with_file_name("changed").exists());
+                let loaded_from = std::env::var_os(LOADED_FROM).unwrap_or_default();
+                let own = program.parent().unwrap().to_path_buf();
+                for folder in std::env::split_paths(&loaded_from)
+                    .filter(|folder| folder.is_absolute())
+                    .chain([own])
+                {
+                    let at = folder.display();
+                    let seen = inside(&format!("ls -A '{at}'")).output().unwrap();
+                    assert!(!seen.stdout.is_empty(), "{at} is not there");
+                    let write = format!(
+                        "mount -o remount,rw '{at}'; mount -o remount,bind,rw '{at}'; \
+                         touch '{at}/changed'"
+                    );
+                    assert!(!inside(&write).output().unwrap().status.success());
+                    assert!(!folder.join("changed").exists());
+                }
             }
             let _ = server.kill();
             let _ = server.wait();
