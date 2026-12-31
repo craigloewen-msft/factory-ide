@@ -63,6 +63,8 @@ pub fn QcInbox() -> impl IntoView {
                                 <span class=risk_class(i.risk)>{i.risk.label()}</span>
                                 <span class="faint tiny">{" "}{i.id.to_string()}" "</span>
                                 {i.title.clone()}
+                                " "
+                                {super::isolation::isolation_tag(&i)}
                             </div>
                             <div class="small muted">{why}</div>
                             {brought_up_at(&i).map(|at| view! {

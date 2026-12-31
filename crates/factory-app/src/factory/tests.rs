@@ -5024,6 +5024,155 @@ async fn a_restarted_request_does_not_repeat_its_own_order() {
     finish(&second).await;
 }
 
+/// WO-551: an order the user scrapped can be taken back to intake, so that it
+/// can run again with other isolation. It has no pull request to revive.
+#[tokio::test]
+async fn isolated_orders_that_were_scrapped_can_be_restarted() {
+    let _gate = GLOBAL_KINGDOM.lock().await;
+    let _floor = floor_with_the_factory();
+    let (_, run) = with_a_run("c1", |_| ());
+    let id = intake::file_from_run(&run, "Ports are broken", "It fails.").unwrap();
+    let first = settled(&id).await;
+    let RequestState::Dispatched { item } = first.state else {
+        panic!("{first:#?}");
+    };
+    engine::apply(
+        &item,
+        Event::Verdict(factory_core::Verdict::Scrap {
+            reason: "Scrapped".into(),
+        }),
+    )
+    .unwrap();
+    intake::restart(&id)
+        .await
+        .expect("a scrapped order is restarted");
+    let again = settled(&id).await;
+    let RequestState::Dispatched { item: second } = again.state else {
+        panic!("{again:#?}");
+    };
+    assert_ne!(second, item);
+    finish(&second).await;
+}
+
+/// The isolation the user picked on a scrapped order is what its next one gets,
+/// and the old order's page can no longer touch that one.
+#[tokio::test]
+async fn a_restart_keeps_the_isolation_the_user_picked() {
+    use crate::factory_api::{restart_request, set_isolation};
+    use factory_core::Isolation::{Isolated, Sealed, Shared};
+    let _gate = GLOBAL_KINGDOM.lock().await;
+    let _floor = floor_with_the_factory();
+    let (_, run) = with_a_run("c1", |_| ());
+    let id = intake::file_from_run(&run, "Ports are broken", "It fails.").unwrap();
+    let RequestState::Dispatched { item: first } = settled(&id).await.state else {
+        panic!("not dispatched");
+    };
+    engine::amend(&first, |i| {
+        let mut i = i.clone();
+        i.isolation = Some(Sealed);
+        Some(i)
+    })
+    .unwrap();
+    engine::apply(
+        &first,
+        Event::Verdict(factory_core::Verdict::Scrap {
+            reason: "Scrapped".into(),
+        }),
+    )
+    .unwrap();
+    // No isolation at all, so this needs no namespaces.
+    let changed = set_isolation(first.to_string(), Shared).await.unwrap();
+    assert_eq!(changed.next_isolation, Some(Shared));
+    assert!(changed.has_isolated_files(), "the old order ran as it did");
+
+    let request = id.as_str().to_string();
+    restart_request(request.clone(), first.to_string())
+        .await
+        .unwrap();
+    // In intake there is no order to steer.
+    assert!(set_isolation(first.to_string(), Isolated).await.is_err());
+    let RequestState::Dispatched { item: second } = settled(&id).await.state else {
+        panic!("not dispatched again");
+    };
+    let next = engine::item(&second).unwrap();
+    assert_eq!(next.isolation_choice, Some(Shared));
+    assert_eq!(next.effective_isolation(), Shared);
+    assert!(next.trail.iter().any(|t| t.note.contains("No isolation")));
+
+    let refused = restart_request(request, first.to_string()).await;
+    assert!(refused.unwrap_err().to_string().contains(second.as_str()));
+    assert!(set_isolation(first.to_string(), Isolated).await.is_err());
+    assert!(!engine::item(&second).unwrap().state.is_settled());
+    finish(&second).await;
+}
+
+/// A run follows the isolation the user picks, both ways, from its next agent
+/// stage, and what it compiled while sealed is not kept.
+#[tokio::test]
+async fn a_run_moves_to_the_isolation_the_user_picked() {
+    use crate::factory_api::set_isolation;
+    use factory_core::Isolation::{Isolated, Sealed};
+    let _gate = GLOBAL_KINGDOM.lock().await;
+    if crate::namespaces::availability().is_err() {
+        return;
+    }
+    let floor = floor();
+    let item = engine::create_with(&CityId::new("c1"), "Add a greeting", line(), |i| {
+        i.isolation = Some(Sealed)
+    })
+    .unwrap();
+    let at_qc = |i: &WorkItem| matches!(i.state, ItemState::Waiting(_) | ItemState::Stopped { .. });
+    let waiting = until(&item.id, "QC", at_qc).await;
+    let run = waiting.run.clone().expect("a run did the work");
+    let plan = || crate::api::snapshot(&run).unwrap();
+    assert_eq!(plan().isolation, Sealed);
+
+    let target = floor
+        .project
+        .join("target/plans")
+        .join(plan().workspace.id.unwrap());
+    let compile = || {
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::write(target.join("left-behind"), "x").unwrap();
+    };
+    let again = |to| {
+        let id = item.id.clone();
+        async move {
+            let changed = set_isolation(id.to_string(), to).await.unwrap();
+            assert_ne!(changed.effective_isolation(), to, "not before the stage");
+            engine::apply(
+                &id,
+                Event::Verdict(factory_core::Verdict::Rework {
+                    note: "Again.".into(),
+                }),
+            )
+            .unwrap();
+            until(&id, "QC again", at_qc).await
+        }
+    };
+    let told = |what: &str| {
+        plan()
+            .transcript
+            .iter()
+            .any(|e| matches!(e, factory_core::Entry::Message(m) if m.body.contains(what)))
+    };
+
+    compile();
+    let lowered = again(Isolated).await;
+    assert_eq!(lowered.effective_isolation(), Isolated);
+    assert_eq!(plan().isolation, Isolated);
+    assert!(!target.exists(), "nothing compiled while sealed is kept");
+    assert!(told("you now share this machine's files"));
+
+    compile();
+    let raised = again(Sealed).await;
+    assert_eq!(raised.effective_isolation(), Sealed);
+    assert_eq!(plan().isolation, Sealed);
+    assert!(target.exists(), "its own build is still good");
+    assert!(told("you now have a filesystem and a network of your own"));
+    finish(&item.id).await;
+}
+
 /// Offered to a work order's own run on another project, and to nothing else.
 #[tokio::test]
 async fn only_an_order_on_another_project_may_file_about_the_factory() {

@@ -146,6 +146,8 @@ fn LedgerRow(item: WorkItem) -> impl IntoView {
                     " "
                     {item.title.clone()}
                 </a>
+                " "
+                {super::isolation::isolation_tag(&item)}
                 <div class="tiny faint">
                     {city}" \u{b7} "{detail}
                     {item.external.clone().map(|e| view! {

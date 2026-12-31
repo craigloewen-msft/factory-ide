@@ -488,6 +488,7 @@ mod tests {
             filed_by: None,
             investigates: None,
             depends_on: Vec::new(),
+            isolation_choice: None,
             state,
             triage: None,
             decisions: Vec::new(),

@@ -492,6 +492,8 @@ fn workspace_block(
              than working around it. `ps` shows only this plan's own processes.",
         );
 
+        out.push_str(windows_programs_note(on_wsl()));
+
         // Where it is actually standing. The workspace is bound at `/app` as
         // well as at the path named above, and `/app` is where commands start
         // -- so `pwd` disagrees with the working directory this prompt opens
@@ -553,6 +555,25 @@ fn workspace_block(
         }
     }
     out
+}
+
+/// Whether this machine is WSL, where Windows programs run from Linux.
+fn on_wsl() -> bool {
+    std::fs::read_to_string("/proc/sys/kernel/osrelease")
+        .is_ok_and(|kernel| kernel.to_lowercase().contains("microsoft"))
+}
+
+/// What a sealed plan is told of Windows. A model that finds no `wslc.exe`
+/// otherwise reports that the machine has none.
+fn windows_programs_note(on_wsl: bool) -> &'static str {
+    if !on_wsl {
+        return "";
+    }
+    "\n\nThis machine is Windows with WSL. Its Windows programs, such as `wslc.exe` and \
+     `cmd.exe`, and the Windows drives under `/mnt` exist, but they are not shared with this \
+     plan, so you cannot run them. Never report that they are not installed. If a check needs \
+     one, say in your report which check you could not run and that it is because this work's \
+     files are isolated, which the user can change."
 }
 
 /// The city's shared services, and where this particular plan reaches them.
@@ -1505,6 +1526,16 @@ mod tests {
                  otherwise: {block}"
             );
         }
+    }
+
+    #[test]
+    fn a_sealed_plan_on_wsl_is_told_windows_programs_are_not_shared() {
+        let told = windows_programs_note(true);
+        assert!(told.contains("`wslc.exe`") && told.contains("not shared"));
+        assert!(windows_programs_note(false).is_empty());
+        let workspace = factory_core::Workspace::in_place("/dev/city");
+        let ordinary = workspace_block(&workspace, factory_core::Isolation::Isolated, &[]);
+        assert!(!ordinary.contains("wslc.exe"));
     }
 
     #[test]

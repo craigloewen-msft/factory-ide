@@ -10,6 +10,7 @@ mod badges;
 mod dashboard;
 mod floor;
 mod intake;
+mod isolation;
 mod items;
 mod ledger;
 mod lines;

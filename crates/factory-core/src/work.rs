@@ -824,6 +824,15 @@ pub struct WorkItem {
     /// text, or a port it could not share.
     #[serde(default)]
     pub isolation: Option<crate::Isolation>,
+    /// The isolation the user picked for this one item. It wins over its line,
+    /// its project and [`Self::isolation`], up or down. Only he sets it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub isolation_choice: Option<crate::Isolation>,
+    /// What he has picked since, not in force yet: it becomes
+    /// [`Self::isolation_choice`] when an agent stage next starts, because what
+    /// a run has started cannot be moved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_isolation: Option<crate::Isolation>,
     /// What it is queued behind right now, while it waits for a resource:
     /// "tcp:3000, held by WO-2".
     #[serde(default)]
@@ -1008,6 +1017,8 @@ impl WorkItem {
             auto_run: false,
             design_needs_user: false,
             isolation: None,
+            isolation_choice: None,
+            next_isolation: None,
             waiting_on: None,
             doing: None,
             waiting_since: None,
@@ -1113,9 +1124,13 @@ impl WorkItem {
         }
     }
 
-    /// The isolation its runs and checks get: its line's, or stronger. On a
-    /// Windows project, sealed work the user let run unsealed is shared.
+    /// The isolation its runs and checks get: what the user picked for it, else
+    /// its line's, or stronger. On a Windows project, sealed work the user let
+    /// run unsealed is shared.
     pub fn effective_isolation(&self) -> crate::Isolation {
+        if let Some(choice) = self.isolation_choice.filter(|_| !self.project.is_windows()) {
+            return choice;
+        }
         let wanted = match self.isolation {
             Some(i) => self.line.isolation.at_least(i),
             None => self.line.isolation,
@@ -1127,6 +1142,36 @@ impl WorkItem {
             wanted.on_windows()
         } else {
             wanted
+        }
+    }
+
+    /// Whether its runs have a filesystem of their own. Never on a Windows
+    /// project, which has none to give: work that needs one stops there.
+    pub fn has_isolated_files(&self) -> bool {
+        !self.project.is_windows() && self.effective_isolation().is_sealed()
+    }
+
+    /// Why it has the isolation it has, for the user.
+    pub fn isolation_reason(&self) -> &'static str {
+        use crate::Isolation::{Isolated, Sealed};
+        let of_line = self.line.isolation;
+        if self.isolation_choice.is_some() {
+            "You chose this for this order."
+        } else if self.isolation == Some(Sealed) {
+            "Its request was written by someone else, or is based on text that was."
+        } else if self.isolation == Some(Isolated) && !of_line.is_isolated() {
+            "It was given its own network after a port was busy."
+        } else if of_line.is_sealed() && self.project_isolation != Some(Sealed) {
+            // A fix of someone else's pull request is sealed on its line.
+            if self.fixes.is_some() {
+                "It fixes a pull request from someone else, or its line requires this."
+            } else {
+                "Its line requires this."
+            }
+        } else if self.project_isolation == Some(of_line) {
+            "This is its project's default."
+        } else {
+            "This is its line's default."
         }
     }
 

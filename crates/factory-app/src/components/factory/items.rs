@@ -241,6 +241,7 @@ pub(crate) fn ItemCard(item: WorkItem) -> impl IntoView {
                 <span class=format!("tag {tag}")>{tag_label(&item)}</span>
                 <span class="proj">{city}</span>
                 <span class=format!("pill {tint}")>{label}</span>
+                {super::isolation::isolation_tag(&item)}
                 {item.cost.usd_label().map(|usd| view! { <span class="cost mono">{usd}</span> })}
             </div>
             <div class="meta">

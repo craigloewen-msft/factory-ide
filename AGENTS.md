@@ -75,6 +75,7 @@ the factory adds):
 | permissions, access | `Permissions::ReadOnly` / `Full` / `Review` |
 | a pull-request review | `Permissions::Review`, `PullRequestReview`, `submit_review` |
 | on this machine / a network of its own / a machine of its own | `Isolation::Shared` / `Isolated` / `Sealed` |
+| isolated files / shared files / no isolation, on an order | `Isolation::level_name`, `WorkItem::isolation_choice`, `Event::Isolate`, `components/factory/isolation.rs` |
 | a sandbox | `Sandbox` |
 | a shared service | `ServiceSpec`, `RunningService`, `SharedService` |
 | the plant (the screen) | `PlantStatus`, `components/factory/plant.rs` |

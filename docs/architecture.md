@@ -299,6 +299,23 @@ An order snapshots the choice when created, including for a later review-to-fix
 transition. Direct launches can override it for that launch only. Old plans
 without an isolation field still deserialize as `Shared`.
 
+An order whose files are isolated carries an **Isolated files** tag wherever
+orders are listed. On its own page the tag opens a panel where the user changes
+that one order (`Event::Isolate`):
+
+- **His choice wins** over the line, the project and the request
+  (`WorkItem::isolation_choice`), up or down. Nothing else sets it, and a review
+  that becomes a fix drops it.
+- **It takes effect when an agent stage next starts.** Until then it is
+  `WorkItem::next_isolation`, because a running process cannot change namespace.
+  Shipping does not bring it in. `runs::match_isolation` stops what the run
+  started, moves it and tells the agent.
+- **Leaving a seal throws away what was compiled in it**
+  (`worktree::discard_sealed_build`), because later work would reuse and run it.
+- **A scrapped order takes it too**, for the order its request becomes when he
+  restarts it (`Request::isolation_choice`).
+- A Windows project has nothing to change.
+
 `Isolation` has three modes:
 
 | Shown as | In code | What it gets |

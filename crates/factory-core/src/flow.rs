@@ -40,6 +40,11 @@ pub enum Event {
     Covered {
         coverage: TestCoverage,
     },
+    /// The user picked how far this one item is walled off. A scrapped item
+    /// takes it too, for the item its request becomes if he restarts it.
+    Isolate {
+        to: crate::Isolation,
+    },
     /// The user judged it at QC.
     Verdict(Verdict),
     /// Its project is on auto run, so its QC gate is passed without the user.
@@ -111,6 +116,7 @@ impl Event {
             Event::NoReport { .. } => "note a missing report",
             Event::AwaitFix => "hold it for a fix",
             Event::Covered { .. } => "set the test coverage",
+            Event::Isolate { .. } => "change the isolation of it",
             Event::Verdict(_) => "take a verdict",
             Event::AutoApproved => "approve it by auto run",
             Event::AutoRestarted => "start it again by auto run",
@@ -153,7 +159,10 @@ pub fn upgrade_line(item: &mut WorkItem) {
 
 /// Applies `event` to `item`.
 pub fn advance(item: &WorkItem, event: Event, at: Option<Timestamp>) -> Result<WorkItem, Refused> {
-    if item.state.is_settled() {
+    let restartable = matches!(item.state, ItemState::Scrapped { .. })
+        && item.from_request.is_some()
+        && matches!(event, Event::Isolate { .. });
+    if item.state.is_settled() && !restartable {
         return Err(Refused(format!(
             "{} is {} already.",
             item.id,
@@ -177,6 +186,8 @@ pub fn advance(item: &WorkItem, event: Event, at: Option<Timestamp>) -> Result<W
         (_, Event::Stop { why, kind }) => {
             stop(&mut next, why.clone(), *kind, at);
         }
+
+        (_, Event::Isolate { to }) => isolate(&mut next, *to, at)?,
 
         (ItemState::Stopped { .. }, Event::Remedy(remedy)) => {
             next.restarts = 0;
@@ -281,6 +292,9 @@ pub fn advance(item: &WorkItem, event: Event, at: Option<Timestamp>) -> Result<W
             // for repair (attempt 1 again) would look already reported.
             if matches!(effect, Effect::StartRun { .. }) {
                 next.report = None;
+                if let Some(chosen) = next.next_isolation.take() {
+                    next.isolation_choice = Some(chosen);
+                }
             }
             next.attempts = attempt;
             next.state = ItemState::Running;
@@ -884,6 +898,8 @@ fn reroute(
     next.doubts.clear();
     // Allowed for the review; building from the same text is asked about anew.
     next.waived.retain(|w| w != stop::WAIVE_SEAL);
+    next.isolation_choice = None;
+    next.next_isolation = None;
     next.attempts = 0;
     next.repairs = 0;
     next.ship_repairs = 0;
@@ -900,6 +916,45 @@ fn reroute(
         .position(|s| s.kind != StageKind::Triage)
         .unwrap_or(0);
     enter(next, first, at);
+    Ok(())
+}
+
+/// Records the isolation the user picked. Before it has a run it is in force at
+/// once; after that from the next agent stage.
+fn isolate(
+    next: &mut WorkItem,
+    to: crate::Isolation,
+    at: Option<Timestamp>,
+) -> Result<(), Refused> {
+    if next.project.is_windows() {
+        return Err(Refused(crate::Isolation::WINDOWS_WHY.into()));
+    }
+    let now = next.effective_isolation();
+    if to == next.next_isolation.unwrap_or(now) {
+        return Ok(());
+    }
+    let name = to.level_name();
+    let scrapped = next.state.is_settled();
+    let note = if to == now {
+        next.next_isolation = None;
+        format!("You kept its isolation as it is: {name}.")
+    } else if next.run.is_none() && matches!(next.state, ItemState::Queued) {
+        next.isolation_choice = Some(to);
+        format!("You changed its isolation to: {name}.")
+    } else {
+        next.next_isolation = Some(to);
+        let from = if scrapped {
+            "if it is restarted from intake"
+        } else {
+            "from its agent's next stage"
+        };
+        format!("You changed its isolation to: {name}, {from}.")
+    };
+    if scrapped {
+        // An older record has only its last update to say when it ended.
+        next.finished_at = next.finished();
+    }
+    next.log(at, TrailKind::Note, note);
     Ok(())
 }
 
@@ -1176,6 +1231,10 @@ fn apply_remedy(
                     .unwrap_or_default()
                     .at_least(crate::Isolation::Isolated),
             );
+            // His own earlier choice would win over it.
+            for chosen in [&mut next.isolation_choice, &mut next.next_isolation] {
+                *chosen = chosen.map(|c| c.at_least(crate::Isolation::Isolated));
+            }
             next.log(
                 at,
                 TrailKind::Remedied,
@@ -3138,6 +3197,115 @@ mod tests {
         assert_eq!(i.effective_isolation(), Isolation::Isolated);
         assert_eq!(i.state, ItemState::Queued);
         assert_eq!(i.stage_kind(), Some(StageKind::Build));
+    }
+
+    fn isolate(i: &WorkItem, to: Isolation) -> WorkItem {
+        go(i, Event::Isolate { to })
+    }
+
+    #[test]
+    fn the_users_isolation_wins_over_the_line_the_project_and_the_request() {
+        for to in [Isolation::Shared, Isolation::Isolated] {
+            let mut i = item(Pipeline::bug_fix(), 1);
+            i.line.isolation = Isolation::Sealed;
+            i.project_isolation = Some(Isolation::Sealed);
+            i.isolation = Some(Isolation::Sealed);
+            assert!(i.has_isolated_files());
+            // Nothing has run, so there is nothing to wait for.
+            let i = isolate(&i, to);
+            assert_eq!((i.effective_isolation(), i.next_isolation), (to, None));
+            assert_eq!(i.isolation_reason(), "You chose this for this order.");
+            let note = &i.trail.last().unwrap().note;
+            assert!(note.contains(to.level_name()), "{note}");
+        }
+    }
+
+    #[test]
+    fn a_changed_isolation_waits_for_the_next_agent_stage() {
+        let mut i = building(1);
+        i.isolation = Some(Isolation::Sealed);
+        i.run = Some(crate::PlanId::new("plan-1"));
+        assert_eq!(i.state, ItemState::Running);
+        let changed = isolate(&i, Isolation::Isolated);
+        assert_eq!(changed.state, i.state);
+        assert_eq!(changed.pending_effect, i.pending_effect);
+        assert_eq!(changed.effective_isolation(), Isolation::Sealed);
+        // Picking what it has already takes the change back.
+        assert_eq!(isolate(&changed, Isolation::Sealed).next_isolation, None);
+
+        let stopped = go(
+            &changed,
+            Event::Stop {
+                why: "boom".into(),
+                kind: StopKind::Fault,
+            },
+        );
+        let queued = go(&stopped, Event::Resume);
+        assert_eq!(queued.effective_isolation(), Isolation::Sealed);
+        let running = go(&queued, Event::Dispatched);
+        assert_eq!(running.effective_isolation(), Isolation::Isolated);
+        assert_eq!(running.next_isolation, None);
+    }
+
+    /// Shipping uses the workspace as the last agent left it.
+    #[test]
+    fn shipping_does_not_bring_a_changed_isolation_into_force() {
+        let mut i = building(1);
+        i.isolation = Some(Isolation::Sealed);
+        i.run = Some(crate::PlanId::new("plan-1"));
+        i.stage = i.line.stages.len();
+        while i.current_stage().map(|s| s.kind) != Some(StageKind::Ship) {
+            i.stage -= 1;
+        }
+        i.state = ItemState::Queued;
+        i.pending_effect = None;
+        let i = go(&isolate(&i, Isolation::Isolated), Event::Dispatched);
+        assert!(matches!(i.pending_effect, Some(Effect::Ship { .. })));
+        assert!(i.has_isolated_files());
+        assert_eq!(i.next_isolation, Some(Isolation::Isolated));
+    }
+
+    #[test]
+    fn only_a_scrapped_order_with_a_request_takes_isolation_once_it_is_over() {
+        let to = Isolation::Isolated;
+        let mut i = building(1);
+        i.isolation = Some(Isolation::Sealed);
+        i.state = ItemState::Scrapped { reason: "x".into() };
+        i.updated_at = Some(Timestamp(5));
+        assert!(advance(&i, Event::Isolate { to }, None).is_err());
+        i.from_request = Some(crate::RequestId::numbered(1));
+        let changed = advance(&i, Event::Isolate { to }, Some(Timestamp(9))).unwrap();
+        assert_eq!(changed.state, i.state);
+        assert_eq!(changed.next_isolation, Some(to));
+        assert_eq!(changed.finished(), Some(Timestamp(5)));
+        // Nothing else reopens it.
+        assert!(advance(&i, Event::Resume, None).is_err());
+        i.state = ItemState::Done { note: "x".into() };
+        assert!(advance(&i, Event::Isolate { to }, None).is_err());
+    }
+
+    #[test]
+    fn a_windows_project_has_no_isolation_to_change() {
+        let mut i = building(1);
+        i.project = CityId::new(".win-shop");
+        let to = Isolation::Sealed;
+        assert!(advance(&i, Event::Isolate { to }, None).is_err());
+        i.isolation = Some(Isolation::Sealed);
+        assert!(!i.has_isolated_files());
+    }
+
+    #[test]
+    fn an_own_network_is_given_even_after_the_user_chose_none() {
+        let i = isolate(&item(Pipeline::bug_fix(), 1), Isolation::Shared);
+        let i = go(
+            &i,
+            Event::Stop {
+                why: "port 3000 stayed busy".into(),
+                kind: StopKind::ResourceCollision,
+            },
+        );
+        let i = remedy(&i, RemedyKind::OwnNetwork, "");
+        assert_eq!(i.effective_isolation(), Isolation::Isolated);
     }
 
     #[test]

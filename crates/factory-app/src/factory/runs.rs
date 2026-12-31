@@ -572,7 +572,7 @@ pub async fn run_stage(id: &WorkItemId, stage: usize, attempt: u32) -> Result<()
 
     let model_override = routine_model(&run, &spec).await;
 
-    raise_isolation(&run, &item).await?;
+    let moved = match_isolation(&run, &item).await?;
     if spec.permissions == factory_core::Permissions::Review {
         refuse_pushes(&run)?;
     }
@@ -663,6 +663,9 @@ pub async fn run_stage(id: &WorkItemId, stage: usize, attempt: u32) -> Result<()
                 );
             }
         }
+        if let Some(moved) = moved {
+            prompt.push_str(&format!("\n\n{moved}"));
+        }
         update(&mut kingdom, &run, |p| {
             p.permissions = spec.permissions;
             p.hear_queued();
@@ -736,31 +739,92 @@ pub(super) fn refuse_sealed_on_windows(item: &WorkItem) -> Result<(), String> {
     ))
 }
 
-/// Walls the run off further when the item now needs it -- the user gave it a
-/// network of its own after it collided over a port. Only between turns:
-/// what the run already started is on the old network and is stopped first,
-/// because a process cannot be moved into a namespace.
+/// Walls the run off as the item now asks -- the user gave it a network of its
+/// own after it collided over a port, or picked another isolation for it. Only
+/// between turns: what the run already started is stopped first, because a
+/// process cannot be moved into a namespace or out of one.
 ///
-/// The one way down: a run recorded as sealed on a Windows project, once the
-/// user has let its order run unsealed. It never ran sealed there.
-async fn raise_isolation(run: &PlanId, item: &WorkItem) -> Result<(), String> {
+/// Down only on the user's word: his choice for this item, or, on a Windows
+/// project, his letting it run unsealed. It never ran sealed there.
+///
+/// Returns what to tell the agent, whose conversation describes the old place.
+async fn match_isolation(run: &PlanId, item: &WorkItem) -> Result<Option<&'static str>, String> {
     refuse_sealed_on_windows(item)?;
     let wanted = item.effective_isolation();
     let current = crate::api::snapshot(run)
         .map(|p| p.isolation)
         .unwrap_or_default();
     let unsealed = item.project.is_windows() && item.waives(factory_core::stop::WAIVE_SEAL);
-    if current == wanted || (current.at_least(wanted) == current && !unsealed) {
-        return Ok(());
+    let may_lower = unsealed || item.isolation_choice == Some(wanted);
+    if current == wanted || (wanted.is_weaker_than(current) && !may_lower) {
+        return Ok(None);
     }
     if wanted.is_isolated() {
         crate::namespaces::availability().map_err(|e| e.to_string())?;
     }
+    crate::tools::tmux::dismiss(run).await;
+    crate::tools::browser::dismiss(run).await;
     crate::terminal::shutdown(run);
     crate::namespaces::shutdown(run);
+    if current.is_sealed() && !item.project.is_windows() {
+        // From here on the run counts as unsealed, so what it compiles is kept
+        // for later work and run on this machine. What it left while sealed
+        // must not be: no diff shows it.
+        discard_build(run).await?;
+    }
     let mut kingdom = lock().map_err(|e| e.to_string())?;
-    update(&mut kingdom, run, |p| p.isolation = wanted);
-    Ok(())
+    update(&mut kingdom, run, |p| {
+        p.isolation = wanted;
+        p.note(
+            factory_core::NoteKind::Workspace,
+            format!(
+                "Isolation changed from \u{201c}{}\u{201d} to \u{201c}{}\u{201d}. Anything \
+                 this work had running was stopped.",
+                current.level_name(),
+                wanted.level_name()
+            ),
+        );
+    });
+    Ok(Some(told_of_isolation(wanted)))
+}
+
+/// What the agent is told when its run has been moved to `now`.
+fn told_of_isolation(now: factory_core::Isolation) -> &'static str {
+    use factory_core::Isolation;
+    match now {
+        Isolation::Sealed => {
+            "The isolation of this work has changed: you now have a filesystem and a network of \
+             your own, and only the folders you are told of are shared with you. Anything you \
+             had running was stopped."
+        }
+        Isolation::Isolated => {
+            "The isolation of this work has changed: you now share this machine's files and \
+             programs, and have a network of your own. What this conversation says of files or \
+             programs you could or could not reach may no longer hold, so check again. Use the \
+             workspace path you were given, not `/app`. Anything you had running was stopped."
+        }
+        Isolation::Shared => {
+            "The isolation of this work has changed: you now share this machine's files, programs \
+             and network with the user and other work. What this conversation says of what you \
+             could or could not reach may no longer hold, so check again. Use the workspace path \
+             you were given, not `/app`. Anything you had running was stopped."
+        }
+    }
+}
+
+/// Throws away what `run` has compiled.
+async fn discard_build(run: &PlanId) -> Result<(), String> {
+    let (workspace, city_root) = {
+        let kingdom = lock().map_err(|e| e.to_string())?;
+        let plan = kingdom.plan(run).ok_or("Its run is gone.")?;
+        let city = kingdom.city(&plan.city).ok_or("Its project is gone.")?;
+        (plan.workspace.clone(), city.checkout(&kingdom.root))
+    };
+    crate::worktree::discard_sealed_build(&city_root, &workspace)
+        .await
+        .map_err(|e| {
+            format!("What it compiled while its files were isolated could not be removed: {e}")
+        })
 }
 
 /// Writes the hook that refuses a review's pushes. The review goes ahead

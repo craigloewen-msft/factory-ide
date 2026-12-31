@@ -466,7 +466,8 @@ This is where the existing code is strongest, and it mostly needs re-framing.
   agent slots (concurrency) and resource meters.
 - **Isolation tiers** stay as they are, `Isolation::{Shared, Isolated,
   Sealed}`, but become **per line policy** rather than a per-plan toggle.
-  Untrusted-source lines default to `Sealed`.
+  Untrusted-source lines default to `Sealed`. The user can change one order's
+  tier on its page, up or down, from its next agent stage.
 - **Leases** generalise today's port-collision detection into a single
   arbiter:
 

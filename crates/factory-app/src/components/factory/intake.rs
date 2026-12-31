@@ -1265,8 +1265,8 @@ mod source_summary_tests {
     }
 }
 
-/// "Restart from intake", confirmed inline: scraps the request's work order
-/// and sends the request back through triage.
+/// "Restart from intake", confirmed inline: scraps the request's work order,
+/// unless it is over already, and sends the request back through triage.
 #[component]
 pub fn RestartFromIntake(
     request: String,
@@ -1277,10 +1277,20 @@ pub fn RestartFromIntake(
     let state = expect_context::<KingdomState>();
     let (asking, set_asking) = signal(false);
     let request = StoredValue::new(request);
+    let item = StoredValue::new(item);
+    let over = move || {
+        state.items.with(|all| {
+            item.with_value(|id| {
+                all.iter()
+                    .any(|i| i.id.as_str() == id && i.state.is_settled())
+            })
+        })
+    };
     let restart = Action::new(move |id: &String| {
         let id = id.clone();
+        let item = item.get_value();
         async move {
-            match crate::factory_api::restart_request(id).await {
+            match crate::factory_api::restart_request(id, item).await {
                 Ok(_) => {
                     state.error.set(None);
                     if let Ok((requests, _)) = crate::factory_api::list_requests().await {
@@ -1299,7 +1309,11 @@ pub fn RestartFromIntake(
                 view! {
                     <button
                         class="btn ghost"
-                        title="Scrap its work order and take the request back to the start of intake."
+                        title=move || if over() {
+                            "Take its request back to the start of intake, for a new work order."
+                        } else {
+                            "Scrap its work order and take the request back to the start of intake."
+                        }
                         on:click=move |_| set_asking.set(true)
                     >
                         "Restart from intake"
@@ -1308,9 +1322,13 @@ pub fn RestartFromIntake(
             }
         >
             <span>
-                {match pr {
-                    Some(n) => format!("Restart {item} from intake? This checks first that PR #{n} is still open. "),
-                    None => format!("Scrap {item} and restart? "),
+                {move || {
+                    let item = item.get_value();
+                    match pr {
+                        Some(n) => format!("Restart {item} from intake? This checks first that PR #{n} is still open. "),
+                        None if over() => format!("Start {item}'s request again as a new work order? "),
+                        None => format!("Scrap {item} and restart? "),
+                    }
                 }}
             </span>
             <button
@@ -1353,6 +1371,7 @@ mod tests {
             filed_by: None,
             investigates: None,
             depends_on: Vec::new(),
+            isolation_choice: None,
             state,
             triage: None,
             decisions: Vec::new(),

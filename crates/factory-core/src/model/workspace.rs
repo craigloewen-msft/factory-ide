@@ -142,6 +142,22 @@ impl Isolation {
         }
     }
 
+    /// What each level is called where the user picks one for an order. It
+    /// names the files, which are what differs in practice: nearly all work has
+    /// a network of its own.
+    pub fn level_name(self) -> &'static str {
+        match self {
+            Isolation::Shared => "No isolation",
+            Isolation::Isolated => "Shared files",
+            Isolation::Sealed => "Isolated files",
+        }
+    }
+
+    /// Whether this walls work off less than `other` does.
+    pub fn is_weaker_than(self, other: Isolation) -> bool {
+        self.at_least(other) != self
+    }
+
     /// The stronger of the two: a rung up the ladder never comes back down.
     pub fn at_least(self, other: Isolation) -> Isolation {
         let rank = |i: Isolation| match i {

@@ -7,6 +7,7 @@
 use super::action_bar::{ActionBar, Drafts};
 use super::andon::stopped_at;
 use super::intake::{risk_class, RestartFromIntake};
+use super::isolation::{is_latest, IsolationControl};
 use super::items::{
     brought_up_at, check_tally, history, now_doing, outcome_of, pill_of, short_duration,
     ticking_clock, whereabouts, Decision, Stepper,
@@ -69,7 +70,7 @@ fn ItemPage(id: Memo<String>) -> impl IntoView {
     let run_id = Memo::new(move |_| run.get());
     let drafts = drafts(state, item);
 
-    let head = move || {
+    let facts = move || {
         item.get().map(|i| {
             let (label, tint) = pill_of(&i);
             let city = state
@@ -77,40 +78,50 @@ fn ItemPage(id: Memo<String>) -> impl IntoView {
                 .with(|k| k.city(&i.project).map(|c| c.name.clone()))
                 .unwrap_or_else(|| i.project.to_string());
             view! {
-                <div class="page-head">
-                    <div>
-                        <h1>
-                            <span class="faint">{i.id.to_string()}" "</span>
-                            {i.title.clone()}
-                        </h1>
-                        <p class="row wrap">
-                            <span class=format!("pill {tint}")>{label}</span>
-                            <span>{i.line.name.clone()}" line"</span>
-                            <span class="faint">"\u{b7}"</span>
-                            <span>{city}</span>
-                            {i.external.clone().map(|e| view! {
-                                <span class="faint">"\u{b7}"</span>
-                                <a href=e.url.clone() target="_blank" rel="noopener">{e.label()}</a>
-                            })}
-                            {i.fixes.clone().map(|e| view! {
-                                <span class="faint">"\u{b7}"</span>
-                                <a href=e.url.clone() target="_blank" rel="noopener">
-                                    {format!("Fixes {}", e.label())}
-                                </a>
-                            })}
-                            <span class="faint">"\u{b7}"</span>
-                            <span class="small muted">
-                                {match i.cost.usd_label() {
-                                    Some(usd) => format!("{usd} \u{b7} {} model calls", i.cost.requests),
-                                    None => format!("{} model calls", i.cost.requests),
-                                }}
-                            </span>
-                        </p>
-                        {dates(&i)}
-                    </div>
-                </div>
+                <span class=format!("pill {tint}")>{label}</span>
+                <span>{i.line.name.clone()}" line"</span>
+                <span class="faint">"\u{b7}"</span>
+                <span>{city}</span>
+                {i.external.clone().map(|e| view! {
+                    <span class="faint">"\u{b7}"</span>
+                    <a href=e.url.clone() target="_blank" rel="noopener">{e.label()}</a>
+                })}
+                {i.fixes.clone().map(|e| view! {
+                    <span class="faint">"\u{b7}"</span>
+                    <a href=e.url.clone() target="_blank" rel="noopener">
+                        {format!("Fixes {}", e.label())}
+                    </a>
+                })}
             }
         })
+    };
+    let spent = move || {
+        item.with(|i| {
+            i.as_ref().map(|i| match i.cost.usd_label() {
+                Some(usd) => format!("{usd} \u{b7} {} model calls", i.cost.requests),
+                None => format!("{} model calls", i.cost.requests),
+            })
+        })
+    };
+    // Only its parts follow the item, so the isolation panel stays open.
+    let head = move || {
+        view! {
+            <div class="page-head">
+                <div>
+                    <h1>
+                        <span class="faint">{move || id.get()}" "</span>
+                        {move || item.with(|i| i.as_ref().map(|i| i.title.clone()))}
+                    </h1>
+                    <div class="row wrap facts">
+                        {facts}
+                        <IsolationControl item=item/>
+                        <span class="faint">"\u{b7}"</span>
+                        <span class="small muted">{spent}</span>
+                    </div>
+                    {move || item.with(|i| i.as_ref().map(dates))}
+                </div>
+            </div>
+        }
     };
 
     view! {
@@ -128,7 +139,7 @@ fn ItemPage(id: Memo<String>) -> impl IntoView {
                 }
             >
                 <div class="item-top">
-                    {head}
+                    {head()}
                     <Stepper item=item/>
                     <ItemActions item=item drafts=drafts/>
                 </div>
@@ -299,6 +310,25 @@ fn drafts(state: KingdomState, item: Memo<Option<WorkItem>>) -> Drafts {
     }
 }
 
+/// Where a scrapped item's request has got to since, once it was restarted, and
+/// the page that shows it.
+fn after_restart(item: &WorkItem, requests: &[Request]) -> Option<(String, String)> {
+    use factory_core::RequestState;
+    let request = requests
+        .iter()
+        .find(|r| Some(&r.id) == item.from_request.as_ref())?;
+    match &request.state {
+        RequestState::Dispatched { item: now } if now == &item.id => None,
+        RequestState::Dispatched { item: now } => {
+            Some((format!("Restarted as {now}"), format!("/order/{now}")))
+        }
+        _ => Some((
+            "Its request is in intake".into(),
+            format!("/intake?request={}", request.id),
+        )),
+    }
+}
+
 /// The colour and heading of the action bar.
 fn standing(item: &WorkItem) -> (&'static str, &'static str) {
     match &item.state {
@@ -335,11 +365,24 @@ fn ItemActions(item: Memo<Option<WorkItem>>, drafts: Drafts) -> impl IntoView {
             let settled = i.state.is_settled();
             i.from_request
                 .as_ref()
-                .filter(|_| !settled || pr.is_some())
+                .filter(|_| {
+                    let scrapped = matches!(i.state, ItemState::Scrapped { .. });
+                    !settled || ((scrapped || pr.is_some()) && is_latest(state, i))
+                })
                 .map(|r| (r.to_string(), i.id.to_string(), pr.filter(|_| settled)))
         })
     });
     let decision = decision(item);
+    let went_on = Memo::new(move |_| {
+        item.with(|i| {
+            let i = i.as_ref()?;
+            let scrapped = matches!(i.state, ItemState::Scrapped { .. });
+            state
+                .requests
+                .with(|all| after_restart(i, all))
+                .filter(|_| scrapped)
+        })
+    });
 
     view! {
         <div class="item-actions">
@@ -352,6 +395,10 @@ fn ItemActions(item: Memo<Option<WorkItem>>, drafts: Drafts) -> impl IntoView {
                 <div class="row wrap quiet-actions">
                     {move || restart.get().map(|(request, item, pr)| view! {
                         <RestartFromIntake request=request item=item pr=pr/>
+                    })}
+                    {move || went_on.get().map(|(said, path)| {
+                        let href = super::project_href(&path, &state.project.get());
+                        view! { <a class="small" href=href>{said}</a> }
                     })}
                     {move || waits_id.get().map(|id| view! { <Waits id=id/> })}
                 </div>
@@ -2234,5 +2281,145 @@ mod packet_tests {
             h.contains("plan") || h.contains("spec"),
             "heading was {h:?}"
         );
+    }
+}
+
+/// WO-551: an order whose files are isolated looked like any other, and its
+/// isolation could not be changed.
+#[cfg(test)]
+mod isolated_orders {
+    use super::*;
+    use crate::components::factory::{andon, items, ledger, qc};
+    use factory_core::{CityId, Isolation, Pipeline, StopKind};
+
+    const TAG: &str = "Isolated files";
+
+    fn order(isolation: Option<Isolation>, state: ItemState) -> WorkItem {
+        let mut item = WorkItem::new(
+            WorkItemId::numbered(1),
+            CityId::new("web"),
+            "Fix dates",
+            Pipeline::bug_fix(),
+            None,
+        );
+        item.isolation = isolation;
+        item.state = state;
+        item
+    }
+
+    fn waiting() -> ItemState {
+        ItemState::Waiting(Default::default())
+    }
+
+    fn scrapped() -> ItemState {
+        ItemState::Scrapped {
+            reason: "Scrapped".into(),
+        }
+    }
+
+    /// What `screen` draws while `item` is the only order there is.
+    fn drawn<V: IntoView>(item: &WorkItem, screen: impl FnOnce() -> V) -> String {
+        Owner::new().with(|| {
+            let state = KingdomState::new();
+            state.items.set(vec![item.clone()]);
+            provide_context(state);
+            screen().into_view().to_html()
+        })
+    }
+
+    fn page(item: &WorkItem) -> String {
+        let id = item.id.to_string();
+        drawn(
+            item,
+            || view! { <ItemPage id=Memo::new(move |_| id.clone())/> },
+        )
+    }
+
+    /// Whether something the user can press has `label` on it.
+    fn can_press(html: &str, label: &str) -> bool {
+        ["button", "summary"].iter().any(|tag| {
+            html.split(&format!("<{tag}")).skip(1).any(|rest| {
+                rest.split(&format!("</{tag}>"))
+                    .next()
+                    .is_some_and(|inside| inside.contains(label))
+            })
+        })
+    }
+
+    #[test]
+    fn every_list_tags_an_order_with_isolated_files() {
+        let stopped = ItemState::Stopped {
+            why: "boom".into(),
+            kind: StopKind::Question,
+        };
+        let shipped = ItemState::Shipped {
+            commit: "abc".into(),
+            into: "main".into(),
+        };
+        type Screen = fn(&WorkItem) -> String;
+        let screens: [(&str, ItemState, Screen); 4] = [
+            ("the floor", ItemState::Running, |i| {
+                let item = i.clone();
+                drawn(i, || view! { <items::ItemCard item=item/> })
+            }),
+            ("quality control", waiting(), |i| {
+                drawn(i, || view! { <qc::QcInbox/> })
+            }),
+            ("stopped work", stopped, |i| {
+                drawn(i, || view! { <andon::AndonPage/> })
+            }),
+            ("the ledger", shipped, |i| {
+                drawn(i, || view! { <ledger::LedgerPage/> })
+            }),
+        ];
+        let mut untagged = Vec::new();
+        for (name, state, screen) in screens {
+            let sealed = screen(&order(Some(Isolation::Sealed), state.clone()));
+            assert!(sealed.contains("Fix dates"), "{name} drew no order");
+            if !sealed.contains(TAG) {
+                untagged.push(name);
+            }
+            // A network of its own is the usual case, and is not tagged.
+            let usual = screen(&order(None, state));
+            assert!(!usual.contains(TAG), "{name} tagged shared files");
+        }
+        assert!(untagged.is_empty(), "no \"{TAG}\" tag on: {untagged:?}");
+    }
+
+    #[test]
+    fn the_order_page_has_a_control_for_its_isolation() {
+        let isolated = page(&order(Some(Isolation::Sealed), waiting()));
+        assert!(isolated.contains("Fix dates"), "no order was drawn");
+        assert!(can_press(&isolated, TAG), "no \"{TAG}\" control");
+        let shared = page(&order(None, waiting()));
+        assert!(
+            can_press(&shared, "Shared files"),
+            "no \"Shared files\" control"
+        );
+    }
+
+    /// WO-544 was scrapped, so changing its isolation is of use only if it can
+    /// then be restarted.
+    #[test]
+    fn a_scrapped_order_can_be_changed_and_restarted_from_its_page() {
+        let mut item = order(Some(Isolation::Sealed), scrapped());
+        let request: Request = serde_json::from_value(serde_json::json!({
+            "id": "RQ-3", "project": "web", "source": "issues", "kind": "github-issues",
+            "title": "t", "body": "b", "labels": [], "trust": "untrusted",
+            "state": {"Dispatched": {"item": item.id}},
+        }))
+        .unwrap();
+        item.from_request = Some(request.id.clone());
+        let id = item.id.to_string();
+        let html = drawn(&item, || {
+            expect_context::<KingdomState>().requests.set(vec![request]);
+            view! { <ItemPage id=Memo::new(move |_| id.clone())/> }
+        });
+        assert!(html.contains("Fix dates"), "no order was drawn");
+        assert!(
+            can_press(&html, "Restart from intake"),
+            "a scrapped order offers no restart"
+        );
+        assert!(can_press(&html, TAG), "no \"{TAG}\" control");
     }
 }

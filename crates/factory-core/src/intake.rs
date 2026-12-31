@@ -661,6 +661,10 @@ pub struct Request {
     /// What must finish before the order it becomes starts.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub depends_on: Vec<crate::dependency::Dependency>,
+    /// The isolation the user picked for the order this was, when he restarted
+    /// it. The order it becomes gets it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub isolation_choice: Option<crate::Isolation>,
     pub state: RequestState,
     #[serde(default)]
     pub triage: Option<TriageReport>,
@@ -1428,6 +1432,7 @@ mod tests {
             filed_by: None,
             investigates: None,
             depends_on: Vec::new(),
+            isolation_choice: None,
             state: RequestState::Triaging,
             triage: None,
             decisions: Vec::new(),
@@ -1547,6 +1552,7 @@ mod tests {
             filed_by: None,
             investigates: None,
             depends_on: Vec::new(),
+            isolation_choice: None,
             state,
             triage: None,
             decisions: Vec::new(),

@@ -257,6 +257,7 @@ fn StopCard(item: WorkItem, now: Memo<Option<Timestamp>>) -> impl IntoView {
                 <span class="pill red">{kind.label()}</span>
                 <a class="faint tiny" href=href>{item.id.to_string()}</a>
                 <b>{item.title.clone()}</b>
+                {move || live.with(|i| i.as_ref().and_then(super::isolation::isolation_tag))}
                 <span class="right faint small"><Ago at=at now=now/></span>
             </div>
             <p class="stop-why">{why}</p>

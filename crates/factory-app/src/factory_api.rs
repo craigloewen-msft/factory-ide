@@ -400,6 +400,29 @@ pub async fn apply_remedy(
     Ok(item)
 }
 
+/// Sets how far one work order is walled off, whatever its line, its project or
+/// its request would have it. Only the user's own page asks for this.
+#[server(SetIsolation, "/api")]
+pub async fn set_isolation(
+    id: String,
+    to: factory_core::Isolation,
+) -> Result<WorkItem, ServerFnError> {
+    let id = factory_core::WorkItemId::new(id);
+    let item = crate::factory::engine::item(&id)
+        .ok_or_else(|| fail("That work order is not in this factory."))?;
+    if let Some(request) = item
+        .from_request
+        .as_ref()
+        .filter(|_| item.state.is_settled())
+    {
+        crate::factory::intake::is_latest_order(request, &id).map_err(fail)?;
+    }
+    if to.is_isolated() {
+        crate::namespaces::availability().map_err(|e| fail(e.to_string()))?;
+    }
+    crate::factory::engine::apply(&id, factory_core::flow::Event::Isolate { to }).map_err(fail)
+}
+
 /// The project default for a direct launch, without a line.
 #[cfg(feature = "ssr")]
 pub(crate) fn direct_isolation(
@@ -574,8 +597,9 @@ pub async fn plant_status(project: String) -> Result<factory_core::PlantStatus, 
                 let reason = if p.isolation == expected {
                     None
                 } else if let Some(i) = item {
-                    Some(if i.isolation == Some(p.isolation) {
-                        "Order requires stronger isolation".into()
+                    let of_order = [i.isolation_choice, i.isolation].contains(&Some(p.isolation));
+                    Some(if of_order {
+                        i.isolation_reason().into()
                     } else {
                         format!("{} · saved settings", i.line.name)
                     })
@@ -782,12 +806,14 @@ pub async fn retriage_request(id: String) -> Result<Request, ServerFnError> {
     crate::factory::intake::retriage(&request_id(id)).map_err(fail)
 }
 
-/// Scraps a request's work order and sends it back to the start of intake.
+/// Scraps `item`, the work order a request became, and sends the request back to
+/// the start of intake.
 #[server(RestartRequest, "/api")]
-pub async fn restart_request(id: String) -> Result<Request, ServerFnError> {
-    crate::factory::intake::restart(&request_id(id))
-        .await
-        .map_err(fail)
+pub async fn restart_request(id: String, item: String) -> Result<Request, ServerFnError> {
+    let id = request_id(id);
+    crate::factory::intake::is_latest_order(&id, &factory_core::WorkItemId::new(item))
+        .map_err(fail)?;
+    crate::factory::intake::restart(&id).await.map_err(fail)
 }
 
 /// Accepts every one of `ids` that is still waiting at QC, low risk and

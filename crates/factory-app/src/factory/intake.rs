@@ -450,6 +450,7 @@ fn receive_locked(
         filed_by: arrival.filed_by,
         investigates: arrival.investigates,
         depends_on: arrival.depends_on,
+        isolation_choice: None,
         state: RequestState::Triaging,
         triage: None,
         decisions: Vec::new(),
@@ -1262,6 +1263,7 @@ pub async fn fix_line(project: &CityId, pr: &External, title: &str, findings: &s
         filed_by: None,
         investigates: None,
         depends_on: Vec::new(),
+        isolation_choice: None,
         state: RequestState::Triaging,
         triage: None,
         decisions: Vec::new(),
@@ -2409,6 +2411,17 @@ fn dispatch(id: &RequestId, mode: Dispatch) -> Result<WorkItem, String> {
             );
         }
         item.design_needs_user = design_needs_user;
+        if let Some(chosen) = request.isolation_choice {
+            item.isolation_choice = Some(chosen);
+            item.log(
+                item.created_at,
+                factory_core::work::TrailKind::Note,
+                format!(
+                    "Its isolation is what you chose before the restart: {}.",
+                    chosen.level_name()
+                ),
+            );
+        }
     })?;
     record_dispatch(
         Path::new(&k.root),
@@ -2551,9 +2564,9 @@ fn close(id: &RequestId, reason: &str, action: Option<IntakeAction>) -> Result<R
 }
 
 /// Whether a request's work order lets it be restarted, and if so whether
-/// it must be scrapped first. An unsettled one is scrapped; a completed one
-/// may be revived only while the pull request it is attached to is open
-/// (`pr_open`, asked of GitHub by the caller), and is left as it is.
+/// it must be scrapped first. An unsettled one is scrapped; one the user
+/// scrapped is left as it is. One attached to a pull request may be revived
+/// only while that is open (`pr_open`, asked of GitHub by the caller).
 pub(crate) fn may_restart(
     item: Option<&WorkItem>,
     pr_open: Option<Result<bool, String>>,
@@ -2563,6 +2576,9 @@ pub(crate) fn may_restart(
         return Ok(true);
     }
     let Some(number) = item.pull_request_number() else {
+        if matches!(item.state, factory_core::ItemState::Scrapped { .. }) {
+            return Ok(false);
+        }
         return Err(format!(
             "{} is completed and has no pull request to revive it for.",
             item.id.as_str()
@@ -2579,13 +2595,31 @@ pub(crate) fn may_restart(
     }
 }
 
+/// Refuses unless `item` is the order `id` became last. A page still open on an
+/// older one must not scrap or steer what came after it.
+pub fn is_latest_order(id: &RequestId, item: &WorkItemId) -> Result<(), String> {
+    match request(id).map(|r| r.state) {
+        Some(RequestState::Dispatched { item: latest }) if &latest == item => Ok(()),
+        Some(RequestState::Dispatched { item: latest }) => Err(format!(
+            "{} has become {latest} since. Open that instead.",
+            id.as_str()
+        )),
+        _ => Err(format!(
+            "{} is back in intake, so {item} can no longer be changed.",
+            id.as_str()
+        )),
+    }
+}
+
 /// Takes a request back to the very start: scraps the work order it was
 /// dispatched as, if that is still unsettled, and sends it through triage
 /// again with nothing confirmed. A completed work order is revived this way
-/// only while its pull request is still open.
+/// only while its pull request is still open. The isolation the user picked for
+/// the order goes with it.
 pub async fn restart(id: &RequestId) -> Result<Request, String> {
     let r = request(id).ok_or_else(|| format!("{} is not in this factory.", id.as_str()))?;
     let mut depends_on = r.depends_on.clone();
+    let mut isolation_choice = r.isolation_choice;
     if let RequestState::Dispatched { item } = &r.state {
         let found = engine::item(item);
         // What the user has the order waiting for now, not when it was filed.
@@ -2593,6 +2627,7 @@ pub async fn restart(id: &RequestId) -> Result<Request, String> {
         if let Some(i) = &found {
             depends_on = i.depends_on.clone();
             depends_on.retain(|d| d.is_open() && !d.by_agent);
+            isolation_choice = i.next_isolation.or(i.isolation_choice);
         }
         let pr_open = match &found {
             Some(i) if i.state.is_settled() => {
@@ -2627,6 +2662,7 @@ pub async fn restart(id: &RequestId) -> Result<Request, String> {
         r.trouble = None;
         r.confirmed = false;
         r.depends_on = depends_on;
+        r.isolation_choice = isolation_choice;
         Ok(())
     })?;
     engine::nudge();
@@ -3030,6 +3066,15 @@ mod restart_tests {
         assert_eq!(may_restart(Some(&done), Some(Ok(true))), Ok(false));
         assert!(may_restart(Some(&done), Some(Ok(false))).is_err());
         assert!(may_restart(Some(&done), Some(Err("gh down".into()))).is_err());
-        assert!(may_restart(Some(&item(true, false)), None).is_err());
+        let mut shipped = item(true, false);
+        shipped.state = ItemState::Done {
+            note: "done".into(),
+        };
+        assert!(may_restart(Some(&shipped), None).is_err());
+    }
+
+    #[test]
+    fn a_scrapped_work_order_without_a_pr_is_restarted_as_it_is() {
+        assert_eq!(may_restart(Some(&item(true, false)), None), Ok(false));
     }
 }
