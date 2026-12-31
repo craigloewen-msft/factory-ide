@@ -20,7 +20,7 @@ use std::time::Duration;
 pub use native_ops::WORKTREE_DIR;
 
 /// Prefix for branches Kingdom creates, so they are obvious in `git branch`.
-const BRANCH_PREFIX: &str = "kingdom/";
+pub(crate) const BRANCH_PREFIX: &str = "kingdom/";
 
 #[derive(Debug, thiserror::Error)]
 pub enum WorktreeError {
@@ -1176,9 +1176,13 @@ async fn conflicted(
 /// out of the branch's history, and GitHub sees the same conflict again
 /// (WO-160). Such a fix is pushed as it is, with the pull request's tip merged
 /// in if somebody pushed meanwhile. Any other fix is squashed as before.
+///
+/// `head` is the pull request's own branch. That merge is named for it, because
+/// git's own message would name `upstream` and the plan's branch on GitHub.
 async fn onto_pull_request(
     worktree: &Path,
     upstream: &str,
+    head: &str,
     message: &str,
 ) -> Result<Squash, WorktreeError> {
     commit_pending(worktree, message).await?;
@@ -1198,7 +1202,8 @@ async fn onto_pull_request(
     if is_ancestor(worktree, upstream, "HEAD").await {
         return Ok(Squash::Ready { rebased: false });
     }
-    if let Err(e) = git(worktree, &["merge", "--no-edit", "--quiet", upstream]).await {
+    let merged = format!("Merge branch '{head}'");
+    if let Err(e) = git(worktree, &["merge", "--quiet", "-m", &merged, upstream]).await {
         return conflicted(worktree, "merge", e).await;
     }
     Ok(Squash::Ready { rebased: true })
@@ -1274,7 +1279,7 @@ pub async fn push_fix(
             pr.number, pr.remote
         )));
     }
-    let squashed = onto_pull_request(&worktree, &scratch, message).await;
+    let squashed = onto_pull_request(&worktree, &scratch, &pr.head, message).await;
     let tip = git(city_root, &["rev-parse", &scratch])
         .await
         .map(|t| t.trim().to_string());
@@ -4543,6 +4548,51 @@ mod tests {
             "the pushed branch must hold the base it was brought up to date with, \
              or GitHub still sees the conflict"
         );
+    }
+
+    /// Every commit a fix pushes is read on GitHub, so neither the merge the
+    /// agent makes nor the one made here may name the plan's branch or a ref of
+    /// ours.
+    #[tokio::test]
+    async fn no_merge_a_fix_pushes_names_the_factorys_own_branches() {
+        let (dir, sha, remote) = repo_with_a_pushable_pull_request().await;
+        let root = dir.path();
+        commit(root, "login.rs", "fn login(base: bool) {}").await;
+        git(root, &["push", "-q", "origin", "main"]).await.unwrap();
+
+        let workspace = prepare(root, &fixing_seven(&sha), "").await.unwrap();
+        assert!(workspace.branch.as_deref().unwrap().starts_with("kingdom/"));
+        let worktree = PathBuf::from(&workspace.path);
+        let env = crate::tools::child_environment(&crate::tools::Sandbox::new(workspace.clone()));
+        let agent = |args: &[&str]| {
+            crate::disk::testing::git()
+                .args(args)
+                .current_dir(&worktree)
+                .envs(env.clone())
+                .output()
+                .unwrap()
+                .status
+                .success()
+        };
+        assert!(!agent(&["merge", "-q", "origin/main"]), "it conflicts");
+        std::fs::write(worktree.join("login.rs"), "fn login() { /* both */ }").unwrap();
+        assert!(agent(&["add", "login.rs"]));
+        assert!(agent(&["commit", "-q", "--no-edit"]));
+        // Somebody pushes meanwhile, so the push merges their work in too.
+        push_to_the_pull_request(root, &remote, "docs.md", "how to log in").await;
+
+        let finish = merge(root, &workspace, "Fix #7: Add login").await.unwrap();
+        assert!(matches!(finish, Finish::Settled(Outcome::Pushed { .. })));
+        let pushed = format!("{sha}..author");
+        let merges = ["log", "--merges", "--format=%s", &pushed];
+        assert_eq!(
+            git_bare(&remote, &merges).await.unwrap(),
+            "Merge branch 'author'\nMerge remote-tracking branch 'origin/main'\n"
+        );
+        let all = git_bare(&remote, &["log", "--format=%B", &pushed])
+            .await
+            .unwrap();
+        assert!(!all.contains("kingdom"), "{all}");
     }
 
     /// The case the user named: no permission to push is said plainly, and

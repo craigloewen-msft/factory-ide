@@ -40,8 +40,8 @@ pub struct UpdateStatus {
 /// Which build of the factory is running.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunningVersion {
-    /// How many work items have landed in it.
-    pub landed: usize,
+    /// How many commits it is built from.
+    pub commits: usize,
     pub commit: String,
 }
 

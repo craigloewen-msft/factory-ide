@@ -318,13 +318,13 @@ pub async fn start() {
     check();
 }
 
-/// The version `commit` is: how many work items had landed by then, counted by
-/// the line `factory::ship` ends each one's commit with.
+/// The version `commit` is: how many commits it is built from. Nothing in a
+/// commit says that a work item made it, so those cannot be counted alone.
 async fn version_at(source: &Path, commit: &str) -> Option<RunningVersion> {
-    let count = ["rev-list", "--count", "--grep=^Factory-Order: ", commit];
-    let landed = git(source, &count).await.ok()?.parse().ok()?;
+    let count = ["rev-list", "--count", commit];
+    let commits = git(source, &count).await.ok()?.parse().ok()?;
     Some(RunningVersion {
-        landed,
+        commits,
         commit: commit.to_string(),
     })
 }
@@ -919,7 +919,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_version_counts_the_work_landed_in_the_running_commit() {
+    async fn the_version_counts_the_commits_in_the_running_build() {
         let dir = tempfile::tempdir().unwrap();
         let repo = dir.path();
         git(repo, &["init", "--quiet"]).await.unwrap();
@@ -929,15 +929,14 @@ mod tests {
             git(repo, &[&who[..], &what[..]].concat()).await.unwrap();
             git(repo, &["rev-parse", "HEAD"]).await.unwrap()
         };
-        commit("One\n\nFactory-Order: WO-1").await;
-        commit("By hand, about the Factory-Order: line").await;
-        let running = commit("Two\n\nFixes #7\nFactory-Order: WO-2").await;
-        let newer = commit("Three\n\nFactory-Order: WO-3").await;
+        commit("One").await;
+        let running = commit("Two\n\nFixes #7").await;
+        let newer = commit("Three").await;
 
         // Work that has landed since is not in the build that is running.
         let version = version_at(repo, &running).await.unwrap();
-        assert_eq!((version.landed, version.commit), (2, running));
-        assert_eq!(version_at(repo, &newer).await.unwrap().landed, 3);
+        assert_eq!((version.commits, version.commit), (2, running));
+        assert_eq!(version_at(repo, &newer).await.unwrap().commits, 3);
         assert_eq!(version_at(repo, "no-such-commit").await, None);
     }
 

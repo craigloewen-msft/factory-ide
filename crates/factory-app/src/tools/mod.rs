@@ -853,6 +853,11 @@ fn normalise(path: &Path) -> PathBuf {
 /// A plan reviewing a pull request gets settings that prevent accidental
 /// writes to GitHub -- see [`review_environment`].
 ///
+/// # A fix's merges do not name its branch
+///
+/// The merges in a pull request's fix are pushed as they are -- see
+/// [`fix_environment`].
+///
 /// # Rust build artifacts
 ///
 /// Rust worktrees get separate target directories so builds don't wait on
@@ -865,6 +870,8 @@ pub fn child_environment(shop: &Sandbox) -> Vec<(String, String)> {
     let mut out = vec![(name.to_string(), value.to_string())];
     if shop.permissions() == Permissions::Review {
         out.extend(review_environment(shop.root()));
+    } else if shop.workspace.mode.fixing().is_some() {
+        out.extend(fix_environment());
     }
     if runs_the_factory(shop.root()) {
         out.extend(kingdom_environment(shop));
@@ -968,6 +975,24 @@ fn review_environment(root: &Path) -> Vec<(String, String)> {
         ("GH_ENTERPRISE_TOKEN".to_string(), String::new()),
         ("GH_PROMPT_DISABLED".to_string(), "1".to_string()),
     ]
+}
+
+/// Keeps the plan's own branch out of the message git writes for a merge, which
+/// `worktree::push_fix` pushes to the pull request. Naming any branch here
+/// drops git's own two, so they are named again: a project's tests may merge
+/// into a `main` of their own.
+fn fix_environment() -> Vec<(String, String)> {
+    let ours = format!("{}*", crate::worktree::BRANCH_PREFIX);
+    let hidden = ["main", "master", &ours];
+    let mut out = vec![("GIT_CONFIG_COUNT".to_string(), hidden.len().to_string())];
+    for (n, branch) in hidden.into_iter().enumerate() {
+        out.push((
+            format!("GIT_CONFIG_KEY_{n}"),
+            "merge.suppressDest".to_string(),
+        ));
+        out.push((format!("GIT_CONFIG_VALUE_{n}"), branch.to_string()));
+    }
+    out
 }
 
 /// Writes the hook a review's pushes meet, and the configuration
@@ -1270,6 +1295,57 @@ mod tests {
         let ordinary =
             Sandbox::new(Workspace::in_place(work.display().to_string())).under(Permissions::Full);
         assert_eq!(child_environment(&ordinary), for_every_plan());
+    }
+
+    /// Hiding the plan's branch must not make git name `main`, which it leaves
+    /// out by itself, and a review of a fix keeps its push block.
+    #[test]
+    fn a_fix_hides_its_own_branch_and_the_ones_git_hides() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut workspace = Workspace::in_place(dir.path().display().to_string());
+        workspace.mode =
+            factory_core::WorkspaceMode::PullRequestFix(factory_core::PullRequestRef {
+                number: 7,
+                title: "Add login".into(),
+                url: "https://github.com/o/r/pull/7".into(),
+                base: "main".into(),
+                head: "author".into(),
+                head_sha: String::new(),
+                remote: "origin".into(),
+                from_fork: false,
+                head_repository: None,
+                maintainer_can_modify: false,
+            });
+        let fix = child_environment(&Sandbox::new(workspace.clone()));
+        let git = |args: &[&str]| {
+            let out = crate::disk::testing::git()
+                .args(["-c", "user.name=T", "-c", "user.email=t@example.com"])
+                .args(args)
+                .current_dir(dir.path())
+                .envs(fix.clone())
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{args:?}: {out:?}");
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        git(&["init", "-q", "-b", "main"]);
+        git(&["commit", "-q", "--allow-empty", "-m", "base"]);
+        git(&["checkout", "-q", "-b", "side"]);
+        git(&["commit", "-q", "--allow-empty", "-m", "side"]);
+        for (branch, said) in [
+            ("main", "Merge branch 'side'"),
+            ("kingdom/pr-7-fix", "Merge branch 'side'"),
+            ("theirs", "Merge branch 'side' into theirs"),
+        ] {
+            git(&["checkout", "-q", "-B", branch, "side~1"]);
+            git(&["merge", "-q", "--no-ff", "--no-edit", "side"]);
+            assert_eq!(git(&["log", "-1", "--format=%s"]), said, "into {branch}");
+        }
+
+        let review = child_environment(&Sandbox::new(workspace).under(Permissions::Review));
+        let blocked = review_environment(dir.path());
+        assert!(blocked.iter().all(|set| review.contains(set)));
+        assert!(!review.iter().any(|(_, v)| v == "merge.suppressDest"));
     }
 
     /// WO-461: the push block is for the project under review. A repository the

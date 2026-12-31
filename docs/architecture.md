@@ -874,10 +874,10 @@ replaces the running server with a build of it. In order:
    whose ticks or picks wait for a button puts them in an `UnsentBox`, so that
    they hold the reload and are kept too.
 
-The version at the top left is how many work items are in the running build: the
-commits with a `Factory-Order:` line, counted once at start from the commit the
-server was built from. So it moves when an update is running, not when work
-lands.
+The version at the top left is how many commits are in the running build, counted
+once at start from the commit the server was built from. A commit does not say
+which work item made it, because others read it on GitHub. So the number moves
+when an update is running, not when work lands.
 
 Updating is off under `cargo leptos watch`, and the switch is on Plant & resources.
 The exec keeps the environment, so a changed `.factory.env` value still needs a

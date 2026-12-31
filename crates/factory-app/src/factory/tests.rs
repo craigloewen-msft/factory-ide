@@ -406,7 +406,7 @@ async fn an_order_is_built_reviewed_and_shipped() {
         "the work landed on main: {tree}"
     );
     let log = git(&floor.project, &["log", "-1", "--format=%B", "main"]);
-    assert!(log.contains(&format!("Factory-Order: {id}")), "{log}");
+    assert_eq!(log.trim(), shipped.title, "the commit is only the title");
 
     // Recorded, so a restart finds it as it was left.
     let root = PathBuf::from(&lock().unwrap().root);
@@ -3386,6 +3386,87 @@ async fn an_issue_fix_published_as_a_copy_leaves_main_joined_to_origin() {
     );
     let trail = format!("{:?}", shipped.trail);
     assert!(trail.contains("Joined origin/main into main."), "{trail}");
+}
+
+/// When origin refuses a push to its default branch, the fix goes in a pull
+/// request. Nothing others see on it names the factory or the work item.
+#[tokio::test]
+async fn a_pull_request_for_an_issue_fix_does_not_name_the_factory() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let _gate = GLOBAL_KINGDOM.lock().await;
+    let floor = floor();
+    let gh = floor._dir.path().join("gh-issue");
+    std::fs::create_dir_all(&gh).unwrap();
+    let _fake = FakeGh::install(&gh);
+    let script = gh.join("gh");
+    let original = std::fs::read_to_string(&script).unwrap();
+    let d = gh.display();
+    std::fs::write(
+        &script,
+        original.replacen(
+            "case \"$1 $2\" in\n",
+            &format!(
+                "case \"$1 $2\" in\n\
+                 \"pr create\") printf '[%s]\\n' \"$@\" > {d}/created; \
+                 echo https://github.com/acme/testburg/pull/12 ;;\n\
+                 \"issue comment\") {{ echo \"$*\"; cat; }} > {d}/commented ;;\n"
+            ),
+            1,
+        ),
+    )
+    .unwrap();
+
+    let origin = floor._dir.path().join("origin-protected.git");
+    let g = origin.to_str().unwrap();
+    git(
+        floor._dir.path(),
+        &["init", "-q", "--bare", "--initial-branch=main", g],
+    );
+    git(&floor.project, &["remote", "add", "origin", g]);
+    git(&floor.project, &["push", "-q", "origin", "main"]);
+    // From here on `main` is protected.
+    let hook = origin.join("hooks/update");
+    std::fs::create_dir_all(origin.join("hooks")).unwrap();
+    std::fs::write(&hook, "#!/bin/sh\n[ \"$1\" != refs/heads/main ]\n").unwrap();
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let id = engine::create_with(&CityId::new("c1"), "Add a greeting", line(), |i| {
+        i.external = Some(factory_core::External {
+            key: "issue:acme/testburg#9".into(),
+            number: 9,
+            url: "https://github.com/acme/testburg/issues/9".into(),
+        });
+    })
+    .unwrap()
+    .id;
+    until(&id, "QC", |i| matches!(i.state, ItemState::Waiting(_))).await;
+    engine::apply(&id, Event::Verdict(factory_core::Verdict::Accept)).unwrap();
+    let shipped = until(&id, "shipped", |i| i.state.is_settled()).await;
+    let ItemState::Shipped { commit, .. } = &shipped.state else {
+        panic!("{:?}", shipped.state)
+    };
+
+    let branch = format!("fix-issue-9-{}", &commit[..7]);
+    let created = std::fs::read_to_string(gh.join("created")).unwrap();
+    assert_eq!(
+        created,
+        format!(
+            "[pr]\n[create]\n[--head]\n[{branch}]\n[--base]\n[main]\n\
+             [--title]\n[Add a greeting]\n[--body]\n[Fixes #9]\n"
+        )
+    );
+    let message = git(
+        &floor.project,
+        &["--git-dir", g, "log", "-1", "--format=%B", &branch],
+    );
+    assert_eq!(message.trim(), "Add a greeting\n\nFixes #9");
+    let commented = std::fs::read_to_string(gh.join("commented")).unwrap();
+    assert!(commented.contains("issue comment 9"), "{commented}");
+    for name in ["factory", &id.as_str().to_lowercase()] {
+        assert!(!commented.to_lowercase().contains(name), "{commented}");
+    }
+    let trail = format!("{:?}", shipped.trail);
+    assert!(trail.contains("/pull/12"), "the order links it: {trail}");
 }
 
 /// An issue fix that cannot reach GitHub has still shipped, and the order says

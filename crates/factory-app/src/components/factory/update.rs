@@ -11,11 +11,11 @@ fn short(commit: &str) -> String {
 
 /// The version as it is shown, and what hovering over it says.
 fn version_label(version: &RunningVersion) -> (String, String) {
-    let RunningVersion { landed, commit } = version;
+    let RunningVersion { commits, commit } = version;
     (
-        format!("v{landed}"),
+        format!("v{commits}"),
         format!(
-            "Work orders built into the running factory: {landed}. Commit {}.",
+            "Commits built into the running factory: {commits}. Commit {}.",
             short(commit)
         ),
     )
@@ -138,15 +138,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_version_is_the_number_of_landed_work_orders() {
+    fn the_version_is_the_number_of_commits() {
         let (label, title) = version_label(&RunningVersion {
-            landed: 157,
+            commits: 157,
             commit: "0123456789abcdef".into(),
         });
         assert_eq!(label, "v157");
         assert_eq!(
             title,
-            "Work orders built into the running factory: 157. Commit 0123456."
+            "Commits built into the running factory: 157. Commit 0123456."
         );
     }
 

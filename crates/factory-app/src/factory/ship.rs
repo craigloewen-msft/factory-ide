@@ -195,14 +195,15 @@ pub async fn ship(item: &WorkItem, cut_off: bool) -> Event {
     }
 }
 
-/// The one commit an item lands as. It never names a security advisory: the
+/// The one commit an item lands as. Others read it on GitHub, so it names
+/// neither the factory nor the item. It never names a security advisory: the
 /// user may push it before he publishes that.
 fn commit_message(item: &WorkItem) -> String {
     let title = item.title.trim();
     let title = if title.is_empty() { "Update" } else { title };
     match item.issue_number() {
-        Some(n) => format!("{title}\n\nFixes #{n}\nFactory-Order: {}", item.id),
-        None => format!("{title}\n\nFactory-Order: {}", item.id),
+        Some(n) => format!("{title}\n\nFixes #{n}"),
+        None => title.to_string(),
     }
 }
 
@@ -221,7 +222,10 @@ async fn publish_issue_fix(
     into: &str,
 ) {
     use crate::worktree::Published;
-    let fallback = format!("factory/{}-issue-{number}", item.id.as_str().to_lowercase());
+    // Shown on the pull request. The commit keeps a second fix for the same
+    // issue from meeting the first one's branch.
+    let short: String = landed.chars().take(7).collect();
+    let fallback = format!("fix-issue-{number}-{short}");
     match crate::worktree::publish_commit(city_root, landed, &fallback).await {
         Err(e) => note(
             &item.id,
@@ -248,7 +252,7 @@ async fn publish_issue_fix(
         }
         Ok(Published::Branch { branch, base }) => {
             let title = item.title.trim();
-            let body = format!("Fixes #{number}\n\nFactory-Order: {}", item.id);
+            let body = format!("Fixes #{number}");
             let args = [
                 "pr",
                 "create",
