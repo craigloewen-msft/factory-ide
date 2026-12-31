@@ -18,7 +18,7 @@ chromiumoxide = { version = "0.9", default-features = false }
 
 # The CDP handler is a long-lived task and every page call is async, so the
 # runtime is not optional here the way it is in factory-app.
-tokio = { workspace = true, features = ["rt", "macros", "sync", "time"] }
+tokio = { workspace = true, features = ["rt", "macros", "sync", "time", "process", "io-util"] }
 
 # `StreamExt`, to pump the CDP event stream the console listener reads.
 futures.workspace = true

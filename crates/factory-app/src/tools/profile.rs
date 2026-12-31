@@ -204,7 +204,7 @@ fn bad(detail: impl Into<String>) -> ToolOutcome {
 
 fn failed(error: BrowserError) -> ToolOutcome {
     match error {
-        BrowserError::ChromeUnavailable(reason) => Refusal::Refused(reason).into(),
+        BrowserError::ChromeUnavailable(reason) => ToolOutcome::no_browser(&reason),
         other => ToolOutcome::done(other.to_string()),
     }
 }

@@ -276,6 +276,10 @@ pub fn always_included() -> &'static [(&'static str, &'static str)] {
             "/proc",
             "fresh, so `ps` shows this plan and not the machine",
         ),
+        (
+            "The browser",
+            "the folder Chrome is in, read-only, so pages can be tested",
+        ),
     ]
 }
 
@@ -572,7 +576,7 @@ path = "/opt/toolchain"
     #[test]
     fn what_is_always_included_names_the_system() {
         let shown: Vec<&str> = always_included().iter().map(|(what, _)| *what).collect();
-        for expected in ["/usr", "/etc", "/dev", "/proc", "/tmp"] {
+        for expected in ["/usr", "/etc", "/dev", "/proc", "/tmp", "The browser"] {
             assert!(
                 shown.contains(&expected),
                 "{expected} is mounted for every sealed plan and must be shown \

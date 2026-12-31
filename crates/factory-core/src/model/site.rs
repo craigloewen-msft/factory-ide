@@ -44,10 +44,34 @@ pub struct BrowserTestRun {
     /// What it was asked to check.
     pub task: String,
     pub status: PlanStatus,
-    /// Its last words: the PASS/FAIL report, once it has one.
+    /// Its last words: the PASS/FAIL report, once it has one. None if it never
+    /// had a browser, because then it is not a verdict on the page.
     pub report: Option<String>,
+    /// Set when it was left without a browser.
+    pub no_browser: Option<NoBrowser>,
     /// Workspace-relative paths of the screenshots it took.
     pub screenshots: Vec<String>,
+}
+
+/// What left a tester without a browser. See [`Plan::left_without_browser`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct NoBrowser {
+    pub why: String,
+    /// Whether it had one earlier, so what it checked until then counts.
+    pub had_one: bool,
+}
+
+impl std::fmt::Display for NoBrowser {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let what = match self.had_one {
+            false => "Not tested: the browser could not be started.",
+            true => {
+                "Not finished: the browser stopped and could not be started again. \
+                 Anything not checked before that was not tested."
+            }
+        };
+        write!(f, "{what} {}", self.why)
+    }
 }
 
 impl Kingdom {
@@ -201,11 +225,16 @@ impl Kingdom {
                         _ => {}
                     }
                 }
+                let no_browser = tester.left_without_browser();
+                if no_browser.as_ref().is_some_and(|n| !n.had_one) {
+                    report = None;
+                }
                 out.push(BrowserTestRun {
                     plan: tester.id.clone(),
                     task: tester.prompt.clone(),
                     status: tester.status,
                     report,
+                    no_browser,
                     screenshots,
                 });
             }

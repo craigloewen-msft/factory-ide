@@ -492,6 +492,10 @@ impl WaitBudget {
 /// The sentence that marks a [`ToolOutcome::interrupted`] call.
 const INTERRUPTED: &str = "Whether it finished is unknown.";
 
+/// The words that mark a [`ToolOutcome::no_browser`] call.
+const NO_BROWSER: &str = "The browser could not be started, so this was not checked. That says \
+                          nothing about the page: report it as NOT TESTED, not as FAIL. Why: ";
+
 /// How a tool call ended.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum ToolOutcome {
@@ -546,6 +550,21 @@ impl ToolOutcome {
     /// wording, so records written before the constructor existed count too.
     pub fn is_interrupted(&self) -> bool {
         matches!(self, ToolOutcome::Refused { reason } if reason.ends_with(INTERRUPTED))
+    }
+
+    /// A call that needed a browser when none could be started.
+    pub fn no_browser(why: &str) -> Self {
+        ToolOutcome::Refused {
+            reason: format!("{NO_BROWSER}{why}"),
+        }
+    }
+
+    /// Why there was no browser, if [`ToolOutcome::no_browser`] settled this.
+    pub fn why_no_browser(&self) -> Option<&str> {
+        match self {
+            ToolOutcome::Refused { reason } => reason.strip_prefix(NO_BROWSER),
+            ToolOutcome::Done { .. } => None,
+        }
     }
 
     /// A tool that ran and produced words.

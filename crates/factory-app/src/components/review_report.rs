@@ -527,6 +527,9 @@ fn BrowserTests(plan: factory_core::PlanId) -> impl IntoView {
                                     {format!("{} \u{00b7} {}", run.task, run.status.label())}
                                     " \u{2192} the test's chat"
                                 </a>
+                                {run.no_browser.map(|n| view! {
+                                    <p class="report-browser-none">{n.to_string()}</p>
+                                })}
                                 {run.report.map(|r| view! { <Prose text=r class="thread-body"/> })}
                                 <div class="report-browser-shots">{shots}</div>
                             </div>

@@ -814,6 +814,29 @@ impl Plan {
         self.spawned_by.is_some()
     }
 
+    /// What left this plan without a browser, if its last attempt to use one
+    /// could not start it. `None` for one that got it started in the end.
+    pub fn left_without_browser(&self) -> Option<NoBrowser> {
+        let mut had_one = false;
+        let mut why = None;
+        for entry in &self.transcript {
+            let Entry::Tool(call) = entry else { continue };
+            if !call.tool.starts_with("browser_") {
+                continue;
+            }
+            let Some(outcome) = &call.outcome else {
+                continue;
+            };
+            if let Some(reason) = outcome.why_no_browser() {
+                why = Some(reason.to_string());
+            } else if matches!(outcome, ToolOutcome::Done { .. }) {
+                had_one = true;
+                why = None;
+            }
+        }
+        why.map(|why| NoBrowser { why, had_one })
+    }
+
     /// True while a turn is in flight, so a second one is not started over it.
     pub fn is_busy(&self) -> bool {
         self.working_on.is_some()
@@ -2670,6 +2693,62 @@ mod browser_test_tests {
         assert_eq!(runs[0].task, "Click save");
         assert_eq!(runs[0].screenshots, vec![".kingdom/artifacts/shot-1.png"]);
         assert_eq!(runs[0].report.as_deref(), Some("PASS: saved"));
+        assert_eq!(runs[0].no_browser, None);
+    }
+
+    /// A tester with no browser has no verdict on the page. One that lost its
+    /// browser keeps what it had checked, and one that got it back is ordinary.
+    #[test]
+    fn a_tester_without_a_browser_gives_no_verdict() {
+        let run = |outcomes: Vec<ToolOutcome>| {
+            let mut parent = Plan::opened(
+                PlanId::new("plan-1"),
+                CityId::new("c1"),
+                "Build it",
+                &ModelChoice::new("mock", None),
+                Workspace::in_place("/dev/testburg"),
+                Isolation::Shared,
+            );
+            parent.begin_tool_call(ToolCall::started(
+                "call-1",
+                "browser_test",
+                serde_json::json!({}),
+            ));
+            let mut tester = Plan::spawned(PlanId::new("plan-2"), &parent, "call-1", "Look");
+            for (i, outcome) in outcomes.into_iter().enumerate() {
+                let id = format!("s{i}");
+                tester.begin_tool_call(ToolCall::started(
+                    &id,
+                    "browser_navigate",
+                    serde_json::json!({}),
+                ));
+                tester.settle_tool_call(&id, outcome);
+            }
+            tester.say(Speaker::Assistant, "FAIL: it did not load");
+            let mut kingdom = Kingdom::unopened();
+            kingdom.plans = vec![parent, tester];
+            kingdom.browser_tests_of(&PlanId::new("plan-1")).remove(0)
+        };
+        let gone = || ToolOutcome::no_browser("no such file");
+        let there = || ToolOutcome::done("Navigated");
+        let refused = || ToolOutcome::Refused {
+            reason: "bad arguments".into(),
+        };
+
+        let never = run(vec![gone(), refused(), gone()]);
+        assert_eq!(never.report, None);
+        assert_eq!(
+            never.no_browser.unwrap().to_string(),
+            "Not tested: the browser could not be started. no such file"
+        );
+
+        let lost = run(vec![there(), gone()]);
+        assert!(lost.report.is_some());
+        assert!(lost.no_browser.unwrap().had_one);
+
+        let recovered = run(vec![gone(), there()]);
+        assert!(recovered.report.is_some());
+        assert_eq!(recovered.no_browser, None);
     }
 
     /// Only the browser tests behind the latest report (or since the user

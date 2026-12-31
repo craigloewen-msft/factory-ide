@@ -408,12 +408,11 @@ Eight things learned by running it:
   to sweep the server's *own* network (where that set is the user's whole
   session), and it runs while the holder still pins the namespace, so the
   inode cannot be recycled mid-scan.
-- **The browser's two wrappers nest; they do not compete.** CPU confinement
-  (`taskset`) and namespace entry (`nsenter`) both want to be the executable
-  chromiumoxide launches, and setting `chrome_executable` twice silently keeps
-  only the last. They are composed, `nsenter -> taskset -> chrome`, so an
-  isolated plan's browser is confined *and* in its own network — which matters
-  more since WebGL became the default.
+- **The browser is launched through one script, and it runs outside.**
+  chromiumoxide takes one executable, so CPU confinement (`taskset`) and
+  namespace entry (`nsenter`) share a script: `taskset -> nsenter -> chrome`. An
+  isolated plan's browser is confined *and* in its own network, and nothing but
+  Chrome has to be visible inside (`launch_script` in `factory-browser`).
 
 **An isolated plan cannot reach the host's loopback**, by design: slirp4netns
 runs with `--disable-host-loopback`, so the user's own `127.0.0.1:3000` answers
@@ -506,23 +505,16 @@ each a silent wrong answer rather than an error:
   process.
 - **The tmux socket directory crosses the private `/tmp`**, or the daemon is
   invisible to the 14 host-side calls that drive it.
-- **The browser profile crosses it too**, for the same reason and found much
-  later: the CPU shim is written into the profile on the host and executed
-  *inside* by the `nsenter` wrapper, so a private `/tmp` left every `browser_*`
-  tool failing with `nsenter: failed to execute …: No such file or directory`.
-  It is also the one bind whose source may not exist yet — a profile is created
-  when a browser first launches, long after the holder built its root — so it is
-  created before it is mounted rather than assumed.
-- **And binding it was only half the answer: the host must never *replace* that
-  directory.** A bind holds an inode, not a path, so `remove_dir_all` followed
-  by `create_dir_all` — which is what every browser launch did, to clear a
-  stale `SingletonLock` — leaves the plan's mount pointing at an unlinked inode
-  and gives back the *identical* `nsenter` error with the bind perfectly in
-  place. Measured both ways on a namespace built by hand: deleted and recreated,
-  the shim is not found and nothing inside can even write to the profile;
-  emptied in place, the shim runs and Chrome starts. `clear_profile` is that
-  rule, and its test asserts the profile's inode rather than its emptiness —
-  emptiness alone is true of the broken version too.
+- **The browser's folder is let in, and its profile is not shared.** The folder
+  Chrome is in is mounted with a read-only overlay the plan cannot remount
+  (`MountPlan::with_browser`), unless that would show it the user's home, the
+  workspace's parents or the whole of `/tmp`. The profile stays in the plan's
+  private `/tmp` and is cleared from inside. It used to be bound in by the
+  plan's id, which failed for every helper, because a helper has an id of its
+  own; and a bind holds an inode, so the sweep at a restart broke it for the
+  plan itself. A browser that cannot start is a `ToolOutcome::no_browser`, and
+  `browser_test` then refuses rather than passing on a verdict
+  (`browser_test::settle`).
 - **A resolver of our own, installed *after* the pivot**: `/etc/resolv.conf` is
   an **absolute** symlink to somewhere unmounted on both WSL and
   systemd-resolved machines, so DNS fails while the network is perfectly up.
@@ -557,13 +549,14 @@ a bare machine:
 cargo test-all -- --ignored live::
 ```
 
-One of them needs the server binary built first, because the helper below *is*
-that binary and `current_exe` under the test harness is the harness:
+Two of them need the server binary built first, because the helper below *is*
+that binary and `current_exe` under the test harness is the harness. The second,
+`a_helpers_browser_opens_its_parents_page`, also needs a Chrome:
 
 ```bash
 cargo build -p factory-app --bin factory-app --no-default-features --features ssr
 FACTORY_HELPER_BINARY=target/debug/factory-app \
-  cargo test-all -- --ignored a_symlink_out_of_the_workspace_is_not_followed
+  cargo test-all -- --ignored live::
 ```
 
 ### The file tools run inside the plan, not beside it

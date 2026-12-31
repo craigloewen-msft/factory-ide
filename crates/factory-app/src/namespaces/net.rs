@@ -612,12 +612,21 @@ impl Namespace {
         // this way rather than as two `create`s.
         let sealed = request.isolation.is_sealed();
         let mount_plan = sealed.then(|| {
-            super::mount::MountPlan::with_allowed(
+            let mounts = super::mount::MountPlan::with_allowed(
                 plan.as_str(),
                 &request.workspace,
                 request.city_root.as_deref(),
                 &request.allowed,
-            )
+            );
+            // A machine with no browser is not a reason to refuse the plan.
+            match factory_browser::browser_program() {
+                Ok(program) => mounts.with_browser(
+                    &program,
+                    &request.workspace,
+                    &super::mount::home_directory(),
+                ),
+                Err(_) => mounts,
+            }
         });
 
         // `--pid` gives the plan a process table of its own, so a `pkill` in it

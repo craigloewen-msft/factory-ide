@@ -907,14 +907,15 @@ async fn prepare(
 /// [`Plan::spawned`], which is where that is now settled, and
 /// `tools::spawn_agents`.
 ///
-/// Returns the reports as one block of text for the model, or `Err` with a
-/// reason to report to it when no subagent could be sent at all.
+/// Returns the subagents as they ended, for [`report`] or
+/// `tools::browser_test::settle` to put to the model, or `Err` with a reason to
+/// report to it when no subagent could be sent at all.
 pub(crate) async fn spawn_subagents(
     parent_id: &PlanId,
     tool_call: &str,
     tasks: Vec<crate::tools::spawn_agents::SubagentTask>,
     patience: std::time::Duration,
-) -> Result<String, String> {
+) -> Result<Vec<Plan>, String> {
     // Everything the subagents need is read once, under one lock: the parent
     // they are cut from, and the city they work in. Holding it across the model
     // calls below would freeze every other plan in the kingdom.
@@ -969,11 +970,10 @@ pub(crate) async fn spawn_subagents(
     // Read from the record rather than from what each turn returned: a subagent
     // that timed out may still have said something, and its record is where that
     // would be.
-    let found: Vec<Plan> = subagents
+    Ok(subagents
         .iter()
         .filter_map(|(id, _)| snapshot(id))
-        .collect();
-    Ok(report(&found, false))
+        .collect())
 }
 
 /// Runs subagents already in the records, each for at most the rounds beside
@@ -1089,7 +1089,7 @@ async fn carry_on_browser_test(
     city_name: &str,
     halt: &mut crate::turns::TurnGuard,
 ) -> Result<Option<Plan>, ServerFnError> {
-    use factory_core::{PlanStatus, Speaker, ToolOutcome};
+    use factory_core::{PlanStatus, Speaker};
 
     let (all, unfinished, managed) = {
         let mut kingdom = lock()?;
@@ -1147,7 +1147,7 @@ async fn carry_on_browser_test(
     }
 
     let found: Vec<Plan> = all.iter().filter_map(snapshot).collect();
-    let outcome = ToolOutcome::done(report(&found, false));
+    let outcome = crate::tools::browser_test::settle(&found);
     let mut kingdom = lock()?;
     update(&mut kingdom, parent, |p| {
         p.settle_tool_call(&call.id, outcome);
@@ -1164,6 +1164,20 @@ async fn carry_on_browser_test(
 /// `restarted` when the server's end cut the call off, so that a subagent it
 /// caught unfinished is not said to have run out of rounds.
 pub(crate) fn report(subagents: &[Plan], restarted: bool) -> String {
+    report_with(subagents, restarted, |_| None)
+}
+
+/// [`report`], for the subagents of a `browser_test`. One left without a
+/// browser is marked so, and one that never had one gives no verdict.
+pub(crate) fn report_tests(testers: &[Plan], restarted: bool) -> String {
+    report_with(testers, restarted, Plan::left_without_browser)
+}
+
+fn report_with(
+    subagents: &[Plan],
+    restarted: bool,
+    no_browser: impl Fn(&Plan) -> Option<factory_core::NoBrowser>,
+) -> String {
     use factory_core::Speaker;
 
     let mut out = String::new();
@@ -1177,6 +1191,14 @@ pub(crate) fn report(subagents: &[Plan], restarted: bool) -> String {
             subagent.id,
             subagent.prompt
         ));
+
+        if let Some(none) = no_browser(subagent) {
+            out.push_str(&format!("{none}\n"));
+            if !none.had_one {
+                continue;
+            }
+            out.push('\n');
+        }
 
         // The last thing the *model* said is the subagent's answer. Read with a
         // fold rather than `next_back` because `messages()` yields a plain

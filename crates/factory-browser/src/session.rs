@@ -8,6 +8,7 @@
 use crate::profile::{PerfReading, ProfilingState};
 use crate::screencast::{ScreencastBroker, ScreencastEvent};
 use chromiumoxide::{
+    async_process::Child,
     browser::{Browser, BrowserConfig},
     cdp::{
         browser_protocol::{
@@ -17,8 +18,9 @@ use chromiumoxide::{
         },
         js_protocol::runtime::{EvaluateParams, EventConsoleApiCalled},
     },
+    handler::{viewport::Viewport, HandlerConfig},
     page::ScreenshotParams,
-    Page,
+    Handler, Page,
 };
 use futures::StreamExt;
 use serde_json::Value;
@@ -30,7 +32,7 @@ use std::{
     time::{Duration, Instant},
 };
 use thiserror::Error;
-use tokio::{sync::RwLock, task::JoinHandle};
+use tokio::{io::AsyncBufReadExt as _, sync::RwLock, task::JoinHandle};
 
 const INIT_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_CONSOLE_LOGS: usize = 1_000;
@@ -314,15 +316,12 @@ struct BrowserSession {
     // Not `_browser` any more: [`BrowserSession::shut_down`] needs it by
     // mutable reference to ask Chrome to leave politely before killing it.
     browser: Browser,
+    /// Chrome, or the `nsenter` it was launched through.
+    child: Child,
     handler: JoinHandle<()>,
     console_task: JoinHandle<()>,
     /// This session's user-data directory, so closing can take it with it.
     profile: PathBuf,
-    /// The namespace shim this session launched through, if it had one.
-    ///
-    /// Kept only so shutting down can delete it. See
-    /// [`write_namespace_wrapper`].
-    namespace_wrapper: Option<PathBuf>,
     /// When this session was last asked to do anything.
     ///
     /// Read by the reaper, written by every operation that goes through
@@ -410,7 +409,7 @@ impl BrowserSession {
     /// already done -- a plan has settled, or a session has gone cold -- and
     /// there is nothing useful to do with a failure to close something that is
     /// being thrown away.
-    async fn shut_down(&mut self) {
+    async fn shut_down(&mut self, plan: &str) {
         // Stop reading before stopping the browser, so neither task wakes up to
         // find its socket gone and logs about it.
         self.console_task.abort();
@@ -419,25 +418,23 @@ impl BrowserSession {
             .await
             .is_ok();
         if !closed {
-            let _ = self.browser.kill().await;
+            let _ = self.child.kill().await;
         }
         // Either way, collect the child rather than leaving a zombie.
-        let _ = tokio::time::timeout(SHUTDOWN_TIMEOUT, self.browser.wait()).await;
+        let _ = tokio::time::timeout(SHUTDOWN_TIMEOUT, self.child.wait()).await;
         // In a namespace the child is `nsenter`, and killing it leaves Chrome.
         kill_holders_of(&self.profile);
 
         self.handler.abort();
 
         // The profile is this session's alone -- named from the plan id -- so
-        // its contents go with it. This is the reclaim that keeps /tmp from
-        // filling. Emptied rather than removed: see [`clear_profile`]. The
-        // reaper can fire in the middle of a live sealed plan, and unlinking
-        // the directory here would break that plan's *next* browser call.
-        clear_profile(&self.profile);
-        // And the shim that put it in a namespace, for the same reason.
-        if let Some(wrapper) = &self.namespace_wrapper {
-            let _ = std::fs::remove_file(wrapper);
+        // it goes with it. This is the reclaim that keeps /tmp from filling.
+        // From inside too: a sealed plan's profile is in its private /tmp. If
+        // its namespace has gone, that went with it.
+        if !enter_prefix(plan).is_empty() {
+            let _ = inside(plan, r#"rm -rf -- "$1""#, &[&self.profile]).await;
         }
+        let _ = std::fs::remove_dir_all(&self.profile);
     }
 }
 
@@ -514,28 +511,38 @@ fn enter_prefix(plan: &str) -> Vec<String> {
 
 impl BrowserSession {
     async fn launch(plan: &str) -> Result<Self, BrowserError> {
+        let chrome = browser_program()?;
         // Profiles persist between Tool calls because the Chrome process
         // persists. Reusing one after a server crash leaves Chromium's
         // SingletonLock behind and turns every future launch into a false
-        // "Chrome missing" -- so the profile is cleared before every launch.
+        // "Chrome missing" -- so the profile is removed before every launch.
         //
-        // Cleared, not removed. See [`clear_profile`]: a sealed plan has this
-        // exact directory bind-mounted into its private /tmp, and unlinking it
-        // leaves that mount pointing at an inode nothing can reach.
+        // From inside the plan's namespace first, because that is where Chrome
+        // keeps it: a sealed plan's `/tmp` is its own. This directory, at the
+        // same path out here, then holds only the claim and the launcher.
         let profile = profile_dir(plan);
-        clear_profile(&profile);
+        let chrome = prepare_inside(plan, &profile, &chrome).await?;
+        let _ = std::fs::remove_dir_all(&profile);
+        let _ = std::fs::create_dir_all(&profile);
         // Claim it for this server, so [`sweep_orphans`] can tell a browser that
         // is still owned from one whose owner died. Before the launch, because a
         // server in another process table cannot see that Chrome is using it.
         claim(&profile);
         let (width, height) = configured_viewport();
+        let viewport = Viewport {
+            width,
+            height,
+            device_scale_factor: Some(1.0),
+            emulating_mobile: false,
+            is_landscape: true,
+            has_touch: false,
+        };
 
         // A fixed CDP port, only for a plan with a namespace of its own. See
         // `on_reserve_cdp_port` for why this has to be known *before* launch:
         // handed to Chrome as `--remote-debugging-port` via `BrowserConfig`'s
-        // own `port()`, which leaves chromiumoxide's ordinary `launch()` --
-        // and its 127.0.0.1 rewrite on the `connect()` path only -- entirely
-        // unchanged. `None` here, the ordinary case, keeps `port: 0` and
+        // own `port()`, so the address Chrome prints is right out here too.
+        // `None` here, the ordinary case, keeps `port: 0` and
         // today's ephemeral-port behaviour exactly.
         let cdp_port = reserved_cdp_port(plan).await;
 
@@ -564,14 +571,7 @@ impl BrowserSession {
             // need a year of compiled JavaScript.
             .arg("disk-cache-size=52428800")
             .arg("media-cache-size=52428800")
-            .viewport(chromiumoxide::handler::viewport::Viewport {
-                width,
-                height,
-                device_scale_factor: Some(1.0),
-                emulating_mobile: false,
-                is_landscape: true,
-                has_touch: false,
-            })
+            .viewport(viewport.clone())
             .user_data_dir(profile.clone());
 
         if let Some(port) = cdp_port {
@@ -591,61 +591,17 @@ impl BrowserSession {
             builder = builder.arg("disable-software-rasterizer");
         }
 
-        // Two features want to be "the executable", and they have to nest
-        // rather than overwrite each other:
-        //
-        //   nsenter --> taskset --> chrome
-        //
-        // The network namespace is entered first, the CPU mask is applied
-        // inside it, and Chrome is what finally execs. Setting
-        // `chrome_executable` twice would silently keep only the last one --
-        // which is exactly what happened when these two were merged, leaving an
-        // isolated plan's browser unconfined and free to take every core.
-        //
-        // `inner` is what a browser would have been launched as with no
-        // namespace: the CPU shim when there is one, the real Chrome otherwise.
-        let confined = cpu_shim(&profile);
-        let namespace_wrapper = match enter_prefix(plan).is_empty() {
-            true => None,
-            false => {
-                let inner = match &confined {
-                    Some(shim) => shim.clone(),
-                    None => match chrome_executable()? {
-                        Some(path) => path,
-                        None => chromiumoxide::detection::default_executable(Default::default())
-                            .map_err(BrowserError::ChromeUnavailable)?,
-                    },
-                };
-                // A wrapper script because chromiumoxide takes an *executable*,
-                // not an argv: there is nowhere to put `nsenter` and its flags
-                // except inside something that looks like a browser binary.
-                // See [`ENTER_NAMESPACE`] for why the browser must move at all
-                // -- in short, a host Chrome told to open `localhost:3000`
-                // would silently screenshot another project.
-                Some(write_namespace_wrapper(plan, &inner)?)
-            }
+        let executable = match launch_script(&enter_prefix(plan), cpu_limit(), &chrome) {
+            Some(script) => write_launcher(&profile, &script)?,
+            None => chrome,
         };
-
-        // Most specific wins, and each already contains the one below it.
-        match (&namespace_wrapper, &confined) {
-            (Some(wrapper), _) => builder = builder.chrome_executable(wrapper.clone()),
-            (None, Some(shim)) => builder = builder.chrome_executable(shim.clone()),
-            (None, None) => {
-                if let Some(executable) = chrome_executable()? {
-                    builder = builder.chrome_executable(executable);
-                }
-            }
-        }
+        builder = builder.chrome_executable(executable);
 
         let config = builder.build().map_err(BrowserError::ChromeUnavailable)?;
-        let (mut browser, mut handler) =
-            tokio::time::timeout(INIT_TIMEOUT, Browser::launch(config))
-                .await
-                .unwrap_or_else(|_| Err(chromiumoxide::error::CdpError::msg("launch timed out")))
-                .map_err(|error| {
-                    kill_holders_of(&profile);
-                    BrowserError::ChromeUnavailable(error.to_string())
-                })?;
+        let (browser, mut child, mut handler) = start(&config, viewport).await.map_err(|why| {
+            kill_holders_of(&profile);
+            BrowserError::ChromeUnavailable(why)
+        })?;
 
         let handler_task =
             tokio::spawn(async move { while let Some(_event) = handler.next().await {} });
@@ -653,13 +609,13 @@ impl BrowserSession {
             Ok(Ok(page)) => page,
             Ok(Err(error)) => {
                 handler_task.abort();
-                let _ = browser.kill().await;
+                let _ = child.kill().await;
                 kill_holders_of(&profile);
                 return Err(BrowserError::ChromeUnavailable(error.to_string()));
             }
             Err(_) => {
                 handler_task.abort();
-                let _ = browser.kill().await;
+                let _ = child.kill().await;
                 kill_holders_of(&profile);
                 return Err(BrowserError::ChromeUnavailable(
                     "Chrome launched but its first page timed out".to_string(),
@@ -717,10 +673,10 @@ impl BrowserSession {
 
         Ok(Self {
             browser,
+            child,
             handler: handler_task,
             console_task,
             profile,
-            namespace_wrapper,
             last_used: Mutex::new(Instant::now()),
             page,
             console,
@@ -806,7 +762,7 @@ impl BrowserSessionManager {
         let Some(session) = removed else {
             return;
         };
-        session.write().await.shut_down().await;
+        session.write().await.shut_down(plan).await;
     }
 
     /// Closes every session that has gone cold.
@@ -1219,69 +1175,189 @@ const CACHED_BROWSERS: &[&str] = &[
     ".local/share/ms-playwright",
 ];
 
-/// Confines a browser to a few CPUs, by launching it behind `taskset`.
+/// The `taskset` that confines a browser to a few CPUs, and the last of them.
 ///
-/// Returns the shim to run instead of Chrome, or `None` to launch Chrome
-/// directly -- which is the answer whenever confinement was not asked for, is
-/// not possible, or would need a tool this machine does not have.
-///
-/// # Why a shim script rather than an affinity call
-///
-/// Because the affinity has to be in force *before* Chrome forks, and Chrome
-/// forks its zygote almost immediately. Setting it on the browser process after
-/// launch would race the very children that do the rendering. A wrapper that
-/// `exec`s under `taskset` cannot lose that race: the mask is set before Chrome
-/// exists at all, and Linux passes it down through every fork -- verified, with
-/// the renderer and GPU children all reporting the confined mask.
-///
-/// # Why it may return `None` without complaint
-///
-/// Every failure here is a reason to run an *unconfined* browser rather than no
-/// browser. A missing `taskset`, an unwritable profile, a Chrome that could not
-/// be located: none of them is worth denying a plan its tools over, and the
-/// setting is a precaution rather than a guarantee anyone is relying on.
-#[cfg(unix)]
-fn cpu_shim(profile: &Path) -> Option<PathBuf> {
-    use std::os::unix::fs::PermissionsExt;
-
+/// `None` whenever confinement was turned off or would need a tool this machine
+/// does not have. That is a reason to run an *unconfined* browser rather than
+/// no browser: the limit is a precaution, not a guarantee anyone relies on.
+fn cpu_limit() -> Option<(PathBuf, usize)> {
     let cpus = configured_cpus()?;
-    // `taskset` is what actually applies the mask, and it is not on every
-    // machine. Checked before anything is written, because a shim that cannot
-    // run would turn every launch into a "Chrome missing" -- and this is now
-    // the default path, so that failure would be everyone's.
     let taskset = which_taskset()?;
-    // The real browser has to be named in the script, so the path is resolved
-    // here rather than left to chromiumoxide to find later.
-    let chrome = match chrome_executable() {
-        Ok(Some(path)) => path,
-        Ok(None) => chromiumoxide::detection::default_executable(Default::default()).ok()?,
-        Err(_) => return None,
-    };
-
-    // Clamped to what this process may actually use, so a Kingdom already
+    // Clamped to what this process may actually use, so a server already
     // confined hands out a subset of its own CPUs rather than naming ones it
     // was denied. `taskset -c` takes an inclusive range, hence the minus one.
     let available = std::thread::available_parallelism().map_or(1, |count| count.get());
-    let last = cpus.min(available).saturating_sub(1);
+    Some((taskset, cpus.min(available).saturating_sub(1)))
+}
 
-    std::fs::create_dir_all(profile).ok()?;
-    let shim = profile.join("chrome-confined.sh");
-    let script = format!(
-        "#!/bin/sh\nexec {} -c 0-{last} {} \"$@\"\n",
-        taskset.display(),
-        chrome.display()
-    );
-    std::fs::write(&shim, script).ok()?;
-    std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).ok()?;
-    Some(shim)
+/// The script Chrome is launched through, or `None` when it needs none.
+///
+/// chromiumoxide takes an *executable* and builds the argument list itself, so
+/// there is nowhere to put `taskset`, or `nsenter` and its flags, except inside
+/// something that looks like a browser.
+///
+/// The order is `taskset -> nsenter -> chrome`, and all of it is here:
+///
+/// - The script runs out here, so a plan with a filesystem of its own needs to
+///   see Chrome and nothing else. It used to be two scripts with one of them
+///   run *inside*, which a sealed plan's private `/tmp` hid.
+/// - The CPU limit is set before Chrome exists, so it cannot lose a race with
+///   the children Chrome forks at once, and it survives entering a namespace.
+/// - `exec`, so the pid waited on is not a shell's. Killing it
+///   still does not kill a Chrome in a namespace: see [`kill_holders_of`].
+/// - `"$@"` quoted, because Chrome's flags contain paths with spaces in them.
+fn launch_script(
+    enter: &[String],
+    limit: Option<(PathBuf, usize)>,
+    chrome: &Path,
+) -> Option<String> {
+    let mut argv = Vec::new();
+    if let Some((taskset, last)) = limit {
+        argv.extend([
+            taskset.to_string_lossy().into_owned(),
+            "-c".to_string(),
+            format!("0-{last}"),
+        ]);
+    }
+    argv.extend_from_slice(enter);
+    if argv.is_empty() {
+        return None;
+    }
+    argv.push(chrome.to_string_lossy().into_owned());
+    let argv: Vec<String> = argv.iter().map(|part| shell_quote(part)).collect();
+    Some(format!("#!/bin/sh\nexec {} \"$@\"\n", argv.join(" ")))
+}
+
+/// Starts Chrome and connects to it. `Err` says why it could not, in Chrome's
+/// own words where it had any.
+///
+/// Not `Browser::launch`, which stops reading as soon as Chrome exits and so
+/// loses the reason whenever the exit is noticed first.
+async fn start(
+    config: &BrowserConfig,
+    viewport: Viewport,
+) -> Result<(Browser, Child, Handler), String> {
+    let mut child = config
+        .launch()
+        .map_err(|error| format!("Chrome could not be run: {error}"))?;
+    let mut said = Vec::new();
+    let address = tokio::time::timeout(INIT_TIMEOUT, devtools_address(&mut child, &mut said)).await;
+    let problem = match address {
+        Ok(Some(address)) => {
+            let config = HandlerConfig {
+                viewport: Some(viewport),
+                ..HandlerConfig::default()
+            };
+            let connected = Browser::connect_with_config(address, config);
+            match tokio::time::timeout(INIT_TIMEOUT, connected).await {
+                Ok(Ok((browser, handler))) => return Ok((browser, child, handler)),
+                Ok(Err(error)) => format!("Chrome started but could not be reached: {error}"),
+                Err(_) => "Chrome started but could not be reached in time".to_string(),
+            }
+        }
+        Ok(None) => "Chrome stopped before it was ready".to_string(),
+        Err(_) => "Chrome was not ready in time".to_string(),
+    };
+    let _ = child.kill().await;
+    let said = String::from_utf8_lossy(&said);
+    Err(match said.trim() {
+        "" => format!("{problem}. It printed no reason."),
+        said => format!("{problem}. It printed: {said}"),
+    })
+}
+
+/// The address Chrome prints once it can be connected to, or `None` if its
+/// output ended first. Everything it printed until then is left in `said`.
+async fn devtools_address(child: &mut Child, said: &mut Vec<u8>) -> Option<String> {
+    let mut output = tokio::io::BufReader::new(child.stderr.take()?.into_inner());
+    loop {
+        let start = said.len();
+        if output.read_until(b'\n', said).await.ok()? == 0 {
+            return None;
+        }
+        let line = String::from_utf8_lossy(&said[start..]);
+        if let Some((_, address)) = line.rsplit_once("listening on ") {
+            if address.starts_with("ws") {
+                return Some(address.trim().to_string());
+            }
+        }
+    }
+}
+
+fn write_launcher(profile: &Path, script: &str) -> Result<PathBuf, BrowserError> {
+    use std::os::unix::fs::PermissionsExt as _;
+    let path = profile.join("launch.sh");
+    std::fs::write(&path, script)
+        .and_then(|()| std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)))
+        .map_err(|error| {
+            BrowserError::ChromeUnavailable(format!(
+                "The browser's launcher {} could not be written: {error}",
+                path.display()
+            ))
+        })?;
+    Ok(path)
+}
+
+/// Runs a shell script where the plan's Chrome runs, and returns what it
+/// printed. `Err` says why it could not be run there.
+async fn inside(plan: &str, script: &str, args: &[&Path]) -> Result<String, String> {
+    let mut argv = enter_prefix(plan);
+    argv.extend(["sh", "-c", script, "sh"].map(String::from));
+    let mut command = tokio::process::Command::new(&argv[0]);
+    command
+        .args(&argv[1..])
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true);
+    let output = tokio::time::timeout(INIT_TIMEOUT, command.output())
+        .await
+        .map_err(|_| "it did not answer in time".to_string())?
+        .map_err(|error| error.to_string())?;
+    match output.status.success() {
+        true => Ok(String::from_utf8_lossy(&output.stdout).into_owned()),
+        false => Err(String::from_utf8_lossy(&output.stderr).trim().to_string()),
+    }
+}
+
+/// Clears what an earlier launch left at `profile`, and returns the path Chrome
+/// has where it will run: its own, or the one its links lead to.
+///
+/// Asked before launching, because a Chrome that is not there otherwise shows
+/// up as an `env` or `nsenter` error that names neither the cause nor a remedy.
+async fn prepare_inside(
+    plan: &str,
+    profile: &Path,
+    chrome: &Path,
+) -> Result<PathBuf, BrowserError> {
+    const SCRIPT: &str = r#"rm -rf -- "$1"; shift
+for chrome; do [ -x "$chrome" ] && { printf %s "$chrome"; exit 0; }; done; exit 0"#;
+
+    if enter_prefix(plan).is_empty() {
+        return Ok(chrome.to_path_buf());
+    }
+    let real = std::fs::canonicalize(chrome).unwrap_or_else(|_| chrome.to_path_buf());
+    let found = inside(plan, SCRIPT, &[profile, chrome, &real])
+        .await
+        .map_err(|why| {
+            BrowserError::ChromeUnavailable(format!(
+                "The place this work order's browser runs in could not be entered: {why}"
+            ))
+        })?;
+    if found.is_empty() {
+        return Err(BrowserError::ChromeUnavailable(format!(
+            "The browser program {} cannot be run from inside this work order's private \
+             filesystem. If the work order was already open when the factory was last updated, \
+             its workspace has to be opened again.",
+            chrome.display()
+        )));
+    }
+    Ok(PathBuf::from(found))
 }
 
 /// Where `taskset` is, if this machine has one.
 ///
 /// Looked up rather than assumed at `/usr/bin/taskset`: it is `util-linux` on
-/// most distributions but not all, and the shim names it absolutely so that
-/// Chrome's own environment cannot change what runs.
-#[cfg(unix)]
+/// most distributions but not all.
 fn which_taskset() -> Option<PathBuf> {
     let path = std::env::var_os("PATH")?;
     std::env::split_paths(&path)
@@ -1289,10 +1365,16 @@ fn which_taskset() -> Option<PathBuf> {
         .find(|candidate| candidate.is_file())
 }
 
-/// Confinement is a Unix affair; elsewhere a browser runs as it always did.
-#[cfg(not(unix))]
-fn cpu_shim(_profile: &Path) -> Option<PathBuf> {
-    None
+/// The Chrome a browser is launched from, wherever on this machine it is.
+///
+/// Public because a sealed plan has to be let see it: `factory-app` mounts the
+/// folder it is in.
+pub fn browser_program() -> Result<PathBuf, BrowserError> {
+    match chrome_executable()? {
+        Some(path) => Ok(path),
+        None => chromiumoxide::detection::default_executable(Default::default())
+            .map_err(BrowserError::ChromeUnavailable),
+    }
 }
 
 /// Which Chrome to launch, or `None` to let chromiumoxide decide.
@@ -1331,55 +1413,6 @@ fn chrome_executable() -> Result<Option<PathBuf>, BrowserError> {
     }
 
     Ok(cached_chrome())
-}
-
-/// Writes the shim that enters a plan's network namespace.
-///
-/// chromiumoxide is handed an executable path and builds the argument list
-/// itself, so `nsenter` cannot be prepended to the command -- there is no
-/// command to prepend it to yet. A tiny `exec` wrapper is the one place the
-/// prefix fits, and `exec` matters: it replaces the shell rather than forking,
-/// so the pid chromiumoxide waits on is `nsenter`'s, which passes on how Chrome
-/// ended. Killing it does not kill Chrome: see [`kill_holders_of`].
-///
-/// `inner` is **not necessarily Chrome**. It is whatever would have been
-/// launched without a namespace, which is [`cpu_shim`] when confinement is on --
-/// so the two nest as `nsenter -> taskset -> chrome` and neither feature is
-/// lost. See the call site.
-///
-/// `"$@"` quoted, because Chrome's flags contain paths that can contain spaces.
-fn write_namespace_wrapper(plan: &str, inner: &Path) -> Result<PathBuf, BrowserError> {
-    use std::io::Write as _;
-
-    let prefix = enter_prefix(plan)
-        .into_iter()
-        .map(|part| shell_quote(&part))
-        .collect::<Vec<_>>()
-        .join(" ");
-
-    let mut hasher = DefaultHasher::new();
-    plan.hash(&mut hasher);
-    let path = std::env::temp_dir().join(format!("kingdom-chrome-ns-{:016x}.sh", hasher.finish()));
-
-    let script = format!(
-        "#!/bin/sh\nexec {prefix} {} \"$@\"\n",
-        shell_quote(&inner.to_string_lossy())
-    );
-
-    let mut file = std::fs::File::create(&path).map_err(|e| {
-        BrowserError::ChromeUnavailable(format!("the namespace wrapper could not be written: {e}"))
-    })?;
-    file.write_all(script.as_bytes()).map_err(|e| {
-        BrowserError::ChromeUnavailable(format!("the namespace wrapper could not be written: {e}"))
-    })?;
-    drop(file);
-
-    use std::os::unix::fs::PermissionsExt as _;
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).map_err(|e| {
-        BrowserError::ChromeUnavailable(format!("the namespace wrapper is not executable: {e}"))
-    })?;
-
-    Ok(path)
 }
 
 /// Single-quotes a string for `/bin/sh`.
@@ -1441,95 +1474,13 @@ fn cached_chrome() -> Option<PathBuf> {
 /// this process, so that a directory left behind yesterday is recognisable
 /// today. [`sweep_orphans`] depends on exactly that.
 ///
-/// **Public because a sealed plan has to mount it.** The profile holds the
-/// `chrome-confined.sh` shim, which is written out here on the host and then
-/// executed *inside* the namespace by the `nsenter` wrapper. A sealed plan's
-/// `/tmp` is a private tmpfs, so unless `factory-app` binds this exact
-/// directory through, the shim is written to one filesystem and looked for on
-/// another -- and every `browser_*` tool fails with `nsenter: failed to
-/// execute ...: No such file or directory`. Measured from inside a sealed
-/// plan. Exported rather than re-derived there because the hash has to agree
-/// between the two crates, and two copies of a hash drift.
-///
-/// **And the bind is only half of it: this directory must never be replaced.**
-/// A bind holds an inode, so deleting and recreating the profile gives exactly
-/// the same failure with the mount still perfectly in place. Nothing here may
-/// `remove_dir_all` a live plan's profile; [`clear_profile`] empties it
-/// instead, and says why.
+/// For a sealed plan this names two directories. Chrome's is in the plan's
+/// private `/tmp`; the one out here holds the claim and the launcher. Nothing is
+/// shared between them, so either can be deleted and made again at any time.
 pub fn profile_dir(plan: &str) -> PathBuf {
     let mut hasher = DefaultHasher::new();
     plan.hash(&mut hasher);
     Path::new("/tmp").join(format!("{PROFILE_PREFIX}{:016x}", hasher.finish()))
-}
-
-/// Empties a profile directory **without replacing it**.
-///
-/// # Why this is not `remove_dir_all` followed by `create_dir_all`
-///
-/// It was, and that was the whole of "the browser fails to run for a project
-/// with an isolated file system".
-///
-/// A sealed plan's holder bind-mounts [`profile_dir`] into its private `/tmp`
-/// when it builds its root -- long before any browser launches. A bind points
-/// at an **inode**, not at a path. `remove_dir_all` unlinks that inode, so the
-/// `create_dir_all` a moment later makes a *different* directory at the same
-/// path: the host writes `chrome-confined.sh` into the new one while the
-/// namespace still holds the old, unreachable one. Every `browser_*` tool then
-/// dies with
-///
-/// ```text
-/// nsenter: failed to execute /tmp/factory-chrome-<hash>/chrome-confined.sh: No such file or directory
-/// ```
-///
-/// Measured, on a namespace built by hand with the same flags
-/// `namespaces::enter_prefix` uses: with the directory deleted and recreated
-/// the shim is not found *and* nothing inside can write to the profile at all;
-/// with it emptied in place, the shim runs and Chrome starts. The stale mount
-/// cannot be repaired from the host, and the plan lasts far longer than one
-/// browser session, so the rule is simply that the directory is created once
-/// and never unlinked while a plan is alive.
-///
-/// Everything the deletion was *for* is kept: the contents go, including the
-/// `SingletonLock` a crashed server leaves behind and the hundreds of megabytes
-/// of code cache a session accumulates.
-///
-/// [`sweep_orphans`] is deliberately **not** built on this. It runs at startup
-/// against profiles whose owning server is gone, where no live namespace can be
-/// holding the mount and the directory itself is what should go.
-///
-/// Best effort throughout, like everything else on these paths: a profile that
-/// cannot be emptied is a browser that may fail to launch, which is already
-/// reported, and is not worth a second failure mode of its own.
-///
-/// **Public** for the same reason [`profile_dir`] is: `factory-app`'s live
-/// sealed-namespace test drives this exact function across the boundary, so
-/// that the regression is pinned against what a browser really does rather
-/// than against a copy of it.
-pub fn clear_profile(profile: &Path) {
-    // Created if it is not there, so the one caller that needs a directory to
-    // write into does not have to ask twice -- and so the first clear of a
-    // sealed plan's profile is the *only* time the inode is ever chosen.
-    if std::fs::create_dir_all(profile).is_err() {
-        return;
-    }
-
-    let Ok(entries) = std::fs::read_dir(profile) else {
-        return;
-    };
-    for entry in entries.filter_map(Result::ok) {
-        let path = entry.path();
-        // `file_type` rather than `path.is_dir()`: it does not follow a
-        // symlink, so a link pointing out of the profile is unlinked rather
-        // than followed and its target emptied.
-        match entry.file_type() {
-            Ok(kind) if kind.is_dir() => {
-                let _ = std::fs::remove_dir_all(&path);
-            }
-            _ => {
-                let _ = std::fs::remove_file(&path);
-            }
-        }
-    }
 }
 
 /// The prefix every Kingdom profile directory carries.
@@ -1941,40 +1892,23 @@ mod tests {
         assert!(matches!(result, Err(BrowserError::Timeout(t)) if t == budget));
     }
 
-    /// The namespace wrapper wraps whatever it is given, not Chrome directly.
-    ///
-    /// This is the merge hazard between CPU confinement and network isolation,
-    /// pinned. Both features want to be the executable chromiumoxide launches,
-    /// and `chrome_executable` keeps only the last one set — so composing them
-    /// is the difference between a confined browser and one silently free to
-    /// take every core. It broke exactly this way once, and nothing about it
-    /// fails to compile.
-    ///
-    /// The wrapper's *content* is what is checked, because that is what
-    /// survives: whatever path it is handed is what it `exec`s.
+    /// One script does both jobs, and the plan's namespace is entered last, so
+    /// nothing but Chrome has to be visible inside it.
     #[test]
-    fn the_namespace_wrapper_execs_whatever_it_was_given() {
-        // A stand-in for `cpu_shim`'s output. The test does not need a
-        // namespace to exist -- with no hook installed the prefix is empty,
-        // which is the shared-network case, so the script is asserted on
-        // directly rather than through a launch.
-        let confined = Path::new("/tmp/factory-chrome-abc/chrome-confined.sh");
+    fn the_launcher_limits_the_cpus_then_enters_then_runs_chrome() {
+        let enter = ["nsenter", "--mount=/proc/7/ns/mnt", "--"].map(String::from);
+        let limit = Some((PathBuf::from("/usr/bin/taskset"), 3));
+        let chrome = Path::new("/home/o'brien/chrome");
 
-        let wrapper = write_namespace_wrapper("plan-nesting", confined)
-            .expect("the wrapper should be writable");
-        let script = std::fs::read_to_string(&wrapper).expect("the wrapper should be readable");
-
-        assert!(
-            script.contains("chrome-confined.sh"),
-            "the wrapper dropped the CPU shim it was handed:\n{script}"
+        assert_eq!(
+            launch_script(&enter, limit.clone(), chrome).unwrap(),
+            "#!/bin/sh\nexec '/usr/bin/taskset' '-c' '0-3' 'nsenter' \
+             '--mount=/proc/7/ns/mnt' '--' '/home/o'\\''brien/chrome' \"$@\"\n"
         );
-        // `exec`, so the pid chromiumoxide waits on is the browser's own and
-        // killing the session still kills Chrome.
-        assert!(script.starts_with("#!/bin/sh\nexec "), "{script}");
-        // Chrome's own flags are forwarded, quoted, because they carry paths.
-        assert!(script.trim_end().ends_with(r#""$@""#), "{script}");
-
-        let _ = std::fs::remove_file(&wrapper);
+        // Either alone still gets a script, and neither needs none.
+        assert!(launch_script(&enter, None, chrome).is_some());
+        assert!(launch_script(&[], limit, chrome).is_some());
+        assert_eq!(launch_script(&[], None, chrome), None);
     }
 
     /// A path with an apostrophe in it does not break out of its quoting.
@@ -2411,67 +2345,6 @@ mod tests {
 
         let _ = holder.kill();
         let _ = holder.wait();
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    /// Clearing a profile keeps the very same directory.
-    ///
-    /// This is the whole of the sealed-plan browser fix, in the one property a
-    /// test can check on a bare machine. A sealed plan's holder bind-mounts the
-    /// profile into its private `/tmp` *before* any browser exists, and a bind
-    /// holds an inode rather than a path -- so a profile that is deleted and
-    /// recreated leaves the plan's mount pointing at something nothing can
-    /// reach, and every `browser_*` tool fails with `nsenter: failed to execute
-    /// .../chrome-confined.sh: No such file or directory`.
-    ///
-    /// The inode is therefore asserted, not just the emptiness. Emptiness alone
-    /// passes for `remove_dir_all` + `create_dir_all`, which is exactly the bug.
-    #[test]
-    fn clearing_a_profile_empties_it_without_replacing_it() {
-        use std::os::unix::fs::MetadataExt as _;
-
-        let root = test_dir("clearing");
-        let profile = root.join(format!("{PROFILE_PREFIX}000000000000000c"));
-        std::fs::create_dir_all(profile.join("Default/Code Cache"))
-            .expect("the test needs a profile with something in it");
-        std::fs::write(profile.join("SingletonLock"), "stale").unwrap();
-        std::fs::write(profile.join("Default/Code Cache/blob"), "cached").unwrap();
-
-        let before = std::fs::metadata(&profile)
-            .expect("the profile exists")
-            .ino();
-        clear_profile(&profile);
-        let after = std::fs::metadata(&profile)
-            .expect("the profile must still be there")
-            .ino();
-
-        assert_eq!(
-            before, after,
-            "the profile directory was replaced; a sealed plan's bind mount is \
-             now stale and its browser cannot launch"
-        );
-        assert_eq!(
-            std::fs::read_dir(&profile).unwrap().count(),
-            0,
-            "a stale SingletonLock or code cache left behind defeats the clear"
-        );
-
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    /// A profile that is not there yet is created rather than refused.
-    ///
-    /// `cpu_shim` writes into the directory immediately afterwards, and the
-    /// first launch of a plan is always this case.
-    #[test]
-    fn clearing_a_profile_that_does_not_exist_creates_it() {
-        let root = test_dir("clearing-fresh");
-        let profile = root.join(format!("{PROFILE_PREFIX}000000000000000d"));
-
-        clear_profile(&profile);
-
-        assert!(profile.is_dir(), "the first launch has nowhere to write");
-
         let _ = std::fs::remove_dir_all(&root);
     }
 

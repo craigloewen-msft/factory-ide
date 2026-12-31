@@ -308,8 +308,14 @@ fn pass_on_what_was_found(plans: &mut [Plan], parent: &PlanId, call: &str) {
     let Some(parent) = plans.iter_mut().find(|p| &p.id == parent) else {
         return;
     };
+    let testing = parent.transcript.iter().any(
+        |e| matches!(e, factory_core::Entry::Tool(c) if c.id == call && c.tool == "browser_test"),
+    );
     if parent.reopen_tool_call(call) {
-        let found = crate::turn::report(&subagents, true);
+        let found = match testing {
+            true => crate::turn::report_tests(&subagents, true),
+            false => crate::turn::report(&subagents, true),
+        };
         parent.settle_tool_call_at_an_unknown_time(
             call,
             factory_core::ToolOutcome::interrupted(&format!("{found}\nThe server stopped")),

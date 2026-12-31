@@ -65,6 +65,18 @@ pub async fn dismiss(plan: &factory_core::PlanId) {
 /// say so -- a number the user should see, because it is the size of a problem
 /// that used to be invisible.
 pub fn start_housekeeping() -> usize {
+    teach_namespaces();
+    let reclaimed = factory_browser::sweep_orphans();
+    // The handle is dropped deliberately: the reaper lives as long as the
+    // server does, and there is no shutdown path that would want to stop it
+    // early. Dropping a `JoinHandle` detaches the task rather than cancelling
+    // it.
+    let _ = browsers().start_reaper();
+    reclaimed
+}
+
+/// Tells the browser crate about namespaces, which only this one knows of.
+pub(crate) fn teach_namespaces() {
     // Teach the browser crate how to enter a plan's network namespace, before
     // any browser can be launched. Without this a plan with its own network
     // would drive a browser on the *host's* network, and `localhost:3000` in
@@ -82,15 +94,8 @@ pub fn start_housekeeping() -> usize {
         let plan = factory_core::PlanId::new(plan);
         async move { crate::namespaces::net::reserve_cdp_port(&plan).await }
     });
-
-    let reclaimed = factory_browser::sweep_orphans();
-    // The handle is dropped deliberately: the reaper lives as long as the
-    // server does, and there is no shutdown path that would want to stop it
-    // early. Dropping a `JoinHandle` detaches the task rather than cancelling
-    // it.
-    let _ = browsers().start_reaper();
-    reclaimed
 }
+
 fn plan(shop: &Sandbox) -> String {
     shop.plan().to_string()
 }
@@ -160,7 +165,7 @@ fn bad(tool: &str, detail: impl Into<String>) -> ToolOutcome {
 fn outcome(result: Result<String, BrowserError>) -> ToolOutcome {
     match result {
         Ok(output) => ToolOutcome::done(output),
-        Err(BrowserError::ChromeUnavailable(reason)) => Refusal::Refused(reason).into(),
+        Err(BrowserError::ChromeUnavailable(reason)) => ToolOutcome::no_browser(&reason),
         Err(error) => ToolOutcome::done(error.to_string()),
     }
 }

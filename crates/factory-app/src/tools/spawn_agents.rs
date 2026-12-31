@@ -186,7 +186,7 @@ impl Tool for SpawnAgents {
         };
 
         match crate::turn::spawn_subagents(shop.plan(), tool_call, tasks, PATIENCE).await {
-            Ok(reports) => ToolOutcome::done(reports),
+            Ok(found) => ToolOutcome::done(crate::turn::report(&found, false)),
             Err(why) => Refusal::Refused(why).into(),
         }
     }

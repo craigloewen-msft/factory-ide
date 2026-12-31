@@ -144,12 +144,9 @@ pub struct Bind {
     pub writable: bool,
     /// Whether the source must be created before it is mounted.
     ///
-    /// For the scratch directories Kingdom owns under `/tmp` and talks through
-    /// from outside. The browser profile is the case that forced this: it is
-    /// created lazily when a browser first launches, which is *after* the
-    /// holder has built its root -- so at bind time it usually does not exist
-    /// yet, and `mount --rbind` of a missing source fails under `set -e` and
-    /// takes the whole holder with it.
+    /// For the directories Kingdom owns, which are created when first used:
+    /// often *after* the holder has built its root. `mount --rbind` of a
+    /// missing source fails under `set -e` and takes the whole holder with it.
     pub ensure_source: bool,
     /// Whether the plan must be unable to make it writable again.
     ///
@@ -337,11 +334,8 @@ impl MountPlan {
 
         // The directories Kingdom itself keeps under /tmp and talks to from
         // *outside* the namespace. See the module docs: a tmux socket the host
-        // cannot see is a tmux that does not work, and a browser profile the
-        // namespace cannot see is a browser that will not launch.
-        for shared in host_shared_temp_dirs(plan) {
-            binds.push(Bind::scratch(shared));
-        }
+        // cannot see is a tmux that does not work.
+        binds.push(Bind::scratch(tmux_socket_dir()));
 
         // What the user allows in, expanded against his own home. A folder
         // that is not there is dropped rather than mounted: `mount --rbind` of
@@ -381,6 +375,37 @@ impl MountPlan {
             workdir: PathBuf::from(WORKSPACE_AT),
             cargo_home: private_cargo_home(workspace, allowed, &home),
         }
+    }
+
+    /// Lets the plan see the browser its helpers test pages with, wherever on
+    /// this machine that is. Locked, because it is the user's own.
+    ///
+    /// Not if the folder is already there, and not if letting it in would show
+    /// the plan what it is walled off from. The browser then does not start,
+    /// and says why.
+    pub fn with_browser(mut self, program: &Path, workspace: &Path, home: &str) -> Self {
+        // Where its links lead: `/usr/bin/google-chrome` is one into `/opt`,
+        // and the files Chrome needs are beside the real program.
+        let real = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+        let program = real(program);
+        let Some(folder) = program.parent() else {
+            return self;
+        };
+        let seen = self.binds.iter().any(|b| folder.starts_with(b.target()));
+        let private = [workspace, Path::new(home), &std::env::temp_dir()]
+            .iter()
+            .any(|p| real(p).starts_with(folder));
+        if !seen && !private {
+            // First, so that anything let in from below it lands on top.
+            self.binds.insert(
+                0,
+                Bind {
+                    locked: true,
+                    ..Bind::read_only(folder)
+                },
+            );
+        }
+        self
     }
 }
 
@@ -428,33 +453,14 @@ pub(crate) fn home_directory() -> String {
     })
 }
 
-/// Directories under the temp directory that both sides must see.
+/// Where `tools::tmux::socket_for` keeps its sockets: the daemon is inside, and
+/// every one of the 14 `cli()` calls is outside.
 ///
 /// `/tmp` inside a sealed plan is a private tmpfs, which is what stops two
-/// plans colliding over a scratch file. These are the deliberate exceptions:
-/// Kingdom creates them on the host and then talks through them to a process
-/// inside, so a private copy would silently break the thing they exist for.
-///
-/// Keyed by the plan, because the browser profile is -- unlike the tmux socket
-/// directory, which is one per uid.
-fn host_shared_temp_dirs(plan: &str) -> Vec<PathBuf> {
-    let temp = std::env::temp_dir();
+/// plans colliding over a scratch file. This is the deliberate exception.
+fn tmux_socket_dir() -> PathBuf {
     let uid = unsafe { libc::getuid() };
-    vec![
-        // `tools::tmux::socket_for` -- the daemon is inside, every one of the
-        // 14 `cli()` calls is outside.
-        temp.join(format!("kingdom-tmux-{uid}")),
-        // The browser profile, which has exactly the same shape of problem and
-        // was missed. `cpu_shim` writes `chrome-confined.sh` in here from the
-        // host; the `nsenter` wrapper then executes it *inside*. With a private
-        // /tmp the two are different filesystems, and every `browser_*` tool
-        // fails with `nsenter: failed to execute ...: No such file or
-        // directory`. Measured from inside a sealed plan.
-        //
-        // Asked of `factory-browser` rather than rebuilt here: the path is a
-        // hash of the plan id, and two copies of a hash drift apart.
-        factory_browser::profile_dir(plan),
-    ]
+    std::env::temp_dir().join(format!("kingdom-tmux-{uid}"))
 }
 
 /// The shell the holder runs to build its root, as one script.
@@ -504,8 +510,8 @@ pub fn holder_script(plan: &MountPlan) -> String {
             bind.target().to_string_lossy()
         ));
         // A scratch directory Kingdom owns may legitimately not exist yet --
-        // the browser profile is made when a browser first launches, long
-        // after this script has run. Created here so the bind has something to
+        // the tmux socket's is made when a window is first opened, long after
+        // this script has run. Created here so the bind has something to
         // work with, because `mount --rbind` of a missing source is fatal
         // under `set -e`.
         if bind.ensure_source {
@@ -1076,47 +1082,74 @@ mod tests {
         );
     }
 
-    /// The browser profile crosses the boundary too.
-    ///
-    /// The same shape of problem as the tmux socket, and missed when the sealed
-    /// path was built. `cpu_shim` writes `chrome-confined.sh` into the profile
-    /// from the host and the `nsenter` wrapper executes it inside; with a
-    /// private `/tmp` those are two different filesystems and every `browser_*`
-    /// tool dies with `nsenter: failed to execute ...: No such file or
-    /// directory`. Measured from inside a sealed plan.
+    /// The folder Chrome is in is let in where the plan cannot change it, but
+    /// never when that would show the plan more than a browser.
     #[test]
-    fn the_browser_profile_is_shared_with_the_host() {
-        let plan = MountPlan::built_in("plan-5a", Path::new("/tmp/work"), None);
-        let expected = factory_browser::profile_dir("plan-5a");
+    fn the_browsers_folder_is_let_in_and_locked() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let home = root.join("him");
+        let workspace = home.join("dev/work");
+        for dir in ["him/dev/work", "him/chrome", "opt"] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        for program in [
+            "him/chrome/chrome",
+            "him/chrome-here",
+            "him/dev/work/chrome",
+        ] {
+            std::fs::write(root.join(program), "").unwrap();
+        }
+        std::os::unix::fs::symlink(home.join("chrome/chrome"), root.join("opt/link")).unwrap();
+        let added = |program: PathBuf| {
+            let plan = MountPlan::built_in("plan-browser", &workspace, None);
+            let before = plan.binds.len();
+            let plan = plan.with_browser(&program, &workspace, home.to_str().unwrap());
+            (plan.binds.len() > before).then(|| plan.binds[0].clone())
+        };
 
-        assert!(
-            plan.binds
-                .iter()
-                .any(|b| b.source == expected && b.writable),
-            "a browser profile the namespace cannot see is a browser that will \
-             not launch"
-        );
+        let folder = Some(Bind {
+            locked: true,
+            ..Bind::read_only(home.join("chrome"))
+        });
+        assert_eq!(added(home.join("chrome/chrome")), folder);
+        assert_eq!(added(root.join("opt/link")), folder, "a link is followed");
+
+        assert_eq!(added("/usr/bin/env".into()), None, "already there");
+        assert_eq!(added(workspace.join("chrome")), None, "already there");
+        assert_eq!(added(home.join("chrome-here")), None, "his home folder");
+        assert_eq!(added(std::env::temp_dir().join("chrome")), None, "/tmp");
+
+        // A home folder that is itself a link is still his home folder.
+        let linked = root.join("linked-home");
+        std::os::unix::fs::symlink(&home, &linked).unwrap();
+        let plan = MountPlan::built_in("plan-browser", Path::new("/work"), None);
+        let program = linked.join("chrome-here");
+        let after =
+            plan.clone()
+                .with_browser(&program, Path::new("/work"), linked.to_str().unwrap());
+        assert_eq!(after, plan);
     }
 
-    /// The profile is created before it is mounted.
+    /// A directory Kingdom owns is created before it is mounted.
     ///
-    /// It is made lazily when a browser first launches, which is *after* the
+    /// It is made when a tmux window is first opened, which is *after* the
     /// holder builds its root -- so without this the bind source is missing and
     /// `set -e` takes the whole holder down, which surfaces much later and much
     /// more confusingly as a namespace that will not open.
     #[test]
     fn a_scratch_directory_is_created_before_it_is_bound() {
         let plan = MountPlan::built_in("plan-5b", Path::new("/tmp/work"), None);
-        let profile = factory_browser::profile_dir("plan-5b");
+        let shared = tmux_socket_dir();
         let script = holder_script(&plan);
 
-        let quoted = format!("'{}'", profile.display());
+        let quoted = format!("'{}'", shared.display());
         let made = script
             .find(&format!("mkdir -p {quoted}\n"))
-            .expect("the profile directory must be created");
+            .expect("the directory must be created");
         let bound = script
             .find(&format!("mount --rbind {quoted}"))
-            .expect("the profile directory must be bound");
+            .expect("the directory must be bound");
         assert!(made < bound, "the source must exist before it is bound");
     }
 
@@ -1451,35 +1484,6 @@ mod live {
         assert!(
             processes < 20,
             "a sealed plan should see only its own processes, saw {processes}"
-        );
-
-        // Something written into the plan's browser profile *from the host,
-        // after the namespace is up* must be executable inside it. That is
-        // exactly the shape of a browser launch: `cpu_shim` writes
-        // `chrome-confined.sh` into the profile out here, and the `nsenter`
-        // wrapper runs it in there.
-        //
-        // The bind alone is not enough, which is what this pins. A bind holds
-        // an inode, so a host that *replaces* the profile directory -- as
-        // `BrowserSession::launch` did, with `remove_dir_all` before
-        // `create_dir_all` -- leaves this mount pointing at something nothing
-        // can reach, and every `browser_*` tool in a sealed plan dies with
-        // `nsenter: failed to execute ...: No such file or directory`. Reported
-        // from a real sealed plan; nothing else in this suite saw it.
-        use std::os::unix::fs::PermissionsExt as _;
-        let profile = factory_browser::profile_dir(plan.as_str());
-        // Through the real function, not a copy of it: this is a launch, and a
-        // launch clears the profile before `cpu_shim` writes into it. A version
-        // that skipped this step would pass against the broken code too.
-        factory_browser::clear_profile(&profile);
-        let shim = profile.join("chrome-confined.sh");
-        std::fs::write(&shim, "#!/bin/sh\necho shim-ran\n").expect("the host writes the shim");
-        std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
-        assert_eq!(
-            run(&shim.display().to_string()),
-            "shim-ran",
-            "the profile is bound in, but the host cut the mount out from under \
-             it -- a sealed plan's browser cannot launch"
         );
 
         crate::namespaces::shutdown(&plan);
