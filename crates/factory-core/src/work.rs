@@ -507,8 +507,12 @@ impl Cost {
 /// List price in dollars per million (input, output) tokens for a model,
 /// matched on its family. `None` for a model with no known price -- the
 /// offline mock among them -- so an unknown model shows no cost rather
-/// than a made-up one.
+/// than a made-up one. A model on the user's own server has no list price,
+/// whatever its name resembles.
 pub fn price_per_million(model: &str) -> Option<(f64, f64)> {
+    if crate::model_server::is_custom(model) {
+        return None;
+    }
     let m = model.to_ascii_lowercase();
     // Opus dropped from $15/$75 to $5/$25 at 4.5; only the older ones keep
     // the legacy price, so a newer Opus is not billed at three times its cost.
@@ -545,6 +549,13 @@ pub fn price_per_million(model: &str) -> Option<(f64, f64)> {
 #[cfg(test)]
 mod cost_tests {
     use super::*;
+
+    #[test]
+    fn a_model_on_the_users_own_server_has_no_price() {
+        assert!(price_per_million("copilot/gpt-5-mini").is_some());
+        assert_eq!(price_per_million("custom/ollama/ministral-3:3b"), None);
+        assert_eq!(Cost::of("custom/ollama/gemini-local", 1000, 10).usd, None);
+    }
 
     /// WO-51: 86 requests re-sending ~63k tokens of context each were priced
     /// at the legacy Opus rate ($15/M, no cache discount) and showed $81.97.

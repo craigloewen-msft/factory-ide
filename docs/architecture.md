@@ -41,6 +41,8 @@ crates/
                     restarts, but two live plans are NEVER the same colour
     services.rs     The services/mounts manifest, its validation, the scopes,
                     and rendering a block back out. Pure and wasm-safe
+    model_server.rs The user's own model servers, as models.toml lists them.
+                    Pure
     work.rs         The factory's unit of work: WorkItem ("WO-n"), its
                     state, trail, report, checks, verdicts and cost. Pure
     pipeline.rs     A line: its stages, checks, gates and risk
@@ -186,7 +188,10 @@ crates/
                     mod.rs (Model/Provider traits, Brief, Reply/Answer),
                     system_prompt.rs (everything the model is told, ported from
                     Phoenix IDE, with permissions LAST), mock.rs (offline),
-                    copilot.rs, catalogue.rs, credential.rs
+                    chat.rs (the chat completions format, shared by every
+                    provider that speaks it), copilot.rs, custom.rs (servers in
+                    the user's models.toml, such as Ollama; see models.md),
+                    catalogue.rs, credential.rs
     skills.rs       Finding a project's skills on disk       (ssr)
     tools/          What the agent can do with its own hands (ssr)
                     mod.rs (Tool trait, Sandbox = the workspace boundary, the

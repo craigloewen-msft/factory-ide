@@ -207,6 +207,11 @@ pub struct ModelCatalogue {
     pub options: Vec<ModelOption>,
     /// What a user who has never chosen gets.
     pub default_id: String,
+    /// Whether the environment pins the offline model, as it does for a
+    /// rehearsal. Told apart from a default that is offline only because no
+    /// credential works, where a model the user chose is still his choice.
+    #[serde(default)]
+    pub pinned_offline: bool,
     pub credential: CredentialState,
     /// Plain-language detail: where the catalogue came from, or why it is thin.
     pub detail: String,

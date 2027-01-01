@@ -3035,6 +3035,7 @@ async fn triage_and_lines_inherit_the_same_saved_model_until_overridden() {
             option("haiku", false),
         ],
         default_id: "opus".into(),
+        pinned_offline: false,
         credential: CredentialState::Ready,
         detail: String::new(),
     };

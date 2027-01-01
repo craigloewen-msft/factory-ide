@@ -439,7 +439,7 @@ pub struct ContextUsage {
     /// Bytes the last request actually weighed on the wire.
     ///
     /// Ours rather than the provider's, and the one number here that is not a
-    /// report but a measurement: `copilot.rs` sizes the body before it sends it
+    /// report but a measurement: `chat.rs` sizes the body before it sends it
     /// so a 413 can name its own size, and this is that figure kept rather than
     /// discarded.
     ///

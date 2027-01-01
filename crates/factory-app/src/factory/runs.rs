@@ -486,7 +486,7 @@ fn was_cut_off(plan: &Plan, item: &WorkItem, model: &str) -> bool {
 ///   this model's own reading and reasoning, and dropping it would have every
 ///   build that review sends back re-read the files the last one read. Results
 ///   from settled stages already go on the wire short (`SETTLED_REPLAYED` in
-///   `llm/copilot.rs`), so keeping them is cheap.
+///   `llm/chat.rs`), so keeping them is cheap.
 /// - **An earlier attempt by another model that reported**: its prompt and its
 ///   report, without the narration and thinking that came with them. Another
 ///   model's words replayed to this one as its own is what tripped the
@@ -922,6 +922,7 @@ mod tests {
         let catalogue = ModelCatalogue {
             options: vec![option(astra, false), option(opus, true)],
             default_id: opus.into(),
+            pinned_offline: false,
             credential: CredentialState::Ready,
             detail: String::new(),
         };

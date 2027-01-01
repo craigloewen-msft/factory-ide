@@ -6,8 +6,10 @@
 //! for the plumbing would only obscure where the HTTP call lives.
 
 pub mod catalogue;
+pub(crate) mod chat;
 pub mod copilot;
 pub mod credential;
+pub(crate) mod custom;
 pub mod mock;
 pub mod system_prompt;
 
@@ -59,7 +61,7 @@ pub struct Brief {
     /// and never attributed to the user or the agent. Kingdom's plumbing must
     /// not be replayed to a model as something a participant said -- the doc on
     /// [`factory_core::Turn`] is where that rule is argued, and the images in
-    /// `copilot::shown` are the other place it is kept this same way.
+    /// `chat::shown` are the other place it is kept this same way.
     pub aside: Option<String>,
     /// What the model may do with its own hands this turn.
     ///
@@ -408,7 +410,7 @@ impl ModelError {
 /// available is that ~5.3 MB was refused; the limit itself is not published and
 /// differs per gateway. So this is set well clear of the one figure known to
 /// fail, while leaving room for the two recent screenshots a provider is
-/// expected to carry (`copilot::RECENT_REPLIES`) -- a budget too mean to hold
+/// expected to carry (`chat::RECENT_REPLIES`) -- a budget too mean to hold
 /// those would shed them on every request and quietly undo the fix it exists to
 /// support.
 ///
@@ -551,7 +553,7 @@ pub struct ProviderCatalogue {
 
 /// Every backend Kingdom knows how to draft with.
 ///
-/// A plain list rather than a registry with registration macros: two providers
+/// A plain list rather than a registry with registration macros: three providers
 /// do not need a plugin system, and a literal is the version of this a reader
 /// can take in at a glance. Order decides the picker's order within equal
 /// recommendation, so the mock sits last.
@@ -564,6 +566,7 @@ pub fn providers() -> Vec<Box<dyn Provider>> {
     }
     vec![
         Box::new(copilot::CopilotProvider),
+        Box::new(custom::CustomProvider),
         Box::new(mock::MockProvider),
     ]
 }

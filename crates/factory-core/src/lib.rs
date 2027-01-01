@@ -26,6 +26,7 @@ pub mod line_change;
 pub mod metrics;
 pub mod mockdata;
 pub mod model;
+pub mod model_server;
 pub mod naming;
 pub mod permissions;
 pub mod pipeline;

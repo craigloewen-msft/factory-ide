@@ -7,6 +7,7 @@
 //! together, and deciding what the user lands on before he has chosen.
 
 use super::providers;
+use factory_core::model_server::is_custom;
 use factory_core::{CredentialState, ModelCatalogue, ModelChoice, ModelEffort, Stage};
 
 /// The last-resort default. Only reached if every provider offers nothing,
@@ -39,8 +40,10 @@ pub async fn catalogue() -> ModelCatalogue {
         }
     }
 
+    let preferred = super::preferred_model_id();
     ModelCatalogue {
-        default_id: default_id(&options, super::preferred_model_id().as_deref()),
+        default_id: default_id(&options, preferred.as_deref()),
+        pinned_offline: preferred.as_deref() == Some(FALLBACK_ID),
         options,
         credential,
         detail: details.join(" "),
@@ -64,6 +67,10 @@ pub async fn catalogue() -> ModelCatalogue {
 /// (see `tools::child_environment`). A plan reviewing this repository was shown
 /// a red suite it had not caused. Injecting it keeps the decision pure and lets
 /// the override be tested rather than only suffered.
+///
+/// A model on the user's own server is never the answer unless he named it.
+/// What he runs there may be far too small for the work, and the automatic
+/// choices below go by names that say nothing about it.
 pub(crate) fn default_id(options: &[factory_core::ModelOption], preferred: Option<&str>) -> String {
     if let Some(wanted) = preferred {
         if options.iter().any(|o| o.id == wanted) {
@@ -71,10 +78,10 @@ pub(crate) fn default_id(options: &[factory_core::ModelOption], preferred: Optio
         }
     }
 
-    options
-        .iter()
+    let automatic = || options.iter().filter(|o| !is_custom(&o.id));
+    automatic()
         .find(|o| o.recommended)
-        .or_else(|| options.first())
+        .or_else(|| automatic().next())
         .map(|o| o.id.clone())
         .unwrap_or_else(|| FALLBACK_ID.to_string())
 }
@@ -113,17 +120,12 @@ pub fn browser_tester_id(
     // another vendor's "flash" nor a larger MAI model is taken for it.
     let mai_flash = options.iter().find(|o| {
         let id = o.id.to_ascii_lowercase();
-        o.can_act && id.contains("mai") && id.contains("flash")
+        o.can_act && !is_custom(&id) && id.contains("mai") && id.contains("flash")
     });
     if let Some(o) = mai_flash {
         return Some(o.id.clone());
     }
-    CHEAP_FOR_BROWSING.iter().find_map(|needle| {
-        options
-            .iter()
-            .find(|o| o.can_act && o.id.to_ascii_lowercase().contains(needle))
-            .map(|o| o.id.clone())
-    })
+    first_of(options, CHEAP_FOR_BROWSING)
 }
 
 /// The strongest models, best first, for every stage that designs, writes
@@ -131,11 +133,12 @@ pub fn browser_tester_id(
 const TOP_TIER: &[&str] = &["opus", "gpt-5", "sonnet"];
 
 /// The first model on offer that can take tools, matching `tiers` in order.
+/// Never one of the user's own servers': see [`default_id`].
 fn first_of(options: &[factory_core::ModelOption], tiers: &[&str]) -> Option<String> {
     tiers.iter().find_map(|needle| {
         options
             .iter()
-            .find(|o| o.can_act && o.id.to_ascii_lowercase().contains(needle))
+            .find(|o| o.can_act && !is_custom(&o.id) && o.id.to_ascii_lowercase().contains(needle))
             .map(|o| o.id.clone())
     })
 }
@@ -147,12 +150,12 @@ fn available<'a>(catalogue: &ModelCatalogue, id: Option<&'a str>) -> Option<&'a 
 }
 
 /// A new run starts on the user's default, not a later stage's override.
-/// An offline catalogue (including a pinned mock) stays offline.
+/// A catalogue pinned offline stays offline.
 pub(crate) fn run_choice(
     catalogue: &ModelCatalogue,
     prefs: &crate::profile::Settings,
 ) -> ModelChoice {
-    if catalogue.default_id == FALLBACK_ID {
+    if catalogue.pinned_offline {
         return ModelChoice::new(FALLBACK_ID, None);
     }
     let model = available(catalogue, prefs.model.as_deref())
@@ -161,7 +164,7 @@ pub(crate) fn run_choice(
             catalogue
                 .options
                 .iter()
-                .find(|o| o.can_act)
+                .find(|o| o.can_act && !is_custom(&o.id))
                 .map(|o| o.id.as_str())
         })
         .unwrap_or(FALLBACK_ID);
@@ -425,6 +428,7 @@ pub(crate) mod tests {
                 option("mock", false),
             ],
             default_id: "opus".into(),
+            pinned_offline: false,
             credential: CredentialState::Ready,
             detail: String::new(),
         };
@@ -471,9 +475,46 @@ pub(crate) mod tests {
             "haiku"
         );
         catalogue.default_id = "mock".into();
+        catalogue.pinned_offline = true;
         stage.model = Some("opus".into());
         assert_eq!(
             stage_choice(&catalogue, &settings, &stage, None).model,
+            "mock"
+        );
+    }
+
+    /// `ministral` contains "mini", which is how Triage finds a cheap model.
+    #[test]
+    fn a_model_on_the_users_own_server_is_used_only_when_he_chose_it() {
+        use factory_core::StageKind;
+        let own = "custom/ollama/ministral-flash-gpt-5";
+        let mut catalogue = ModelCatalogue {
+            options: vec![option(own, true), option("mock", false)],
+            default_id: "mock".into(),
+            pinned_offline: false,
+            credential: CredentialState::Missing,
+            detail: String::new(),
+        };
+        assert_eq!(default_id(&catalogue.options, None), "mock");
+        assert_eq!(default_id(&catalogue.options, Some(own)), own);
+        assert_eq!(browser_tester_id(&catalogue.options, None, "x"), None);
+        for kind in crate::factory_api::MODEL_STAGE_KINDS {
+            assert_eq!(stage_model_id(&catalogue.options, kind, "x", None), None);
+        }
+
+        // Nothing saved: the offline model, as before.
+        let mut settings = crate::profile::Settings::default();
+        assert_eq!(run_choice(&catalogue, &settings).model, "mock");
+        // Saved, and there is no Copilot login: still his choice.
+        settings.model = Some(own.into());
+        assert_eq!(run_choice(&catalogue, &settings).model, own);
+        let build = Stage::of(StageKind::Build);
+        assert_eq!(stage_choice(&catalogue, &settings, &build, None).model, own);
+        // A rehearsal is pinned, and nothing he saved gets past that.
+        catalogue.pinned_offline = true;
+        assert_eq!(run_choice(&catalogue, &settings).model, "mock");
+        assert_eq!(
+            stage_choice(&catalogue, &settings, &build, None).model,
             "mock"
         );
     }

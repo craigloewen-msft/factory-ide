@@ -190,7 +190,7 @@ reach for when a turn fails for no visible reason. `bytes: 0` reads as
 
 ## What a round costs
 
-A round is the unit of cost. `copilot::armed` has set `parallel_tool_calls` all
+A round is the unit of cost. `chat::request_body` has set `parallel_tool_calls` all
 along, and nothing had ever asked a model to use it: across four plans, 702
 rounds produced 840 tool calls — 1.20 per round, 84% carrying exactly one, and
 not a single round carrying three. `BATCHING` is the sentence that asks. Its

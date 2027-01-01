@@ -9,7 +9,7 @@
 //! The plan already travels to the browser over [`crate::watch`], so inlining
 //! the bytes would be fewer moving parts. It would also be wrong three times
 //! over: `store.rs` strips images before writing, so the picture would vanish
-//! on reload; `llm/copilot.rs` sends every image on a settled call to a model
+//! on reload; `llm/chat.rs` sends every image on a settled call to a model
 //! that can see, so every capture would start costing context whether or not
 //! the model asked to look; and the wire carries *whole plans* on every change,
 //! so one screenshot would be re-sent for the life of the conversation.

@@ -1,0 +1,3093 @@
+//! The chat completions format, shared by every provider that speaks it.
+//!
+//! OpenAI's chat API is what Copilot's gateway, Ollama, vLLM and most other
+//! servers answer. What is here is the format alone: building a request out of a
+//! [`Brief`], sending it, and reading the reply. Which server it goes to, how it
+//! is signed in to and what it offers are the provider's.
+//!
+//! Replies are asked for as a stream, because Copilot cuts a Claude reply that is
+//! not streamed off at 16,000 tokens. The stream is read to its end and put back
+//! together by [`chat_from_stream`]; nothing is shown before then.
+
+use super::{Act, Acts, Answer, Brief, Budget, Draft, ModelError, Reply, ToolSpec, CUT_OFF};
+use factory_core::{ModelEffort, Speaker, Turn};
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+
+/// The output budget for a model whose catalogue entry declares none.
+///
+/// Generous on purpose. The number this replaced was 4096, which a reasoning
+/// model at high effort can spend entirely on thinking -- returning empty
+/// content that surfaced as "Copilot returned an empty reply" and failed the
+/// plan outright. The failure mode of too small is a dead plan; of too large,
+/// nothing at all, since this caps a reply rather than reserving anything.
+const FALLBACK_OUTPUT_TOKENS: usize = 32_768;
+
+/// The innermost reason. Reqwest's own message repeats the address and stops
+/// before saying what was wrong.
+pub(super) fn root_cause(error: &dyn std::error::Error) -> String {
+    let mut cause = error;
+    while let Some(next) = cause.source() {
+        cause = next;
+    }
+    cause.to_string()
+}
+
+/// Sends one request and reads the reply.
+///
+/// `http` is the request already addressed and signed in, `server` is what to
+/// call the far end in an error, and `read` turns its body into the
+/// chat-completions shape [`answer_from`] reads.
+pub(super) async fn send(
+    server: &str,
+    id: &str,
+    http: reqwest::RequestBuilder,
+    request: &Value,
+    read: fn(&str) -> Result<Value, ModelError>,
+) -> Result<Answer, ModelError> {
+    // Measured before it goes, so a 413 can say how big "too big" was. The
+    // gateway's own message never does, and "Request Entity Too Large" with
+    // no number attached is what made this failure feel unknowable.
+    let sent = serde_json::to_vec(request).map_or(0, |body| body.len());
+
+    let response = http.json(request).send().await.map_err(|e| {
+        ModelError::Transport(format!("{server} did not answer: {}", root_cause(&e)))
+    })?;
+
+    let status = response.status();
+    let body = response
+        .text()
+        .await
+        .map_err(|e| ModelError::Transport(e.to_string()))?;
+
+    if !status.is_success() {
+        let detail = format!(
+            "{server} returned {}: {}",
+            status.as_u16(),
+            provider_message(&body).unwrap_or_else(|| truncate(&body, 300))
+        );
+
+        // A gateway having a bad minute is not the model refusing the work,
+        // and the difference decides whether the turn is retried. 5xx (and
+        // 429, which is the gateway asking us to come back) are worth asking
+        // again; a 400 or a 401 would fail identically however many times we
+        // tried, and retrying one only spends the user's afternoon.
+        if status.is_server_error() || status.as_u16() == 429 {
+            return Err(ModelError::Transport(detail));
+        }
+
+        // 413 is neither of those. The gateway did not consider the request
+        // and decline it -- it declined to *read* it, because it was too
+        // big. Retrying unchanged is futile, but the request is ours to
+        // shrink, so this gets a variant the turn loop can act on. Reported
+        // as a `Refused`, it killed a real plan three times in ninety
+        // seconds with nothing the user could do about it.
+        if status.as_u16() == 413 {
+            return Err(ModelError::TooLarge(format!(
+                "{detail} (the request body was {} bytes)",
+                sent
+            )));
+        }
+
+        // Surface the provider's own words. An opaque "request failed" here
+        // is the fastest way to waste the user's afternoon.
+        return Err(ModelError::Refused(detail));
+    }
+
+    read(&body)
+        .and_then(|parsed| answer_from(&parsed))
+        .map(|answer| answer.weighing(sent))
+        .inspect_err(|e| {
+            // The one place the raw reply is still in hand.
+            //
+            // This module logged nothing at all, and an empty reply cost a full
+            // investigation that ended in "unknowable": `answer_from` parses the
+            // body, returns an error naming a symptom, and the bytes that caused
+            // it are dropped on the way out. The next one should cost a log line.
+            //
+            // Bounded, and on stderr beside the server's other diagnostics --
+            // this crate has no `tracing`, and adding one for a single line is
+            // not the trade. It carries conversation content, so it is bounded
+            // hard and written only on the error path: a reply that parsed
+            // needs no forensics.
+            eprintln!(
+                "  A reply from {} could not be read ({e}). The body began: {}",
+                id,
+                truncate(&body, 600)
+            );
+        })
+}
+
+/// Builds the chat completions payload.
+///
+/// `reasoning_effort` is present only when the user explicitly chose a level.
+/// Omitting it asks for the model's native default; sending `"none"` asks for a
+/// specific level that only some models accept. Conflating the two either
+/// silently changes how hard the model thinks or earns an opaque 400, so the
+/// distinction is carried all the way down to the wire.
+pub(super) fn request_body(
+    model: &str,
+    effort: Option<ModelEffort>,
+    messages: Vec<Value>,
+    tools: &[ToolSpec],
+    max_output_tokens: Option<usize>,
+) -> Value {
+    let mut body = json!({
+        "model": model,
+        "messages": messages,
+        "max_tokens": max_output_tokens.unwrap_or(FALLBACK_OUTPUT_TOKENS),
+        // Not for show: a Claude reply that is not streamed stops at 16,000
+        // tokens, whatever `max_tokens` says. The catalogue calls that limit
+        // `max_non_streaming_output_tokens`.
+        "stream": true,
+        // A stream reports no usage unless asked.
+        "stream_options": { "include_usage": true },
+    });
+    if let Some(effort) = effort {
+        body["reasoning_effort"] = json!(effort.wire_name());
+    }
+    // Absent rather than empty when there are none. Some gateways reject
+    // `"tools": []` outright, and "this turn has no tools" and "this model has
+    // no tools" are the same request as far as the wire is concerned.
+    if !tools.is_empty() {
+        body["tools"] = json!(tools
+            .iter()
+            .map(|t| json!({
+                "type": "function",
+                "function": {
+                    "name": t.name,
+                    "description": t.description,
+                    "parameters": t.schema,
+                }
+            }))
+            .collect::<Vec<_>>());
+
+        // The model chooses whether to call anything. Sent explicitly rather
+        // than left to the gateway's default so the wire shape is the same
+        // whichever backend answers.
+        body["tool_choice"] = json!("auto");
+
+        // Lets one reply ask for several tools at once. Kingdom runs them
+        // serially either way, so this buys no parallelism -- what it saves is
+        // (N-1) round trips whenever the model recognises a batch as
+        // independent ("read these four files"). That matters more here than it
+        // might elsewhere: every round resends the entire transcript, so a
+        // round avoided is the whole conversation not re-sent.
+        //
+        // Both halves are already handled downstream: `Acts::calls` is a list,
+        // and `messages` regroups a batch back into the single assistant
+        // message it arrived as -- see `ToolCall::batch`.
+        body["parallel_tool_calls"] = json!(true);
+    }
+    body
+}
+
+/// Rebuilds the conversation as a chat completions message list.
+///
+/// A tool call becomes *two* messages: the assistant turn that requested it and
+/// a `tool` message carrying its result. Both are required -- a result with no
+/// preceding call is rejected by the gateway, and a call with no result leaves
+/// the model believing it is still waiting.
+///
+/// **Calls from one reply are replayed as one reply.** A model that asked for
+/// three files in a single message made one decision, and emitting three
+/// separate assistant turns would replay it as three -- teaching the model that
+/// it deliberated between reads it actually made together. Consecutive calls
+/// sharing a [`factory_core::ToolCall::batch`] are grouped back into the one
+/// assistant message they arrived as, followed by their results in order.
+///
+/// **The model's own thinking rides along.** Its reasoning and whatever it said
+/// while asking are put back on the assistant message, so a reasoning model
+/// sees why it did what it did rather than a bare list of results. Dropping
+/// this is what made long investigations wander and repeat themselves.
+///
+/// A call that produced a *picture* adds one more, and it is a lie told
+/// carefully. See [`shown`].
+///
+/// **What this does not carry.** A request is bounded by [`Budget`], and what
+/// gets shed to meet it is decided by [`shedding`] before a byte is emitted. The
+/// short version: a picture is replayed only while it is new, and old signed
+/// thinking goes before old prose does. Every drop is marked.
+pub(super) fn messages(brief: &Brief, can_see: bool) -> Vec<Value> {
+    let blocks = blocks(&brief.turns);
+    let shed = shedding(&blocks, can_see, brief.budget);
+
+    let mut out = vec![json!({
+        "role": "system",
+        "content": system_prompt(brief),
+    })];
+
+    // Which reply we are on, counted over acting blocks only -- `shed` speaks in
+    // those terms because "two replies ago" is what an image's usefulness
+    // actually decays with, and messages from the user do not deliberate.
+    let mut reply = 0;
+
+    for block in &blocks {
+        match block {
+            Block::Said(u) => out.push(json!({
+                "role": match u.speaker {
+                    Speaker::User => "user",
+                    Speaker::Assistant => "assistant",
+                },
+                "content": u.body,
+            })),
+            Block::Acted(batch) => {
+                let first = batch[0];
+
+                let mut assistant = json!({
+                    "role": "assistant",
+                    // The narration the model wrote while asking, where it
+                    // wrote any. Null rather than an empty string when it did
+                    // not: an empty content beside tool calls is the shape the
+                    // gateway expects, while "" reads as it having said nothing
+                    // on purpose.
+                    "content": match first.narration.as_deref() {
+                        Some(said) => json!(said),
+                        None => Value::Null,
+                    },
+                    "tool_calls": batch.iter().map(|tool_call| json!({
+                        "id": tool_call.id,
+                        "type": "function",
+                        "function": {
+                            "name": tool_call.tool,
+                            "arguments": match &tool_call.input {
+                                // Arguments we could not read, wrapped because
+                                // a provider may insist on an object here.
+                                Value::String(raw) => json!({ "unreadable": raw }).to_string(),
+                                input => input.to_string(),
+                            },
+                        }
+                    })).collect::<Vec<_>>(),
+                });
+
+                // The reasoning is written back under the keys it was read
+                // from, and the opaque half verbatim. Merged rather than
+                // replacing the message, so a signed blob that arrived as
+                // several fields goes back as several fields -- each under its
+                // own name, because the name is part of what must survive.
+                if let Some(reasoning) = &first.reasoning {
+                    if let Some(text) = &reasoning.text {
+                        assistant["reasoning_content"] = json!(text);
+                    }
+                    // The signed half is the one thing here that a gateway
+                    // silently discards when it arrives wrong, so it is shed
+                    // only from replies old enough that nothing is still
+                    // reasoning from them -- see `shedding`.
+                    if reply >= shed.opaque_from_reply {
+                        for (key, value) in &reasoning.opaque {
+                            assistant[key.as_str()] = value.clone();
+                        }
+                    }
+                }
+
+                out.push(assistant);
+
+                // Results follow the whole batch, in the order the calls were
+                // made. The gateway matches them by id, but a reader of this
+                // request should see them in the order they happened.
+                //
+                // Every result comes before any picture. A picture rides as a
+                // `user` message (see `shown`), and Anthropic -- which Copilot
+                // passes Claude models through to -- requires *all* of a
+                // reply's tool results immediately after it. A picture between
+                // two results is a 400 naming the later call, and since the
+                // request is rebuilt from the transcript, it is the same 400
+                // on every retry. So pictures wait until the batch is answered.
+                let mut pictures = Vec::new();
+                for tool_call in batch {
+                    // Belt as well as braces: `ToolSpec::for_model` already keeps
+                    // `read_image` away from a model with no vision, so a tool call
+                    // with pictures should be unreachable here. Checking anyway
+                    // costs a branch and avoids failing a whole turn if that filter
+                    // is ever bypassed.
+                    let picture = can_see
+                        .then(|| shown(tool_call))
+                        .flatten()
+                        .filter(|_| reply >= shed.images_from_reply);
+
+                    // A picture that *was* here and is not any more is said so,
+                    // for the reason `replayed` gives: a model that believes it
+                    // can still see something will describe it from memory and
+                    // be confidently wrong. One told the attachment is gone can
+                    // simply take another screenshot.
+                    let dropped = picture.is_none() && can_see && !tool_call.shown().is_empty();
+
+                    out.push(json!({
+                        "role": "tool",
+                        "tool_call_id": tool_call.id,
+                        // A call still in flight cannot happen here -- the loop
+                        // settles every tool call before asking again -- but saying
+                        // so beats sending an empty result, which the model would
+                        // read as a command that printed nothing.
+                        "content": if tool_call.in_flight() {
+                            "(still running)".to_string()
+                        } else {
+                            let mut content = replayed(tool_call.report(), shed.cap_for(reply));
+                            if dropped {
+                                content.push_str(WITHOUT_ITS_PICTURE);
+                            }
+                            content
+                        },
+                    }));
+
+                    pictures.extend(picture);
+                }
+                out.extend(pictures);
+
+                reply += 1;
+            }
+        }
+    }
+
+    // Last, because it is about the turn being asked for rather than about
+    // anything in the history above it.
+    //
+    // `system` rather than `user`: the user did not say this, and a synthetic
+    // user message is the hazard `Turn`'s doc argues against -- the model would
+    // answer it as though he had. `shown` reaches for `user` only because
+    // chat-completions has no image part on any other role; there is no such
+    // constraint on plain text, so the honest role is available and taken.
+    if let Some(aside) = &brief.aside {
+        out.push(json!({ "role": "system", "content": aside }));
+    }
+
+    out
+}
+
+/// What is appended to a result whose picture is no longer attached.
+const WITHOUT_ITS_PICTURE: &str = "\n\n[... the image this call returned is not attached to this \
+     request. It was sent when it was new; it is dropped from later requests because a \
+     conversation cannot carry every picture it has ever looked at. Take it again if you need to \
+     look at it now. ...]";
+
+/// One assistant decision, with the calls it asked for.
+///
+/// The grouping [`messages`] used to do inline, lifted out because the shedding
+/// below has to see the whole conversation before it can emit any of it: "is
+/// this picture recent?" cannot be answered while walking forwards past it.
+enum Block<'a> {
+    Said(&'a factory_core::Message),
+    /// Calls that arrived in one reply, never empty.
+    Acted(Vec<&'a factory_core::ToolCall>),
+}
+
+/// The turns grouped into the replies they arrived as.
+///
+/// A call with no batch stands alone, which is what a record written before
+/// batches existed gets.
+fn blocks(turns: &[Turn]) -> Vec<Block<'_>> {
+    let mut out = Vec::new();
+    let mut turns = turns.iter().peekable();
+
+    while let Some(turn) = turns.next() {
+        match turn {
+            Turn::Message(u) => out.push(Block::Said(u)),
+            Turn::Tool(first) => {
+                let mut batch = vec![first];
+                while let Some(Turn::Tool(next)) = turns.peek() {
+                    if !next.same_reply_as(first) {
+                        break;
+                    }
+                    batch.push(next);
+                    turns.next();
+                }
+                out.push(Block::Acted(batch));
+            }
+        }
+    }
+
+    out
+}
+
+/// What one request will leave behind to fit its [`Budget`].
+struct Shedding {
+    /// The first reply whose pictures are attached. Later replies keep theirs.
+    images_from_reply: usize,
+    /// The first reply whose signed thinking is echoed back.
+    opaque_from_reply: usize,
+    /// The most of any one tool result that is replayed.
+    result_cap: usize,
+    /// Replies before this one answered an earlier request -- a finished
+    /// stage -- and replay at most [`SETTLED_REPLAYED`] of each result.
+    settled_before_reply: usize,
+}
+
+impl Shedding {
+    /// The cap on one result of reply number `reply`.
+    fn cap_for(&self, reply: usize) -> usize {
+        if reply < self.settled_before_reply {
+            self.result_cap.min(SETTLED_REPLAYED)
+        } else {
+            self.result_cap
+        }
+    }
+}
+
+/// How much of one result is replayed once the request it served is settled.
+///
+/// A factory run puts every stage of a work order -- spec, build, review,
+/// review, rework -- into one conversation, so each stage re-sent every earlier
+/// stage's file reads and build logs on every one of its own rounds. WO-51 made
+/// 86 requests averaging 63k tokens for a small change, most of it output the
+/// model had already acted on in a stage that was over. What it concluded is in
+/// its narration and its report; the raw output is still on disk, and the
+/// marker `replayed` adds tells it to look again if it needs to.
+const SETTLED_REPLAYED: usize = 1024;
+
+/// The reply number at which the latest request from the user begins: every
+/// reply before it served a request that has since been answered. Being told to
+/// carry on after a restart is not a new request.
+fn settled_before(blocks: &[Block<'_>]) -> usize {
+    let mut replies = 0;
+    let mut settled = 0;
+    for block in blocks {
+        match block {
+            Block::Said(u)
+                if u.speaker == Speaker::User && !crate::factory::runs::is_carry_on(&u.body) =>
+            {
+                settled = replies
+            }
+            Block::Said(_) => {}
+            Block::Acted(_) => replies += 1,
+        }
+    }
+    settled
+}
+
+/// How many replies back a picture is still worth sending.
+///
+/// **This is the fix, and it is unconditional.** A picture is looked at once, in
+/// the reply that asked for it, and from then on the model reasons from what it
+/// said about it -- `ToolArtifact`'s own doc calls `images` "what the model was
+/// shown, true for one turn". This module treated them as true forever: every
+/// image ever read rode every subsequent request, so a plan that took six
+/// screenshots sent 4 MB of base64 on every round until the gateway refused the
+/// body outright. Nothing else in the request grows like that.
+///
+/// Two rather than one because a model routinely takes a screenshot in one reply
+/// and reasons about it in the next, and cutting at one would blind it exactly
+/// as it turned to look.
+const RECENT_REPLIES: usize = 2;
+
+/// How many replies of signed thinking a gateway is assumed to still want.
+///
+/// Wider than [`RECENT_REPLIES`] because this is the dangerous one:
+/// `Reasoning::without_opaque` records that a gateway *silently discards*
+/// thinking whose signature did not come back, so dropping one that is still
+/// live costs the model its reasoning with no error to show for it. Old blobs
+/// are a different matter -- nothing is still thinking with them, and 633 KB of
+/// them was half the text of the request that died.
+///
+/// **A bound, not a response to pressure.** This used to be consulted only when
+/// a body exceeded [`Budget::FULL`], which meant a conversation comfortably
+/// under budget carried every signature it had ever produced, forever. An audit
+/// of four real plans found that was the single largest thing in a request:
+/// 638 KB of 1.15 MB on one, 651 KB of 1.45 MB on another, and in both cases
+/// **100%** of it older than this window -- dead by this constant's own
+/// definition, and re-sent on every one of 192 and 283 rounds. Cumulatively it
+/// was 46-53% of everything those turns put on the wire.
+///
+/// So it is applied unconditionally now, exactly as [`RECENT_REPLIES`] is, and
+/// for the same stated reason: a conversation that merely happens to fit today
+/// would otherwise keep every blob until the day it does not, and the user
+/// would meet that mid-investigation rather than never.
+const LIVE_REPLIES: usize = 8;
+
+/// What to leave out so the request fits, decided before anything is emitted.
+///
+/// Ordered by what it costs to lose. Pictures already answered go first and go
+/// unconditionally; then old signed thinking, which nothing in the UI has ever
+/// drawn; then the tails of old results, which `replayed` was already trimming
+/// and which say so when they do. The user's words and the system prompt are
+/// never shed -- a request that has dropped the question is not a smaller
+/// request, it is a different one.
+fn shedding(blocks: &[Block<'_>], can_see: bool, budget: Budget) -> Shedding {
+    // Tallied once, then asked repeatedly. Each candidate below differs only in
+    // *which* of these it counts, so re-walking the transcript per candidate
+    // would re-serialise every tool call's arguments a dozen times over -- 110ms
+    // on a real plan, against 3ms for the whole assembly.
+    let tally = tally(blocks, can_see);
+    let replies = tally.len();
+
+    // Neither pictures nor signatures beyond their window ever ride, whatever
+    // the budget says. A request that happens to fit today would otherwise keep
+    // every one of them until the day it does not, which is precisely the
+    // failure this exists to prevent -- and the user would meet it
+    // mid-investigation rather than early.
+    //
+    // The two bounds landed a task apart and for the same measured reason. The
+    // pictures came first, from a 413 that killed a plan three times; the
+    // signatures came from auditing the plans that did *not* die, where they
+    // were 39-56% of every request and essentially all of it stale.
+    let mut shed = Shedding {
+        images_from_reply: replies.saturating_sub(RECENT_REPLIES),
+        opaque_from_reply: replies.saturating_sub(LIVE_REPLIES),
+        result_cap: MOST_REPLAYED,
+        settled_before_reply: settled_before(blocks),
+    };
+
+    let fits = |shed: &Shedding| weight(&tally, shed) <= budget.bytes;
+
+    if fits(&shed) {
+        return shed;
+    }
+
+    // Over budget even so. Shed the rest in order, stopping as soon as it fits:
+    // each step is a real loss, so none of them is taken speculatively.
+
+    // The remaining pictures, oldest first.
+    for from in (0..=shed.images_from_reply).rev() {
+        shed.images_from_reply = from;
+        if fits(&shed) {
+            return shed;
+        }
+    }
+    // Nothing recent is worth keeping if the body is still too big without it.
+    shed.images_from_reply = replies;
+    if fits(&shed) {
+        return shed;
+    }
+
+    // Signed thinking needs no step of its own any more. It used to be shed
+    // here, oldest first, up to `replies - LIVE_REPLIES` and never past it --
+    // which is exactly the bound the initial `Shedding` above now applies
+    // unconditionally, so by this point there is nothing left for such a loop
+    // to take. What it must never do is reach further: a signature inside
+    // `LIVE_REPLIES` is thinking the model is still using, and dropping it is
+    // silent (see `Reasoning::without_opaque`). Better to trim results, which
+    // say when they have been trimmed.
+
+    // Results, halved until they fit or stop being worth reading. The floor is
+    // not zero: a result trimmed to nothing tells the model its command
+    // produced no output, which is a different and worse lie than a marked cut.
+    while shed.result_cap > 512 {
+        shed.result_cap /= 2;
+        if fits(&shed) {
+            return shed;
+        }
+    }
+
+    // Everything sheddable is shed and it still does not fit. The caller sends
+    // it anyway and reports honestly if the gateway refuses -- guessing further
+    // would mean dropping the conversation itself.
+    shed
+}
+
+/// What one reply weighs on the wire, split by what a [`Shedding`] can drop.
+struct Tally {
+    /// Everything that always goes: ids, arguments, narration, prose reasoning,
+    /// and any words said before this reply.
+    fixed: usize,
+    /// The signed thinking blobs.
+    opaque: usize,
+    /// The base64 of this reply's pictures, where the model can see at all.
+    images: usize,
+    /// Each result as `(raw, escaped)`, so a lowered `result_cap` can be applied
+    /// without re-reading the transcript. The cap is measured against the raw
+    /// text because that is what [`replayed`] cuts; the cost is the escaped size
+    /// of whatever survives.
+    results: Vec<(usize, usize)>,
+}
+
+/// How many bytes a string costs *inside the JSON body*.
+///
+/// The thing this exists to stop getting wrong. `weight` originally counted raw
+/// `str` lengths, and on a real transcript that under-counted the assembled body
+/// by 1.69x -- tool output is mostly newlines and quotes, and serde escapes
+/// every one of them. A budget compared against a figure 1.69x too small has no
+/// headroom at all: 3 MB of "estimate" is 5.1 MB on the wire, which is the size
+/// that was refused in the first place.
+///
+/// Counted rather than approximated with a fudge factor, because the ratio
+/// depends entirely on the content -- base64 escapes to nothing, a build log
+/// nearly doubles. It is one pass over bytes already being walked, and it runs
+/// once per assembly rather than once per shedding candidate.
+fn escaped_len(text: &str) -> usize {
+    text.len()
+        + text
+            .bytes()
+            .map(|byte| match byte {
+                // `\"` and `\\`, and the control bytes with two-character
+                // forms: `\n`, `\r`, `\t`, `\b`, `\f`.
+                b'"' | b'\\' | b'\n' | b'\r' | b'\t' | 0x08 | 0x0c => 1,
+                // Every other control byte goes as `\u00XX`.
+                0x00..=0x1f => 5,
+                _ => 0,
+            })
+            .sum::<usize>()
+}
+
+/// Every reply weighed once.
+///
+/// Words from the user are folded into the `fixed` of the reply that follows
+/// them -- they are never shed, so which bucket holds them does not matter, and
+/// this keeps the result indexable by reply number.
+fn tally(blocks: &[Block<'_>], can_see: bool) -> Vec<Tally> {
+    let mut out: Vec<Tally> = Vec::new();
+    let mut pending_said = 0;
+
+    for block in blocks {
+        match block {
+            Block::Said(u) => pending_said += escaped_len(&u.body),
+            Block::Acted(batch) => {
+                let mut fixed = std::mem::take(&mut pending_said);
+                let mut opaque = 0;
+                let mut images = 0;
+                let mut results = Vec::with_capacity(batch.len());
+
+                if let Some(reasoning) = &batch[0].reasoning {
+                    fixed += reasoning.text.as_deref().map_or(0, escaped_len);
+                    // The opaque half is written back as a JSON *value* rather
+                    // than into a string, so `to_string` is already its wire
+                    // form and must not be escaped a second time.
+                    opaque += reasoning
+                        .opaque
+                        .iter()
+                        .map(|(key, value)| key.len() + value.to_string().len())
+                        .sum::<usize>();
+                }
+                fixed += batch[0].narration.as_deref().map_or(0, escaped_len);
+
+                for tool_call in batch {
+                    // `arguments` carries the JSON as a *string*, so the
+                    // serialised form is escaped again on the way in.
+                    fixed += tool_call.id.len()
+                        + tool_call.tool.len()
+                        + escaped_len(&tool_call.input.to_string());
+                    let report = tool_call.report();
+                    results.push((report.len(), escaped_len(report)));
+                    if can_see {
+                        // Base64 needs no escaping: its alphabet contains none
+                        // of the characters above.
+                        images += tool_call
+                            .shown()
+                            .iter()
+                            .map(|image| image.data.len() + image.media_type.len())
+                            .sum::<usize>();
+                    }
+                }
+
+                out.push(Tally {
+                    fixed,
+                    opaque,
+                    images,
+                    results,
+                });
+            }
+        }
+    }
+
+    // Anything said after the last reply still counts against the budget.
+    if pending_said > 0 {
+        if let Some(last) = out.last_mut() {
+            last.fixed += pending_said;
+        } else {
+            out.push(Tally {
+                fixed: pending_said,
+                opaque: 0,
+                images: 0,
+                results: Vec::new(),
+            });
+        }
+    }
+
+    out
+}
+
+/// Roughly how many bytes of body a shedding leaves, for comparison with a
+/// [`Budget`].
+///
+/// An estimate, but an estimate in *wire bytes* -- see [`escaped_len`] for why
+/// that distinction is the whole point. What it leaves out is the per-message
+/// JSON scaffolding: the role keys, the braces, the tool-call envelopes. That is
+/// a few dozen bytes per message and does not grow with the content, which is
+/// part of why `Budget::FULL` sits well below any real limit.
+fn weight(tally: &[Tally], shed: &Shedding) -> usize {
+    tally
+        .iter()
+        .enumerate()
+        .map(|(reply, one)| {
+            one.fixed
+                + one
+                    .results
+                    .iter()
+                    .map(|(raw, escaped)| {
+                        let cap = shed.cap_for(reply);
+                        // Under the cap the whole result goes, at its escaped
+                        // size. Over it, `replayed` keeps `cap` bytes of the
+                        // text, which escape at about the same rate as the whole
+                        // -- exactness here would mean re-scanning the kept
+                        // slice for every candidate cap.
+                        if *raw <= cap {
+                            *escaped
+                        } else {
+                            escaped.saturating_mul(cap) / (*raw).max(1)
+                        }
+                    })
+                    .sum::<usize>()
+                + if reply >= shed.opaque_from_reply {
+                    one.opaque
+                } else {
+                    0
+                }
+                + if reply >= shed.images_from_reply {
+                    one.images
+                } else {
+                    0
+                }
+        })
+        .sum()
+}
+
+/// How much of one tool result is worth replaying.
+///
+/// The transcript on disk keeps every byte -- this bounds only what goes back
+/// on the wire, and it goes back on *every* round. A 90 KB file read costs its
+/// 90 KB once as an answer and then again on each of the rounds that follow, so
+/// an unbounded result is a bill that grows with the square of the
+/// conversation. `MOST_ROUNDS` is 500.
+///
+/// Head and tail rather than head alone because the two ends are where the
+/// information is: a command's first lines say what it did and its last say how
+/// it went, while the middle of a long build log is the part nobody reads.
+///
+/// This bounds *one* result. It is not a bound on the request, which is what
+/// [`Budget`] is for: three hundred results each comfortably under this cap
+/// still added up to a body a gateway refused. `shedding` may lower it further
+/// for a conversation that needs it.
+const MOST_REPLAYED: usize = 12 * 1024;
+
+/// Head and tail of one, with an honest marker of what was dropped.
+///
+/// The marker matters more than the saving. A silently truncated result would
+/// have the model draw conclusions from a file it believes it read in full;
+/// being told the middle is missing, and how much, it can go back for the part
+/// it needs with `offset` and `limit`.
+fn replayed(report: &str, cap: usize) -> String {
+    if report.len() <= cap {
+        return report.to_string();
+    }
+
+    // Two thirds from the front: the head of a result is usually the answer,
+    // and the tail is usually the verdict.
+    let head_budget = cap / 3 * 2;
+    let tail_budget = cap - head_budget;
+
+    // Cut on character boundaries -- `report` is a `str`, and slicing mid-UTF-8
+    // would panic on a file with any non-ASCII in it.
+    let head_end = floor_boundary(report, head_budget);
+    let tail_start = ceil_boundary(report, report.len() - tail_budget);
+
+    // A cap small enough that the two ends meet leaves nothing to drop, and
+    // `tail_start - head_end` would underflow. Sending the whole thing is the
+    // right answer: it is already shorter than the marker explaining the cut.
+    let Some(dropped) = tail_start.checked_sub(head_end) else {
+        return report.to_string();
+    };
+
+    format!(
+        "{}\n\n[... {dropped} bytes of this result were not replayed. The full text is in \
+         the conversation; read the file directly with `offset`/`limit`, or narrow with \
+         `search`, if you need the part that is missing. ...]\n\n{}",
+        &report[..head_end],
+        &report[tail_start..],
+    )
+}
+
+/// The largest character boundary at or below `at`.
+fn floor_boundary(text: &str, at: usize) -> usize {
+    let mut at = at.min(text.len());
+    while at > 0 && !text.is_char_boundary(at) {
+        at -= 1;
+    }
+    at
+}
+
+/// The smallest character boundary at or above `at`.
+fn ceil_boundary(text: &str, at: usize) -> usize {
+    let mut at = at.min(text.len());
+    while at < text.len() && !text.is_char_boundary(at) {
+        at += 1;
+    }
+    at
+}
+
+/// The pictures from a tool result, as a message a model will actually look at.
+///
+/// **Why this is a `user` message.** Chat-completions has no image part for a
+/// `role:"tool"` message -- its content is a string, full stop. The image
+/// therefore has to arrive as the one role the format *does* accept
+/// `image_url` parts on. Phoenix hits this same wall and gives up, dropping the
+/// images outright (`phoenix-llm/src/openai.rs`); a shown picture is worth a
+/// synthetic turn.
+///
+/// **Where it goes.** After *every* result of the batch it belongs to, never
+/// between two of them: Anthropic rejects a reply whose tool results do not all
+/// sit immediately after it. See the loop in [`messages`].
+///
+/// **Why this is safe.** The message is built here, from a [`ToolCall`], and
+/// exists only inside this request body. It is never a `Turn::Message`, never
+/// an `Message`, never in the transcript. That containment is the whole
+/// defence: the doc on [`factory_core::Turn`] argues that Kingdom's plumbing
+/// must not be replayed to a model in the user's voice, and a `user` message
+/// the user never said is exactly that hazard -- so it is never allowed to
+/// exist as a domain value where something could mistake it for one.
+///
+/// **What should replace it.** Copilot's Responses API carries images natively
+/// on a `FunctionCallOutput`, with no invented turn. That is the correct wire
+/// format and the eventual answer here; it is a rewrite of this module's
+/// request and response shapes, which is why this shim exists in the meantime.
+fn shown(tool_call: &factory_core::ToolCall) -> Option<Value> {
+    let images = tool_call.shown();
+    if images.is_empty() {
+        return None;
+    }
+
+    // The leading text matters: a bare picture with no antecedent leaves the
+    // model to guess why it is suddenly looking at something.
+    let mut parts = vec![json!({
+        "type": "text",
+        "text": format!("The image from the {} call above:", tool_call.tool),
+    })];
+    parts.extend(images.iter().map(|image| {
+        json!({
+            "type": "image_url",
+            "image_url": {
+                "url": format!("data:{};base64,{}", image.media_type, image.data),
+            }
+        })
+    }));
+
+    Some(json!({ "role": "user", "content": parts }))
+}
+
+/// One choice of a streamed reply, as far as its pieces have arrived.
+#[derive(Default)]
+struct StreamedChoice {
+    message: serde_json::Map<String, Value>,
+    /// By the index the gateway gave each call, which need not start at 0.
+    calls: BTreeMap<u64, StreamedCall>,
+    finish: Option<String>,
+    filtered: Value,
+}
+
+#[derive(Default)]
+struct StreamedCall {
+    id: Option<String>,
+    name: Option<String>,
+    arguments: String,
+}
+
+/// Puts a finished chat-completions stream back together as the reply it would
+/// have been unstreamed, so [`answer_from`] reads both the same way.
+///
+/// A stream that reports an error, or stops before saying how the reply
+/// finished, is a failed connection: half a reply is never acted on.
+pub(super) fn chat_from_stream(body: &str) -> Result<Value, ModelError> {
+    let mut choices: BTreeMap<u64, StreamedChoice> = BTreeMap::new();
+    let mut chat = json!({});
+    let mut done = false;
+
+    for data in body.lines().filter_map(|line| line.strip_prefix("data:")) {
+        let data = data.trim();
+        if data == "[DONE]" {
+            done = true;
+            break;
+        }
+        let chunk: Value = serde_json::from_str(data)
+            .map_err(|e| ModelError::Transport(format!("unreadable piece of a reply: {e}")))?;
+        if !chunk["error"].is_null() {
+            return Err(ModelError::Transport(format!(
+                "The model server stopped partway through a reply: {}",
+                provider_message(data).unwrap_or_else(|| truncate(data, 300))
+            )));
+        }
+        // Repeated on later pieces by some models, each count replacing the last.
+        for key in ["usage", "prompt_filter_results"] {
+            if !chunk[key].is_null() {
+                chat[key] = chunk[key].clone();
+            }
+        }
+        for piece in chunk["choices"].as_array().into_iter().flatten() {
+            choices
+                .entry(piece["index"].as_u64().unwrap_or_default())
+                .or_default()
+                .add(piece);
+        }
+    }
+
+    if choices.values().any(|c| c.finish.is_none()) || (choices.is_empty() && !done) {
+        return Err(ModelError::Transport(
+            "The model server's reply ended before it was finished.".to_string(),
+        ));
+    }
+    chat["choices"] = choices.into_values().map(StreamedChoice::whole).collect();
+    Ok(chat)
+}
+
+impl StreamedChoice {
+    fn add(&mut self, piece: &Value) {
+        if let Some(reason) = piece["finish_reason"].as_str() {
+            self.finish = Some(reason.to_string());
+        }
+        if !piece["content_filter_results"].is_null() {
+            self.filtered = piece["content_filter_results"].clone();
+        }
+        for (key, value) in piece["delta"].as_object().into_iter().flatten() {
+            match value {
+                Value::Array(calls) if key == "tool_calls" => {
+                    for call in calls {
+                        self.add_call(call);
+                    }
+                }
+                Value::Null => {}
+                Value::String(more) if more.is_empty() => {}
+                Value::String(more) => match self.message.get_mut(key) {
+                    // A signature arrives whole, and so does the role that is
+                    // repeated on every piece.
+                    Some(_) if key == "role" || OPAQUE_REASONING.contains(&key.as_str()) => {}
+                    Some(Value::String(so_far)) => so_far.push_str(more),
+                    _ => {
+                        self.message.insert(key.clone(), value.clone());
+                    }
+                },
+                other => {
+                    self.message
+                        .entry(key.clone())
+                        .or_insert_with(|| other.clone());
+                }
+            }
+        }
+    }
+
+    fn add_call(&mut self, piece: &Value) {
+        let call = self
+            .calls
+            .entry(piece["index"].as_u64().unwrap_or_default())
+            .or_default();
+        let said = |value: &Value| {
+            let text = value.as_str().filter(|text| !text.is_empty());
+            text.map(str::to_string)
+        };
+        call.id = call.id.take().or_else(|| said(&piece["id"]));
+        let function = &piece["function"];
+        call.name = call.name.take().or_else(|| said(&function["name"]));
+        call.arguments
+            .push_str(function["arguments"].as_str().unwrap_or_default());
+    }
+
+    fn whole(mut self) -> Value {
+        if !self.calls.is_empty() {
+            let calls = self.calls.into_values().map(|call| {
+                json!({
+                    "id": call.id,
+                    "type": "function",
+                    "function": { "name": call.name, "arguments": call.arguments },
+                })
+            });
+            self.message.insert("tool_calls".into(), calls.collect());
+        }
+        json!({
+            "message": self.message,
+            "finish_reason": self.finish,
+            "content_filter_results": self.filtered,
+        })
+    }
+}
+
+/// Reads one chat-completions response into an [`Answer`].
+///
+/// Lifted out of `take_turn` so the shape can be tested without a gateway: the
+/// bug this exists to prevent was invisible from the outside, because a reply
+/// whose tool calls were never read is indistinguishable from a model that
+/// chose to say something instead.
+pub(super) fn answer_from(parsed: &Value) -> Result<Answer, ModelError> {
+    // Every choice, not just the first.
+    //
+    // Copilot splits a Claude reply that both narrates and acts across
+    // *several* choices: `choices[0]` carries the prose with no `tool_calls` at
+    // all, and each tool call arrives as its own further choice. Reading only
+    // `choices[0]` therefore saw a model that had asked to run three commands
+    // as a model that had merely said "I'll start by exploring the repository"
+    // -- which is `Reply::Spoke`, which ends the turn. That is why real plans
+    // died on their opening sentence, and it left no error behind: the calls
+    // were not malformed, they were never looked at.
+    //
+    // OpenAI-shaped models put everything in `choices[0]` and are unchanged by
+    // this: one choice in, one choice out.
+    let choices = parsed["choices"].as_array().cloned().unwrap_or_default();
+
+    // `"choices": []` is the gateway delivering nothing at all -- not a model
+    // that chose silence. Named apart so the log points at the gateway, and
+    // transient because the identical request usually succeeds next time.
+    if choices.is_empty() {
+        return Err(ModelError::Empty(
+            "The model server sent a reply with no choices in it: the gateway delivered no answer \
+             from the model."
+                .to_string(),
+        ));
+    }
+
+    // Read once, before any ending: how full the window is is true of the turn,
+    // not of the way it happened to end.
+    let tokens = tokens_used(parsed);
+    let usage = usage_of(parsed);
+    // `length` beats whatever the first choice happened to say. A split reply
+    // can finish `tool_calls` on `choices[0]` and `length` on a later one --
+    // the model was cut off mid-thought, and taking the first non-null answer
+    // would report a clean ending for a truncated turn. That is the exact
+    // misdiagnosis the empty-reply branch below exists to avoid making.
+    let finish = choices
+        .iter()
+        .filter_map(|c| c["finish_reason"].as_str())
+        .max_by_key(|reason| u8::from(*reason == "length"))
+        .unwrap_or_default();
+
+    // Tool calls take precedence over any prose alongside them. A model often
+    // narrates what it is about to do in the same message; treating that
+    // narration as the finished answer would settle the plan while the model
+    // still had work it wanted to do. It is no longer *discarded* either -- it
+    // rides along as `narration`, because "here is what I am about to do and
+    // why" is exactly the thread the next round needs.
+    //
+    // Gathered across choices in the order the gateway listed them, so a split
+    // reply is put back together as the single decision it was.
+    let mut calls = Vec::new();
+    let mut unreadable: Vec<String> = Vec::new();
+    let mut narrations: Vec<String> = Vec::new();
+    let mut reasoning: Option<factory_core::Reasoning> = None;
+    for choice in &choices {
+        let message = &choice["message"];
+        let asked = parse_acts(&message["tool_calls"]);
+        calls.extend(asked.calls);
+        unreadable.extend(asked.unreadable);
+        let said = content_text(&message["content"]);
+        let said = said.trim();
+        if !said.is_empty() {
+            narrations.push(said.to_string());
+        }
+        // Merged across every choice, not taken from the first that has any.
+        //
+        // This is the same split as the tool calls above, and it bites harder.
+        // The signature or encrypted trace that authenticates a thinking block
+        // may ride on a *later* choice than the prose -- or each choice may
+        // carry its own. Keeping only the first meant `messages()` replayed an
+        // assistant turn whose signature did not cover its tool calls, which
+        // gateways either reject outright or silently discard the reasoning
+        // from. See `parse_reasoning` on why the opaque half is echoed back
+        // verbatim and under its own key.
+        //
+        // Earlier keys win on collision, matching the order the gateway listed
+        // the choices in: a blob is echoed back under the key it arrived under,
+        // and the first arrival is the one the rest of the reply was built on.
+        if let Some(found) = parse_reasoning(message) {
+            match &mut reasoning {
+                None => reasoning = Some(found),
+                Some(have) => {
+                    if have.text.is_none() {
+                        have.text = found.text;
+                    }
+                    for (key, value) in found.opaque {
+                        have.opaque.entry(key).or_insert(value);
+                    }
+                }
+            }
+        }
+    }
+    let text = narrations.join("\n\n");
+
+    // The reply was cut off, so its last call may be missing its end even where
+    // what is left parses: Copilot sends `{}` for arguments it never finished.
+    // Marked here so `tools::invoke` refuses it and says why. Told only that an
+    // argument was missing, WO-391's agent wrote the same call out five times.
+    if finish == "length" {
+        if let Some(last) = calls.last_mut() {
+            let left = match &last.input {
+                // Already shortened by `parse_acts`.
+                Value::String(raw) => raw.clone(),
+                input => start_of_unreadable(&input.to_string()),
+            };
+            last.input = Value::String(format!("{CUT_OFF} {left}"));
+        }
+    }
+
+    if !calls.is_empty() {
+        return Ok(Answer {
+            reply: Reply::Acts(Acts {
+                calls,
+                reasoning,
+                narration: (!text.is_empty()).then_some(text),
+            }),
+            tokens,
+            usage,
+            // `answer_from` reads the *response* and has never seen the request.
+            // `take_turn` measured that on its way out and fills this in with
+            // `Answer::weighing`.
+            bytes: 0,
+        });
+    }
+
+    if text.is_empty() {
+        // Before anything is called empty: a reply whose tool calls we could
+        // not read is not a silent model, it is a model we failed to hear.
+        //
+        // `parse_acts` drops a call with no id or no name, because neither can
+        // be answered -- but dropping it *silently* turned "the agent asked for
+        // three things in a shape we do not parse" into "the agent said
+        // nothing", which sends the reader looking for a model problem when the
+        // problem is ours. The module's promise that a malformed call is still
+        // reported was kept for bad arguments and broken for a bad envelope.
+        if !unreadable.is_empty() {
+            return Err(ModelError::Refused(format!(
+                "The model asked for {} tool {} in a shape Kingdom could not read ({}). \
+                 This is a bug in Kingdom or a change in the gateway's wire format, \
+                 not something the model did wrong.",
+                unreadable.len(),
+                if unreadable.len() == 1 {
+                    "call"
+                } else {
+                    "calls"
+                },
+                unreadable.join(", "),
+            )));
+        }
+
+        // A `content_filter` finish is a considered refusal by the provider's
+        // safety classifier, not a reply that failed to arrive. Folding it into
+        // `Empty` is what made a real plan unrecoverable: every automatic retry
+        // and every manual "keep going" resent the identical transcript and
+        // was filtered identically, burning the retry budget on a request that
+        // was never going to answer differently.
+        //
+        // Deliberately *not* transient, for the same reason `TooLarge` is not:
+        // the fix is a *different* request -- rephrasing the ask, or dropping
+        // whatever in the transcript tripped the classifier -- not the same one
+        // resent.
+        if finish == "content_filter" {
+            let filtered_choice = choices
+                .iter()
+                .find(|c| c["finish_reason"].as_str() == Some("content_filter"));
+            let why = filtered_choice.and_then(|c| content_filter_reason(c, parsed));
+            return Err(ModelError::Refused(match why {
+                Some(why) => format!(
+                    "The model's safety filter blocked this reply (finish_reason: \
+                     content_filter) -- {why}. Retrying the same request will not help \
+                     -- rephrase the request, or continue from a point before whatever \
+                     in the conversation tripped the filter."
+                ),
+                None => "The model's safety filter blocked this reply (finish_reason: \
+                     content_filter). The gateway gave no further detail. Retrying the \
+                     same request will not help -- rephrase the request, or continue \
+                     from a point before whatever in the conversation tripped the \
+                     filter."
+                    .to_string(),
+            }));
+        }
+
+        // An empty reply after a `length` finish is not the model declining to
+        // answer -- it is the model spending its entire output budget on
+        // reasoning and having nothing left to say with. Those are different
+        // problems with different fixes, and reporting both as "empty reply"
+        // sends the reader looking in the wrong place. This is how the 4096
+        // token budget hid for as long as it did.
+        //
+        // Deliberately *not* transient: the next attempt would spend the same
+        // budget the same way. The fix is a larger cap or a lower effort, and
+        // retrying would only bill the user twice more for the same silence.
+        if finish == "length" {
+            return Err(ModelError::Refused(
+                "The model used its entire output budget before answering. This usually \
+                 means a high reasoning effort on a long conversation."
+                    .to_string(),
+            ));
+        }
+
+        // A reply carrying thinking and nothing else. Named apart from silence
+        // of unknown cause because it is a *known* thing a reasoning model
+        // does -- it spent the round thinking and never got to the answer --
+        // and because the reader who sees this message knows to look at the
+        // effort setting rather than at the gateway.
+        if reasoning.as_ref().is_some_and(|r| !r.is_empty()) {
+            return Err(ModelError::Empty(
+                "The model thought but did not answer: the reply carried its reasoning \
+                 and nothing else."
+                    .to_string(),
+            ));
+        }
+
+        return Err(ModelError::Empty(
+            "The model returned an empty reply.".to_string(),
+        ));
+    }
+
+    Ok(Answer {
+        reply: Reply::Spoke(Draft {
+            summary: first_sentence(&text),
+            body: text,
+        }),
+        tokens,
+        usage,
+        // See the note on the acting arm above: the request's weight is the
+        // caller's to add.
+        bytes: 0,
+    })
+}
+
+/// How many tokens a reply says it cost, if it says.
+///
+/// `total_tokens` first, `prompt_tokens` second. The prompt alone is what was
+/// *sent* and understates the window by a whole reply -- and the reply is
+/// already part of the exchange the next turn will resend, so the total is the
+/// honest reading of how full the window stands once this turn is over.
+///
+/// `None` rather than `0` when the block is absent. Zero would be drawn as an
+/// empty window, which is a claim about the conversation; absence is the truth.
+/// The (input, output) tokens a response was billed as, in either the chat
+/// (`prompt_tokens`/`completion_tokens`) or responses (`input_tokens`/
+/// `output_tokens`) spelling.
+fn usage_of(response: &Value) -> Option<(u64, u64)> {
+    let usage = &response["usage"];
+    let input = usage["prompt_tokens"]
+        .as_u64()
+        .or_else(|| usage["input_tokens"].as_u64())?;
+    let output = usage["completion_tokens"]
+        .as_u64()
+        .or_else(|| usage["output_tokens"].as_u64())
+        .unwrap_or(0);
+    Some((input, output))
+}
+
+fn tokens_used(response: &Value) -> Option<usize> {
+    let usage = &response["usage"];
+    usage["total_tokens"]
+        .as_u64()
+        .or_else(|| usage["prompt_tokens"].as_u64())
+        .map(|t| t as usize)
+}
+
+/// Whatever the gateway said about *why* a `content_filter` finish happened,
+/// if it said anything.
+///
+/// Spelled several ways because no one shape is authoritative here either:
+/// some gateways put a refusal sentence on the message itself (`message.refusal`,
+/// the same field OpenAI uses for a model-level refusal), others attach
+/// per-category results to the choice (`content_filter_results`, Azure's
+/// shape), and others attach them to the request as a whole
+/// (`prompt_filter_results`, keyed by which choice's prompt they judged).
+/// Reading all three costs a few branches; reporting none of them is the thing
+/// this exists to fix -- "the safety filter blocked this" with no further word
+/// is as unhelpful as "empty reply" was before it had a name.
+///
+/// `None` when the gateway truly said nothing beyond the bare finish reason,
+/// which is the common case today: the reader is told that plainly rather than
+/// being shown an empty parenthetical.
+fn content_filter_reason(choice: &Value, response: &Value) -> Option<String> {
+    if let Some(refusal) = choice["message"]["refusal"].as_str() {
+        let refusal = refusal.trim();
+        if !refusal.is_empty() {
+            return Some(format!("the model said: \"{refusal}\""));
+        }
+    }
+
+    let mut categories = flagged_categories(&choice["content_filter_results"]);
+    if categories.is_empty() {
+        categories = flagged_categories(&response["prompt_filter_results"]);
+    }
+    if categories.is_empty() {
+        return None;
+    }
+    categories.sort();
+    Some(format!("flagged: {}", categories.join(", ")))
+}
+
+/// The categories a `content_filter_results`-shaped object marked `filtered`.
+///
+/// Azure's own shape is `{"hate": {"filtered": true, "severity": "medium"}, ...}`,
+/// and `prompt_filter_results` is the same shape nested one level under an
+/// array of `{"prompt_index": N, "content_filter_results": {...}}`. Both are
+/// tried here rather than assuming which one arrived, so a category is read
+/// wherever the gateway put it.
+fn flagged_categories(results: &Value) -> Vec<String> {
+    let object = results
+        .as_object()
+        .or_else(|| results.as_array()?.first()?["content_filter_results"].as_object());
+    let Some(object) = object else {
+        return Vec::new();
+    };
+    object
+        .iter()
+        .filter(|(_, v)| v["filtered"].as_bool() == Some(true))
+        .map(|(name, v)| match v["severity"].as_str() {
+            Some(severity) => format!("{name} ({severity})"),
+            None => name.clone(),
+        })
+        .collect()
+}
+
+/// The fields a provider's signature or encrypted trace may arrive in.
+const OPAQUE_REASONING: [&str; 3] = ["reasoning_opaque", "encrypted_content", "signature"];
+
+/// Reads whatever thinking the gateway returned alongside a reply.
+///
+/// Spelled several ways because the catalogue is not ours and this is a young
+/// part of the API: Copilot has used `reasoning_content` and `reasoning`, and
+/// signed variants arrive under their own keys. Reading the plausible spellings
+/// costs a few branches; guessing one and being wrong costs the model its train
+/// of thought on every round, silently -- which is the failure this whole
+/// change exists to fix, and it left no error behind while it was happening.
+///
+/// The opaque half is copied verbatim, never inspected, and -- critically --
+/// keyed by the field it arrived in, so [`messages`] can put it back under that
+/// same name. Reading `signature` and writing `reasoning_opaque` is not a round
+/// trip; see [`factory_core::Reasoning::opaque`].
+fn parse_reasoning(message: &Value) -> Option<factory_core::Reasoning> {
+    let text = ["reasoning_content", "reasoning_text"]
+        .iter()
+        .find_map(|key| message[*key].as_str())
+        .or_else(|| message["reasoning"].as_str())
+        .or_else(|| message["reasoning"]["content"].as_str())
+        .map(str::to_string);
+
+    let mut opaque = BTreeMap::new();
+    // Every opaque field present, not the first one found: a provider that
+    // sends both a signature and an encrypted trace needs both back, and
+    // stopping at the first would silently drop the rest.
+    for key in OPAQUE_REASONING {
+        let found = &message[key];
+        if !found.is_null() {
+            opaque.insert(key.to_string(), found.clone());
+        }
+    }
+    // Where reasoning came as an object rather than a string, anything beyond
+    // the prose we already read may need echoing back. Kept whole and under its
+    // own key so it goes back as the object it was.
+    if opaque.is_empty() && message["reasoning"].is_object() {
+        opaque.insert("reasoning".to_string(), message["reasoning"].clone());
+    }
+
+    let reasoning = factory_core::Reasoning { text, opaque };
+    (!reasoning.is_empty()).then_some(reasoning)
+}
+
+/// What one choice's `tool_calls` array yielded: the calls, and the ones we
+/// could not make sense of.
+///
+/// The second half exists because dropping a call silently is how a reply that
+/// asked for three things came to be reported as an empty one. See
+/// [`parse_acts`].
+struct ParsedActs {
+    calls: Vec<Act>,
+    /// One short description per call that could not be read, for the error.
+    /// Never the arguments -- those are conversation content, and this string
+    /// ends up in the user's face and in a log line.
+    unreadable: Vec<String>,
+}
+
+/// Reads the `tool_calls` array into calls we can actually make.
+///
+/// `arguments` arrives as a *string* of JSON rather than JSON, and a model is
+/// perfectly capable of producing one that does not parse. Rather than drop
+/// such a call -- leaving the model waiting forever for a result to a call
+/// nothing recorded -- the start of the raw text is kept as a JSON string,
+/// which [`crate::tools::invoke`] refuses, telling the model what it sent.
+/// Only the start, because a model that loses its way can write until it runs
+/// out of room, and all of it would be stored, shown and replayed.
+///
+/// Blank arguments mean "none", which is what a tool that takes none is owed.
+///
+/// A call with no `id` or no `name` is a different matter: neither can be
+/// answered, because the result would have nothing to quote back and nothing to
+/// run. Those are still dropped -- but they are now *counted*, and
+/// [`answer_from`] reports them rather than going on to call the reply empty.
+/// Inventing an id would be worse: it would have Kingdom answer a call the
+/// gateway never made.
+fn parse_acts(tool_calls: &Value) -> ParsedActs {
+    let mut calls = Vec::new();
+    let mut unreadable = Vec::new();
+
+    for call in tool_calls
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+        .iter()
+    {
+        let name = call["function"]["name"].as_str();
+        let id = call["id"].as_str();
+
+        let (Some(name), Some(id)) = (name, id) else {
+            // Named by whichever half we did get, so the report says something
+            // more useful than "one call". Never the arguments.
+            unreadable.push(match (name, id) {
+                (Some(name), None) => format!("{name} with no id"),
+                (None, Some(id)) => format!("{id} with no name"),
+                _ => "one with neither id nor name".to_string(),
+            });
+            continue;
+        };
+
+        let raw = match call["function"]["arguments"].as_str() {
+            Some(raw) if !raw.trim().is_empty() => raw,
+            _ => "{}",
+        };
+        calls.push(Act {
+            id: id.to_string(),
+            tool: name.to_string(),
+            input: match serde_json::from_str(raw) {
+                Ok(Value::String(_)) | Err(_) => Value::String(start_of_unreadable(raw)),
+                Ok(input) => input,
+            },
+        });
+    }
+
+    ParsedActs { calls, unreadable }
+}
+
+/// The start of arguments that could not be read, and how long they were.
+fn start_of_unreadable(raw: &str) -> String {
+    const KEPT: usize = 500;
+    match raw.char_indices().nth(KEPT) {
+        Some((end, _)) => format!(
+            "{} [... cut short: {} characters were sent]",
+            &raw[..end],
+            raw.chars().count()
+        ),
+        None => raw.to_string(),
+    }
+}
+
+/// A message's `content`, however this gateway chose to spell it.
+///
+/// A plain string is the common shape. An **array of parts** is the other one,
+/// and reading only the first is why a reply with prose in it could be recorded
+/// as silence: `as_str()` on an array yields `None`, which became `""`, which
+/// became "Copilot returned an empty reply".
+///
+/// Two spellings for the same reason [`parse_reasoning`] reads several and
+/// `can_see` reads three -- the catalogue is not ours, and the cost of guessing
+/// one and being wrong is a turn that looks like it never happened. Parts of a
+/// type we do not know are skipped rather than stringified: an image part
+/// rendered as its own JSON would put a base64 blob in the transcript.
+pub(super) fn content_text(content: &Value) -> String {
+    if let Some(said) = content.as_str() {
+        return said.to_string();
+    }
+
+    let Some(parts) = content.as_array() else {
+        return String::new();
+    };
+
+    parts
+        .iter()
+        .filter_map(|part| {
+            // A bare string in the array, or the tagged `{"type":"text"}` part.
+            part.as_str().or_else(|| part["text"].as_str())
+        })
+        .collect::<Vec<_>>()
+        .join("")
+}
+
+/// The system prompt: whatever `system_prompt.rs` assembled.
+///
+/// Deliberately thin. This used to *build* the prompt, which quietly made it
+/// Copilot's prompt rather than Kingdom's -- a second provider would have had
+/// to reinvent it, and the two would have drifted the first time either was
+/// touched. What a model is told is content, and content belongs in
+/// [`crate::llm::system_prompt`]; a provider's job is transport.
+///
+/// The metaphor is still deliberately absent from it. It exists to give the
+/// *user* a stance toward their agents; it is not information about the work,
+/// and sending it only nudges the model into answering in costume instead of
+/// answering the question.
+fn system_prompt(brief: &Brief) -> String {
+    brief.system_prompt.render()
+}
+
+/// Pulls `{"error":{"message":…}}` out of an error body, falling back to the
+/// raw text when the shape is unfamiliar.
+fn provider_message(body: &str) -> Option<String> {
+    let v: Value = serde_json::from_str(body).ok()?;
+    v["error"]["message"]
+        .as_str()
+        .map(|s| s.to_string())
+        .or_else(|| v["message"].as_str().map(|s| s.to_string()))
+}
+
+fn first_sentence(text: &str) -> String {
+    let prose = text
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty() && !l.starts_with('#'))
+        .unwrap_or("");
+    match prose.find(". ") {
+        Some(i) => truncate(&prose[..=i], 200),
+        None => truncate(prose, 200),
+    }
+}
+
+pub(super) fn truncate(text: &str, max: usize) -> String {
+    let trimmed = text.trim();
+    if trimmed.chars().count() <= max {
+        return trimmed.to_string();
+    }
+    format!("{}…", trimmed.chars().take(max).collect::<String>())
+}
+
+#[cfg(test)]
+pub(super) mod tests {
+    use super::*;
+
+    /// A brief holding one settled tool call, optionally with a picture.
+    fn brief_with_tool_call(images: Vec<factory_core::ToolImage>) -> Brief {
+        let mut tool_call = factory_core::ToolCall::started(
+            "call-1",
+            "read_image",
+            serde_json::json!({ "path": "shot.png" }),
+        );
+        tool_call.outcome = Some(factory_core::ToolOutcome::seen(
+            "Looked at shot.png.",
+            images,
+        ));
+
+        Brief {
+            system_prompt: crate::llm::SystemPrompt {
+                city: crate::llm::CityBrief {
+                    name: "Testburg".into(),
+                    path: "/dev/testburg".into(),
+                    stack: "Rust".into(),
+                    has_git: false,
+                    dirty_files: 0,
+                },
+                ..Default::default()
+            },
+            turns: vec![Turn::Tool(tool_call)],
+            aside: None,
+            tools: Vec::new(),
+            budget: Budget::FULL,
+        }
+    }
+
+    fn a_picture() -> Vec<factory_core::ToolImage> {
+        vec![factory_core::ToolImage {
+            media_type: "image/png".into(),
+            data: "QUJD".into(),
+        }]
+    }
+
+    /// One reply that took a screenshot and looked at it, carrying real weight.
+    ///
+    /// The base64 is sized like the ones that killed the plan -- ~800 KB each --
+    /// because a test with a four-byte picture would pass whatever the budget
+    /// did, and it is the weight that is the bug.
+    fn a_look(i: usize) -> factory_core::ToolCall {
+        let mut tool_call = factory_core::ToolCall::started(
+            format!("look-{i}"),
+            "read_image",
+            json!({ "path": format!("shot-{i}.png") }),
+        );
+        tool_call = tool_call.in_reply(format!("look-reply-{i}"), None, None);
+        tool_call.outcome = Some(factory_core::ToolOutcome::seen(
+            format!("Looked at shot-{i}.png."),
+            vec![factory_core::ToolImage {
+                media_type: "image/png".into(),
+                data: "Q".repeat(800_000),
+            }],
+        ));
+        tool_call
+    }
+
+    /// A signed thinking blob of `size` bytes, under the key a gateway sends.
+    fn signature(size: usize) -> BTreeMap<String, Value> {
+        [("signature".to_string(), json!("s".repeat(size)))]
+            .into_iter()
+            .collect()
+    }
+
+    /// A settled call, optionally tied to a reply and carrying its thinking.
+    fn call(id: &str, batch: Option<&str>, reasoning: Option<&str>) -> factory_core::ToolCall {
+        let mut tool_call = factory_core::ToolCall::started(
+            id,
+            "read_file",
+            serde_json::json!({ "path": format!("{id}.rs") }),
+        );
+        if let Some(batch) = batch {
+            tool_call = tool_call.in_reply(
+                batch,
+                reasoning.map(|text| factory_core::Reasoning {
+                    text: Some(text.to_string()),
+                    opaque: Default::default(),
+                }),
+                None,
+            );
+        }
+        tool_call.outcome = Some(factory_core::ToolOutcome::done(format!("contents of {id}")));
+        tool_call
+    }
+
+    pub(in crate::llm) fn brief_with(turns: Vec<Turn>) -> Brief {
+        Brief {
+            system_prompt: crate::llm::SystemPrompt::default(),
+            turns,
+            aside: None,
+            tools: Vec::new(),
+            budget: Budget::FULL,
+        }
+    }
+
+    /// Every assistant turn that asked for tools is followed *directly* by one
+    /// result per call, ids in order, with nothing in between.
+    ///
+    /// The rule Anthropic enforces and OpenAI does not, which is why breaking it
+    /// went unnoticed until a Claude model hit it: "`tool_use` ids were found
+    /// without `tool_result` blocks immediately after".
+    fn assert_results_follow_their_calls(messages: &[Value]) {
+        for (at, message) in messages.iter().enumerate() {
+            let Some(calls) = message["tool_calls"].as_array() else {
+                continue;
+            };
+            for (offset, call) in calls.iter().enumerate() {
+                let next = messages.get(at + 1 + offset);
+                assert!(
+                    next.is_some_and(|m| m["role"] == "tool" && m["tool_call_id"] == call["id"]),
+                    "call {} must be answered at message {}, got {next:#?}",
+                    call["id"],
+                    at + 1 + offset,
+                );
+            }
+        }
+    }
+
+    /// The 400 a Claude model kept dying on: a reply that read two images.
+    ///
+    /// Each picture used to follow its own result, so the first picture's
+    /// synthetic `user` message landed between the two results and Anthropic
+    /// refused the second call as unanswered -- on every retry, because the
+    /// request is rebuilt from the same transcript.
+    #[test]
+    fn a_batchs_pictures_follow_all_of_its_results() {
+        let looked = |id: &str| {
+            let mut tool_call = call(id, Some("reply-1"), None);
+            tool_call.outcome = Some(factory_core::ToolOutcome::seen(
+                format!("Looked at {id}."),
+                a_picture(),
+            ));
+            tool_call
+        };
+        let messages = messages(
+            &brief_with(vec![Turn::Tool(looked("a")), Turn::Tool(looked("b"))]),
+            true,
+        );
+
+        assert_results_follow_their_calls(&messages);
+        let roles: Vec<_> = messages.iter().map(|m| m["role"].clone()).collect();
+        assert_eq!(
+            roles,
+            ["system", "assistant", "tool", "tool", "user", "user"],
+            "both results, then both pictures"
+        );
+    }
+
+    /// The regression this whole change exists for.
+    ///
+    /// A reasoning model that is not handed back its own thinking loses the
+    /// thread of its investigation between rounds: it sees N tool results and
+    /// no record of why it asked for any of them, so it re-derives a strategy
+    /// from raw output and re-reads what it has already read. That failure is
+    /// invisible at the type level -- the request is well-formed and the
+    /// gateway accepts it happily -- and shows up only as an agent that wanders
+    /// for 24 rounds and proposes nothing. Nothing but an assertion catches it.
+    #[test]
+    fn a_models_own_reasoning_is_handed_back_to_it() {
+        let messages = messages(
+            &brief_with(vec![Turn::Tool(call(
+                "call-1",
+                Some("reply-1"),
+                Some("The title is read in sidebar.rs, so that is where to look."),
+            ))]),
+            false,
+        );
+
+        let assistant = messages
+            .iter()
+            .find(|m| m["role"] == "assistant")
+            .expect("the call must still be replayed");
+
+        assert_eq!(
+            assistant["reasoning_content"],
+            "The title is read in sidebar.rs, so that is where to look.",
+            "the model's thinking must survive the round trip: {assistant:#?}"
+        );
+    }
+
+    /// The signed half of the thinking must go back under its own key.
+    ///
+    /// The sharper edge of the regression above, and the one that survived it.
+    /// A gateway that signs a thinking block rejects -- or silently discards --
+    /// one whose signature arrived under a name it does not know, so reading
+    /// `signature` and writing `reasoning_opaque` loses the reasoning just as
+    /// completely as dropping it, while looking entirely correct on the wire.
+    /// Every opaque blob observed in a real plan was a bare string, so this is
+    /// the path that actually runs, not an exotic one.
+    #[test]
+    fn a_signed_thinking_block_goes_back_under_the_key_it_arrived_under() {
+        // What a gateway actually sends: prose beside a signature.
+        let reasoning = parse_reasoning(&json!({
+            "reasoning_content": "the title is read in sidebar.rs",
+            "signature": "c2lnbmVkLWJsb2I=",
+        }))
+        .expect("a signed thinking block is reasoning worth keeping");
+
+        let mut tool_call = factory_core::ToolCall::started("call-1", "read_file", json!({}));
+        tool_call = tool_call.in_reply("reply-1", Some(reasoning), None);
+        tool_call.outcome = Some(factory_core::ToolOutcome::done("contents"));
+
+        let messages = messages(&brief_with(vec![Turn::Tool(tool_call)]), false);
+        let assistant = messages
+            .iter()
+            .find(|m| m["role"] == "assistant")
+            .expect("the call must still be replayed");
+
+        assert_eq!(
+            assistant["signature"], "c2lnbmVkLWJsb2I=",
+            "the blob must go back under the key it came in on: {assistant:#?}"
+        );
+        assert!(
+            assistant["reasoning_opaque"].is_null(),
+            "re-keying the blob is what broke this: {assistant:#?}"
+        );
+    }
+
+    /// Calls from one reply are one decision, and must be replayed as one.
+    ///
+    /// A model that asked for three files in a single message did not
+    /// deliberate between them. Emitting three assistant turns would teach it
+    /// that it had -- and, worse, would imply a reasoning step before each read
+    /// that never happened.
+    #[test]
+    fn calls_from_one_reply_are_replayed_as_one_assistant_turn() {
+        let messages = messages(
+            &brief_with(vec![
+                Turn::Tool(call("call-1", Some("reply-1"), Some("read both"))),
+                Turn::Tool(call("call-2", Some("reply-1"), None)),
+                // A separate reply: must not be folded in with the two above.
+                Turn::Tool(call("call-3", Some("reply-2"), None)),
+            ]),
+            false,
+        );
+
+        let assistants: Vec<_> = messages
+            .iter()
+            .filter(|m| m["role"] == "assistant")
+            .collect();
+        assert_eq!(
+            assistants.len(),
+            2,
+            "two replies asked for three calls, so there are two assistant turns: {assistants:#?}"
+        );
+        assert_eq!(
+            assistants[0]["tool_calls"].as_array().map(Vec::len),
+            Some(2),
+            "the first reply's two calls belong to one turn"
+        );
+        assert_eq!(
+            assistants[1]["tool_calls"].as_array().map(Vec::len),
+            Some(1)
+        );
+
+        // Every call still gets its result, whatever the grouping did.
+        assert_eq!(messages.iter().filter(|m| m["role"] == "tool").count(), 3);
+        assert_results_follow_their_calls(&messages);
+    }
+
+    /// A record written before batches existed must still replay correctly.
+    ///
+    /// Those calls have no batch, and grouping them on the strength of two
+    /// `None`s being equal would invent a joint decision that may never have
+    /// happened. They stand alone, which is the behaviour they already had.
+    #[test]
+    fn calls_from_before_batches_existed_each_stand_alone() {
+        let messages = messages(
+            &brief_with(vec![
+                Turn::Tool(call("call-1", None, None)),
+                Turn::Tool(call("call-2", None, None)),
+            ]),
+            false,
+        );
+
+        assert_eq!(
+            messages.iter().filter(|m| m["role"] == "assistant").count(),
+            2,
+            "unbatched calls must not be grouped on the strength of both being None"
+        );
+    }
+
+    /// Tool settings ride with the tools, and are absent without them.
+    ///
+    /// The presence half is what stops the model taking one round per call: it
+    /// may batch independent reads into a single reply, and every round it
+    /// skips is one whole transcript not resent.
+    ///
+    /// The absence half is not tidiness. A gateway handed `tool_choice` with no
+    /// `tools` to choose from rejects the request, which would take out exactly
+    /// the models that cannot call tools -- the ones already getting a
+    /// prose-only turn.
+    #[test]
+    fn tool_settings_are_sent_with_tools_and_never_without() {
+        let spec = ToolSpec {
+            name: "read_file".to_string(),
+            description: "reads a file".to_string(),
+            schema: json!({"type": "object"}),
+        };
+
+        let armed = request_body("m", None, Vec::new(), &[spec], None);
+        assert_eq!(armed["tool_choice"], "auto");
+        assert_eq!(armed["parallel_tool_calls"], true);
+
+        let unarmed = request_body("m", None, Vec::new(), &[], None);
+        assert!(unarmed.get("tools").is_none());
+        assert!(
+            unarmed.get("tool_choice").is_none(),
+            "a gateway given tool_choice with no tools rejects the request"
+        );
+        assert!(unarmed.get("parallel_tool_calls").is_none());
+    }
+
+    /// The budget must come from the model, not from a constant.
+    ///
+    /// A fixed 4096 here is what let a high-effort model spend its whole output
+    /// allowance on reasoning and return nothing, failing the plan. The wiring
+    /// from catalogue to request is several hops long and every one of them is
+    /// silent when it breaks.
+    #[test]
+    fn the_output_budget_comes_from_the_models_own_catalogue_entry() {
+        let declared = request_body("m", None, Vec::new(), &[], Some(64_000));
+        assert_eq!(declared["max_tokens"], 64_000);
+
+        // A model that declares no limit is still usable, and gets a budget
+        // well clear of what reasoning costs -- see `FALLBACK_OUTPUT_TOKENS`.
+        let silent = request_body("m", None, Vec::new(), &[], None);
+        assert_eq!(silent["max_tokens"], FALLBACK_OUTPUT_TOKENS);
+        assert!(
+            silent["max_tokens"].as_u64().unwrap() > 4096,
+            "the fallback must not reinstate the budget that caused this bug"
+        );
+    }
+
+    /// A long result is bounded on the wire but never silently.
+    ///
+    /// Every tool result is resent on every round, so an unbounded one is a
+    /// bill that grows with the square of the conversation. The marker is the
+    /// half that matters: a model told the middle is missing can go back for
+    /// it, while one that is not will reason about a file it believes it read
+    /// in full.
+    #[test]
+    fn a_long_tool_result_is_bounded_and_says_so() {
+        let long = "x".repeat(MOST_REPLAYED * 2);
+        let out = replayed(&long, MOST_REPLAYED);
+
+        assert!(out.len() < long.len(), "a long result must be bounded");
+        assert!(
+            out.contains("were not replayed"),
+            "truncation must be visible to the model, not silent: {out:.200}"
+        );
+        // Short results are untouched -- the common case must not grow a note.
+        assert_eq!(replayed("a short result", MOST_REPLAYED), "a short result");
+    }
+
+    /// WO-51: a finished stage's results stop riding every later request.
+    #[test]
+    fn a_settled_stages_results_are_replayed_short() {
+        let log = "line\n".repeat(2000);
+        let call = |id: &str| {
+            let mut c = factory_core::ToolCall::started(id, "bash", json!({ "cmd": "cargo test" }));
+            c = c.in_reply(id, None, None);
+            c.outcome = Some(factory_core::ToolOutcome::done(log.clone()));
+            Turn::Tool(c)
+        };
+        let ask = |s: &str| Turn::Message(factory_core::Message::new(Speaker::User, s));
+        let turns = vec![ask("build"), call("old"), ask("verify"), call("new")];
+        let out = messages(&brief_with(turns), false);
+        let result = |id: &str| {
+            out.iter().find(|m| m["tool_call_id"] == id).unwrap()["content"]
+                .as_str()
+                .unwrap()
+                .len()
+        };
+        assert!(
+            result("old") < SETTLED_REPLAYED + 400,
+            "old: {}",
+            result("old")
+        );
+        assert!(
+            result("new") > SETTLED_REPLAYED * 4,
+            "the current stage keeps its results"
+        );
+
+        // A restart in the middle of a stage does not end it.
+        let carry_on = crate::factory::runs::carry_on_prompt(1);
+        let turns = vec![ask("build"), call("before"), ask(&carry_on), call("after")];
+        let out = messages(&brief_with(turns), false);
+        let before = out.iter().find(|m| m["tool_call_id"] == "before").unwrap();
+        assert!(before["content"].as_str().unwrap().len() > SETTLED_REPLAYED * 4);
+    }
+
+    /// Multi-byte text must not be cut mid-character.
+    ///
+    /// Slicing a `str` off a byte boundary panics, and a panic here would take
+    /// down a turn over a source file that merely contained an em dash.
+    #[test]
+    fn bounding_a_result_does_not_split_a_character() {
+        let out = replayed(&"€".repeat(MOST_REPLAYED), MOST_REPLAYED);
+        assert!(out.contains("were not replayed"));
+    }
+
+    /// The shape chat-completions demands, which nothing but the live gateway
+    /// would otherwise check.
+    ///
+    /// A `role:"tool"` message cannot carry an image part, so the picture has to
+    /// follow as a `user` message -- and the tool message must stay a plain
+    /// string, because that is the part the format is strict about. Getting
+    /// either half wrong is an opaque 400 that costs the user a whole turn, so
+    /// both are asserted rather than just "the image is in there somewhere".
+    #[test]
+    fn a_picture_follows_its_tool_result_as_a_user_message() {
+        let messages = messages(&brief_with_tool_call(a_picture()), true);
+        assert_results_follow_their_calls(&messages);
+
+        let tool = messages
+            .iter()
+            .find(|m| m["role"] == "tool")
+            .expect("the call still needs its result");
+        assert!(
+            tool["content"].is_string(),
+            "a tool message's content must stay a plain string: {tool}"
+        );
+
+        let carrying = messages
+            .last()
+            .expect("the image message comes last, after the result it belongs to");
+        assert_eq!(carrying["role"], "user");
+        let parts = carrying["content"]
+            .as_array()
+            .expect("image content is an array of parts");
+        assert_eq!(
+            parts[0]["type"], "text",
+            "a bare picture with no antecedent leaves the model guessing why"
+        );
+        assert_eq!(parts[1]["type"], "image_url");
+        assert_eq!(
+            parts[1]["image_url"]["url"], "data:image/png;base64,QUJD",
+            "the data URL is what the format actually reads"
+        );
+    }
+
+    /// The regression the 413 was: every picture ever taken, on every round.
+    ///
+    /// A real plan read six screenshots over an hour and then died, three times
+    /// in ninety seconds, on `Request Entity Too Large`. 4.02 MB of its 5.3 MB
+    /// body was base64 images, every one of which had been looked at and
+    /// answered rounds earlier -- and because the request is rebuilt
+    /// deterministically from the transcript, "keep going" resent exactly the
+    /// same body and was refused exactly the same way.
+    ///
+    /// The bound is unconditional rather than a response to pressure. A
+    /// conversation that happens to fit today would otherwise keep every
+    /// picture until the day it does not, and meet this failure deep into an
+    /// investigation rather than never.
+    #[test]
+    fn only_recent_pictures_ride_the_wire() {
+        let turns: Vec<Turn> = (0..10).map(|i| Turn::Tool(a_look(i))).collect();
+        let messages = messages(&brief_with(turns), true);
+
+        let carried = messages.iter().filter(|m| m["role"] == "user").count();
+        assert_eq!(
+            carried, RECENT_REPLIES,
+            "ten pictures were taken and only the recent ones may be resent: {carried}"
+        );
+
+        // Every call still gets its result -- shedding the picture must not
+        // shed the call, which the model matches against its own tool_call id.
+        assert_eq!(messages.iter().filter(|m| m["role"] == "tool").count(), 10);
+        assert_results_follow_their_calls(&messages);
+    }
+
+    /// The signature half of the same bound, and the larger half in practice.
+    ///
+    /// The sibling of [`only_recent_pictures_ride_the_wire`], added a task later
+    /// after auditing four real plans that never triggered the pressure path at
+    /// all. They did not need to: comfortably under [`Budget::FULL`], each was
+    /// carrying every signature it had ever produced -- 638 KB of a 1.15 MB
+    /// request on one, and in that case **100%** of it older than
+    /// [`LIVE_REPLIES`] and therefore dead by this module's own definition.
+    ///
+    /// This is the test that fails against the old code, where
+    /// `opaque_from_reply` started at `0` and only moved once a body exceeded
+    /// the budget. The budget here is deliberately the default: the whole point
+    /// is that no pressure is required.
+    #[test]
+    fn only_recent_signatures_ride_the_wire() {
+        let turns: Vec<Turn> = (0..10)
+            .map(|i| {
+                let mut tool_call = call(&format!("think-{i}"), Some(&format!("reply-{i}")), None);
+                tool_call.reasoning = Some(factory_core::Reasoning {
+                    text: Some(format!("thinking about {i}")),
+                    opaque: signature(2_000),
+                });
+                Turn::Tool(tool_call)
+            })
+            .collect();
+
+        let messages = messages(&brief_with(turns), false);
+
+        let signed = messages
+            .iter()
+            .filter(|m| m["role"] == "assistant" && !m["signature"].is_null())
+            .count();
+        assert_eq!(
+            signed, LIVE_REPLIES,
+            "ten replies thought, and only the live ones may resend a signature \
+             under an ordinary budget: {signed}"
+        );
+
+        // The prose half is not a signature and is not bounded by this. It is
+        // what stops a model losing the thread of its own investigation -- see
+        // `a_models_own_reasoning_is_handed_back_to_it` -- and it is small.
+        let thinking = messages
+            .iter()
+            .filter(|m| m["role"] == "assistant" && !m["reasoning_content"].is_null())
+            .count();
+        assert_eq!(
+            thinking, 10,
+            "shedding a stale signature must not shed the prose beside it: {thinking}"
+        );
+
+        // And every call still gets its result, for the reason the picture test
+        // gives: the model matches these against its own tool_call ids.
+        assert_eq!(messages.iter().filter(|m| m["role"] == "tool").count(), 10);
+    }
+
+    /// A picture that is gone must say it is gone.
+    ///
+    /// The same judgement `replayed` makes about a truncated result, and for a
+    /// sharper reason: a model that believes it can still see a screenshot will
+    /// describe it from memory and be confidently wrong about a UI it is being
+    /// asked to verify. Told the attachment is no longer there, it can simply
+    /// take another one.
+    #[test]
+    fn a_dropped_picture_is_admitted_to_the_model() {
+        let turns: Vec<Turn> = (0..5).map(|i| Turn::Tool(a_look(i))).collect();
+        let messages = messages(&brief_with(turns), true);
+        let results: Vec<_> = messages.iter().filter(|m| m["role"] == "tool").collect();
+
+        let oldest = results[0]["content"].as_str().unwrap();
+        assert!(
+            oldest.contains("is not attached to this request"),
+            "an old picture's absence must be stated, not silent: {oldest}"
+        );
+
+        let newest = results[results.len() - 1]["content"].as_str().unwrap();
+        assert!(
+            !newest.contains("is not attached"),
+            "a picture that *is* attached must not be disclaimed: {newest}"
+        );
+    }
+
+    /// A model with no vision hears nothing about pictures either way.
+    ///
+    /// It was never sent the image, so "the image is not attached" would be news
+    /// about a thing that never happened -- and an invitation to take a
+    /// screenshot it could not look at.
+    #[test]
+    fn a_blind_model_is_not_told_about_a_picture_it_never_had() {
+        let messages = messages(&brief_with_tool_call(a_picture()), false);
+        let tool = messages.iter().find(|m| m["role"] == "tool").unwrap();
+
+        assert!(
+            !tool["content"]
+                .as_str()
+                .unwrap()
+                .contains("is not attached"),
+            "a model that cannot see must hear nothing about images: {tool}"
+        );
+    }
+
+    /// The specimen: a conversation of the shape that died, now fitting.
+    ///
+    /// Modelled on `plan-22` of the `dev` kingdom -- hundreds of entries, six
+    /// large screenshots, several hundred KB of signed thinking -- because the
+    /// bug was only ever visible in aggregate. Every individual part of that
+    /// request was within its own limit; the sum was not, and nothing was
+    /// measuring the sum.
+    #[test]
+    fn a_long_conversation_with_pictures_fits_the_budget() {
+        let mut turns = vec![Turn::Message(factory_core::Message::new(
+            Speaker::User,
+            "Replace the kingdom map with Repo City's Bevy renderer",
+        ))];
+
+        for i in 0..150 {
+            let mut tool_call =
+                factory_core::ToolCall::started(format!("call-{i}"), "bash", json!({ "cmd": "b" }));
+            tool_call = tool_call.in_reply(
+                format!("reply-{i}"),
+                Some(factory_core::Reasoning {
+                    text: Some("x".repeat(1200)),
+                    opaque: signature(4000),
+                }),
+                None,
+            );
+            tool_call.outcome = Some(factory_core::ToolOutcome::done("y".repeat(2000)));
+            turns.push(Turn::Tool(tool_call));
+
+            // A screenshot every twenty-five replies, as the real plan took.
+            if i % 25 == 0 {
+                turns.push(Turn::Tool(a_look(1000 + i)));
+            }
+        }
+
+        let body = serde_json::to_vec(&json!(messages(&brief_with(turns), true)))
+            .expect("the request must serialise");
+
+        assert!(
+            body.len() < Budget::FULL.bytes,
+            "a conversation of the shape that died must now fit: {} bytes",
+            body.len()
+        );
+
+        // The number that matters is not the budget, it is the one the gateway
+        // refused. 5.3 MB went out and came back 413; the same conversation must
+        // now be a fraction of that, and it is the images that make the
+        // difference -- the last screenshot here is dozens of replies back, so
+        // none of them rides at all.
+        assert!(
+            body.len() < 2 * 1024 * 1024,
+            "the body that died was 5.3 MB, three quarters of it stale pictures; \
+             this one is {} bytes",
+            body.len()
+        );
+    }
+
+    /// Signed thinking must not be shed while it is still live.
+    ///
+    /// The delicate half of the budget, and the one that fails silently.
+    /// `Reasoning::without_opaque` records that a gateway *discards* thinking
+    /// whose signature did not come back -- no error, no warning, just a model
+    /// that has quietly lost its reasoning. So pressure on the request may take
+    /// old blobs, which nothing is thinking with any more, and must never take
+    /// recent ones.
+    #[test]
+    fn recent_signed_thinking_survives_even_a_squeezed_request() {
+        let turns: Vec<Turn> = (0..40)
+            .map(|i| {
+                let mut tool_call = factory_core::ToolCall::started(
+                    format!("call-{i}"),
+                    "bash",
+                    json!({ "cmd": "ls" }),
+                );
+                tool_call = tool_call.in_reply(
+                    format!("reply-{i}"),
+                    Some(factory_core::Reasoning {
+                        text: None,
+                        opaque: signature(20_000),
+                    }),
+                    None,
+                );
+                tool_call.outcome = Some(factory_core::ToolOutcome::done("ok"));
+                Turn::Tool(tool_call)
+            })
+            .collect();
+
+        // A budget far below what those blobs alone weigh, so shedding is
+        // forced to reach them. This is the pressure the guarantee holds under.
+        let mut brief = brief_with(turns);
+        brief.budget = Budget { bytes: 64 * 1024 };
+
+        let messages = messages(&brief, false);
+        let signed = messages
+            .iter()
+            .filter(|m| m["role"] == "assistant" && !m["signature"].is_null())
+            .count();
+
+        assert_eq!(
+            signed, LIVE_REPLIES,
+            "the most recent replies keep the signature the gateway still wants: {signed}"
+        );
+
+        // And they must be the *last* ones. Keeping the oldest would satisfy the
+        // count while losing exactly the thinking that is still in use.
+        let newest = messages.iter().rfind(|m| m["role"] == "assistant").unwrap();
+        assert!(
+            !newest["signature"].is_null(),
+            "the newest reply's signature is the one that must never go: {newest:#?}"
+        );
+    }
+
+    /// The budget must be counted in wire bytes, not in raw string lengths.
+    ///
+    /// The bug this exists to prevent shipped once already, in this very change:
+    /// `weight` counted `str::len` while the body is JSON, where every quote and
+    /// newline costs an extra byte. On the real transcript that under-counted by
+    /// 1.69x -- so a "3 MB" request was 5.1 MB on the wire, which is the size
+    /// that was refused to begin with. A budget with no headroom is not a budget.
+    ///
+    /// Tool output is exactly the worst case: shell logs are mostly newlines and
+    /// quoted paths, so the fixture leans on both.
+    #[test]
+    fn the_budget_is_measured_in_wire_bytes() {
+        // A result of the shape a real command produces.
+        let noisy = (0..200)
+            .map(|i| format!("running \"test {i}\" in \"src/lib.rs\"\n"))
+            .collect::<String>();
+
+        let mut tool_call =
+            factory_core::ToolCall::started("call-1", "bash", json!({ "cmd": "cargo test" }));
+        tool_call = tool_call.in_reply("reply-1", None, None);
+        tool_call.outcome = Some(factory_core::ToolOutcome::done(noisy.clone()));
+
+        let turns = vec![Turn::Tool(tool_call)];
+        let blocks = blocks(&turns);
+        let estimate = weight(
+            &tally(&blocks, false),
+            &Shedding {
+                images_from_reply: 0,
+                opaque_from_reply: 0,
+                result_cap: MOST_REPLAYED,
+                settled_before_reply: 0,
+            },
+        );
+
+        // The raw length is what the old code counted, and it is not the cost.
+        assert!(
+            estimate > noisy.len(),
+            "escaping must be counted: raw {} vs estimate {estimate}",
+            noisy.len()
+        );
+
+        // And the estimate must not be *under* the body it is standing in for.
+        // A little under would be tolerable; 1.69x under is what broke it.
+        let body = serde_json::to_vec(&json!(messages(
+            &brief_with(vec![Turn::Tool({
+                let mut c = factory_core::ToolCall::started(
+                    "call-1",
+                    "bash",
+                    json!({ "cmd": "cargo test" }),
+                );
+                c = c.in_reply("reply-1", None, None);
+                c.outcome = Some(factory_core::ToolOutcome::done(noisy.clone()));
+                c
+            })]),
+            false
+        )))
+        .unwrap();
+
+        // The body carries the system prompt and JSON scaffolding the estimate
+        // deliberately omits, so it is larger -- but the *content* must not be
+        // understated. Everything but the prompt is accounted for.
+        let scaffolding = body.len() - estimate;
+        assert!(
+            scaffolding < body.len() / 2,
+            "the estimate must account for most of the body, not a third of it: \
+             estimate {estimate}, body {}",
+            body.len()
+        );
+    }
+
+    /// A 413 is not a refusal, and the difference is the whole recovery.
+    ///
+    /// `Refused` is fatal by design -- the model considered the question and
+    /// declined, and asking again only spends the user's quota. A 413 is the
+    /// gateway never having read the question. Classifying it as the former is
+    /// what left a real plan with no way forward but a server restart.
+    #[test]
+    fn a_request_refused_for_size_is_shrinkable_rather_than_fatal() {
+        let too_large = ModelError::TooLarge("Copilot returned 413".into());
+        assert!(
+            too_large.is_shrinkable(),
+            "a 413 must be recoverable by sending less"
+        );
+        assert!(
+            !too_large.is_transient(),
+            "resending the identical body would be refused identically"
+        );
+
+        // A considered refusal stays fatal: a shorter version of the same
+        // question would be declined just as firmly.
+        let refused = ModelError::Refused("Copilot returned 400".into());
+        assert!(!refused.is_shrinkable());
+        assert!(!refused.is_transient());
+    }
+
+    /// Shrinking has a floor, and reaching it is a failure rather than a loop.
+    ///
+    /// Past a point the request is the system prompt, the tool schemas and the
+    /// user's own words, none of which may be shed. Halving forever would either
+    /// spin or send a request with the conversation filed off; the honest answer
+    /// is to stop and say what was too big.
+    #[test]
+    fn a_budget_stops_shrinking_rather_than_emptying_the_request() {
+        let mut budget = Budget::FULL;
+        let mut steps = 0;
+        while let Some(tighter) = budget.tighter() {
+            assert!(tighter.bytes < budget.bytes, "each step must be smaller");
+            budget = tighter;
+            steps += 1;
+            assert!(steps < 100, "shrinking must terminate");
+        }
+        assert!(
+            budget.bytes > 0,
+            "the floor must leave room for a real request, not nothing"
+        );
+    }
+
+    /// Two independent guards, because each fails silently on its own.
+    ///
+    /// A model with no vision must never be sent an image -- that is a rejected
+    /// request, not a degraded one. And a call that produced no picture must
+    /// not grow a stray empty `user` turn, which would put words in the user's
+    /// mouth for every ordinary `bash` call in the transcript.
+    #[test]
+    fn nothing_is_shown_to_a_model_that_cannot_see_or_for_a_call_with_no_picture() {
+        let blind = messages(&brief_with_tool_call(a_picture()), false);
+        assert!(
+            !blind.iter().any(|m| m["role"] == "user"),
+            "a model without vision must not be sent the image at all: {blind:?}"
+        );
+
+        let textual = messages(&brief_with_tool_call(Vec::new()), true);
+        assert!(
+            !textual.iter().any(|m| m["role"] == "user"),
+            "an ordinary tool result must not invent a turn the user never took"
+        );
+    }
+
+    /// "The model's own default" and "explicitly the lowest level" are two
+    /// different requests, and the difference is invisible until a gateway
+    /// either thinks harder than asked or refuses with an opaque 400. The wire
+    /// body is where that distinction has to survive.
+    #[test]
+    fn effort_reaches_the_wire_only_when_the_king_chose_one() {
+        let native = request_body("claude-opus-5", None, Vec::new(), &[], None);
+        assert!(
+            native.get("reasoning_effort").is_none(),
+            "no chosen effort must send no field, not a fabricated default"
+        );
+
+        let chosen = request_body(
+            "claude-opus-5",
+            Some(ModelEffort::Xhigh),
+            Vec::new(),
+            &[],
+            None,
+        );
+        assert_eq!(chosen["reasoning_effort"], "xhigh");
+
+        let explicit_none = request_body("gpt-5.4", Some(ModelEffort::None), Vec::new(), &[], None);
+        assert_eq!(
+            explicit_none["reasoning_effort"], "none",
+            "an explicit `none` is a level in its own right, not the absent case"
+        );
+    }
+
+    /// A Claude reply arrives split across several choices, and all of it counts.
+    ///
+    /// This is the exact wire shape Copilot returns for `claude-opus-5`, taken
+    /// from a live response: `choices[0]` is the narration and carries no
+    /// `tool_calls` at all, and each call it asked for is its own further
+    /// choice. Reading only the first choice saw "I'll start by exploring the
+    /// repository" and nothing else -- a `Reply::Spoke`, which ends the turn and
+    /// parks the plan in front of the user having done nothing.
+    ///
+    /// The failure was invisible: no error, no malformed payload, just an agent
+    /// that appeared to answer instead of working. Worth a test precisely
+    /// because nothing else would catch it coming back.
+    #[test]
+    fn a_reply_split_across_choices_keeps_all_of_its_calls() {
+        let response = serde_json::json!({
+            "choices": [
+                {
+                    "finish_reason": "tool_calls",
+                    "message": {
+                        "role": "assistant",
+                        "content": "I'll start by exploring the repository."
+                    }
+                },
+                {
+                    "finish_reason": "tool_calls",
+                    "message": {"role": "assistant", "tool_calls": [{
+                        "id": "toolu_1", "type": "function",
+                        "function": {"name": "bash", "arguments": "{\"cmd\":\"ls\"}"}
+                    }]}
+                },
+                {
+                    "finish_reason": "tool_calls",
+                    "message": {"role": "assistant", "tool_calls": [{
+                        "id": "toolu_2", "type": "function",
+                        "function": {"name": "search", "arguments": "{\"pattern\":\"delete\"}"}
+                    }]}
+                }
+            ],
+            "usage": {"total_tokens": 625}
+        });
+
+        let answer = answer_from(&response).expect("a reply asking for tools is not an error");
+
+        match answer.reply {
+            Reply::Acts(acts) => {
+                assert_eq!(
+                    acts.calls
+                        .iter()
+                        .map(|c| c.tool.as_str())
+                        .collect::<Vec<_>>(),
+                    vec!["bash", "search"],
+                    "every choice's calls are gathered, in the order the gateway listed them"
+                );
+                assert_eq!(
+                    acts.narration.as_deref(),
+                    Some("I'll start by exploring the repository."),
+                    "the prose from the first choice rides along rather than ending the turn"
+                );
+            }
+            Reply::Spoke(draft) => panic!(
+                "the agent asked to run two commands; treating that as counsel ends the \
+                 turn having done nothing: {draft:?}"
+            ),
+        }
+    }
+
+    /// A signed thinking block riding on a later choice than the prose must
+    /// still come back.
+    ///
+    /// The same split that scattered the tool calls scatters the reasoning, and
+    /// this half is worse: the signature authenticates the thinking block, so
+    /// keeping only `choices[0]`'s meant `messages()` replayed an assistant
+    /// turn whose signature did not cover its own tool calls. Gateways either
+    /// reject that outright or silently drop the reasoning -- and a silently
+    /// dropped trace is a model made to think the same thoughts again next
+    /// round, at full price, which is exactly what the sibling test
+    /// `a_signed_thinking_block_goes_back_under_the_key_it_arrived_under`
+    /// exists to prevent on the single-choice path.
+    #[test]
+    fn a_signature_on_a_later_choice_is_not_lost() {
+        let response = serde_json::json!({
+            "choices": [
+                {
+                    "finish_reason": "tool_calls",
+                    "message": {
+                        "role": "assistant",
+                        "content": "Let me look.",
+                        "reasoning_content": "The parser is the likely culprit."
+                    }
+                },
+                {
+                    "finish_reason": "tool_calls",
+                    "message": {
+                        "role": "assistant",
+                        // The blob authenticating the block above, on the
+                        // choice that carries the call rather than the prose.
+                        "signature": "sig-abc",
+                        "tool_calls": [{
+                            "id": "toolu_1", "type": "function",
+                            "function": {"name": "bash", "arguments": "{\"cmd\":\"ls\"}"}
+                        }]
+                    }
+                }
+            ]
+        });
+
+        let answer = answer_from(&response).expect("a reply asking for a tool is not an error");
+
+        let Reply::Acts(acts) = answer.reply else {
+            panic!("the agent asked to run a command");
+        };
+        let reasoning = acts.reasoning.expect("the thinking block must survive");
+        assert_eq!(
+            reasoning.text.as_deref(),
+            Some("The parser is the likely culprit."),
+            "the prose half rides on the first choice"
+        );
+        assert_eq!(
+            reasoning.opaque.get("signature"),
+            Some(&serde_json::json!("sig-abc")),
+            "the blob authenticating it rides on a later one and must be merged in"
+        );
+    }
+
+    /// A reply whose tool calls could not be read is not an empty reply.
+    ///
+    /// The silent-drop path, and the reason this bug was undiagnosable. A call
+    /// with no id cannot be answered, so it is dropped -- but dropping it
+    /// quietly turned "the agent asked for two things in a shape we do not
+    /// parse" into "the agent said nothing", which sends the reader hunting for
+    /// a model problem when the problem is ours. The two have entirely
+    /// different fixes and must never share a message.
+    #[test]
+    fn calls_that_could_not_be_read_are_reported_rather_than_called_empty() {
+        let response = serde_json::json!({
+            "choices": [{
+                "finish_reason": "tool_calls",
+                "message": {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        // No id: unanswerable, and previously invisible.
+                        {"type": "function", "function": {"name": "bash", "arguments": "{}"}},
+                        // No name: nothing to run.
+                        {"id": "toolu_2", "type": "function", "function": {"arguments": "{}"}}
+                    ]
+                }
+            }]
+        });
+
+        let err = answer_from(&response).expect_err("unreadable calls are an error");
+        let said = err.to_string();
+
+        assert!(
+            !said.contains("empty reply"),
+            "a reply that asked for two tools must not be reported as silence: {said}"
+        );
+        assert!(
+            said.contains("bash with no id") && said.contains("toolu_2 with no name"),
+            "the report must name what could not be read, or it cannot be fixed: {said}"
+        );
+        assert!(
+            !err.is_transient(),
+            "an envelope Kingdom cannot parse will not parse on the second attempt either"
+        );
+    }
+
+    /// `content` as an array of parts is prose, not silence.
+    ///
+    /// `as_str()` on an array yields `None`, which became `""`, which became
+    /// "Copilot returned an empty reply" -- a reply with words in it recorded
+    /// as a model that said nothing. The catalogue is not ours and has moved
+    /// this sort of shape before, which is why `can_see` reads three spellings
+    /// and `parse_reasoning` several.
+    #[test]
+    fn content_sent_as_parts_is_read_as_what_the_model_said() {
+        let response = serde_json::json!({
+            "choices": [{
+                "finish_reason": "stop",
+                "message": {
+                    "role": "assistant",
+                    "content": [
+                        {"type": "text", "text": "The parser is the culprit. "},
+                        {"type": "text", "text": "Here is what I would change."}
+                    ]
+                }
+            }]
+        });
+
+        let answer = answer_from(&response).expect("a reply with prose in it is not an error");
+        let Reply::Spoke(draft) = answer.reply else {
+            panic!("the agent spoke");
+        };
+        assert_eq!(
+            draft.body, "The parser is the culprit. Here is what I would change.",
+            "every part is the one thing the model said, joined in order"
+        );
+    }
+
+    /// A genuinely empty reply is transient, and a considered refusal is not.
+    ///
+    /// The distinction the whole retry rests on. An empty reply is the absence
+    /// of an answer and the same request usually produces one on the next
+    /// attempt; a refusal *is* an answer, and asking again only spends the
+    /// user's quota to be told the same thing.
+    #[test]
+    fn silence_is_worth_asking_again_and_a_refusal_is_not() {
+        let empty = answer_from(&serde_json::json!({
+            "choices": [{"finish_reason": "stop", "message": {"content": ""}}]
+        }))
+        .expect_err("an empty reply is an error");
+        assert!(
+            empty.is_transient(),
+            "a plan must not die on the first empty reply: {empty}"
+        );
+
+        // The output budget is spent the same way on every attempt, so this one
+        // is deliberately *not* worth retrying even though it is also empty.
+        let truncated = answer_from(&serde_json::json!({
+            "choices": [{"finish_reason": "length", "message": {"content": ""}}]
+        }))
+        .expect_err("a truncated reply is an error");
+        assert!(
+            !truncated.is_transient(),
+            "retrying spends the same budget on the same silence: {truncated}"
+        );
+    }
+
+    /// A reply the safety filter blocked is named as that, and is not retried.
+    ///
+    /// Folded into `Empty` this used to be indistinguishable from a reply that
+    /// merely failed to arrive, so a plan retried the identical transcript
+    /// against the same classifier three times, then again on every manual
+    /// "keep going" -- always for the same result.
+    #[test]
+    fn a_filtered_reply_is_named_as_that_and_is_not_retried() {
+        let err = answer_from(&serde_json::json!({
+            "choices": [{"finish_reason": "content_filter", "message": {"role": "assistant"}}]
+        }))
+        .expect_err("a filtered reply is an error");
+
+        let said = err.to_string();
+        assert!(
+            said.contains("content_filter"),
+            "the reader needs to know this is the safety classifier, not silence: {said}"
+        );
+        assert!(
+            !err.is_transient(),
+            "resending the same transcript is filtered identically: {err}"
+        );
+        assert!(
+            said.contains("gave no further detail"),
+            "nothing in this reply said why, and that must be admitted rather \
+             than shown as an empty parenthetical: {said}"
+        );
+    }
+
+    /// When the gateway names the categories it flagged, the reader is told
+    /// which ones -- not just that "the safety filter blocked this".
+    #[test]
+    fn a_filtered_reply_names_the_categories_the_gateway_flagged() {
+        let err = answer_from(&serde_json::json!({
+            "choices": [{
+                "finish_reason": "content_filter",
+                "message": {"role": "assistant"},
+                "content_filter_results": {
+                    "violence": {"filtered": true, "severity": "medium"},
+                    "hate": {"filtered": false, "severity": "safe"}
+                }
+            }]
+        }))
+        .expect_err("a filtered reply is an error");
+
+        let said = err.to_string();
+        assert!(
+            said.contains("violence (medium)"),
+            "the flagged category and its severity are the whole point of asking why: {said}"
+        );
+        assert!(
+            !said.contains("hate ("),
+            "a category the gateway did not flag must not be reported as though it was: {said}"
+        );
+    }
+
+    /// When the gateway hands back a refusal sentence, that is the most
+    /// specific "why" available and is shown ahead of anything else.
+    #[test]
+    fn a_filtered_reply_prefers_the_models_own_refusal_text() {
+        let err = answer_from(&serde_json::json!({
+            "choices": [{
+                "finish_reason": "content_filter",
+                "message": {
+                    "role": "assistant",
+                    "refusal": "I can't help with detecting or evading automation."
+                },
+                "content_filter_results": {
+                    "violence": {"filtered": true, "severity": "medium"}
+                }
+            }]
+        }))
+        .expect_err("a filtered reply is an error");
+
+        let said = err.to_string();
+        assert!(
+            said.contains("I can't help with detecting or evading automation."),
+            "the model's own words are more specific than a category name: {said}"
+        );
+    }
+
+    /// A reply carrying only thinking says so, rather than reporting silence.
+    ///
+    /// A real thing a reasoning model does at high effort, and the reader who
+    /// sees this message knows to look at the effort setting rather than at the
+    /// gateway. It is still transient: the next sample usually gets past the
+    /// thinking to an answer.
+    #[test]
+    fn a_reply_that_only_thought_is_named_as_that() {
+        let err = answer_from(&serde_json::json!({
+            "choices": [{
+                "finish_reason": "stop",
+                "message": {"content": "", "reasoning_content": "Let me weigh the options."}
+            }]
+        }))
+        .expect_err("thinking with no answer cannot continue the turn");
+
+        let said = err.to_string();
+        assert!(
+            said.contains("thought but did not answer"),
+            "a model that spent the round thinking is a different diagnosis: {said}"
+        );
+        assert!(err.is_transient());
+    }
+
+    /// The aside goes on the wire and is never attributed to a participant.
+    ///
+    /// It is how the user's own retry differs from the request that came back
+    /// empty. `system` rather than `user` is the load-bearing half: a synthetic
+    /// user message is the hazard `Turn`'s doc argues against, and the model
+    /// would answer it as though he had spoken.
+    #[test]
+    fn an_aside_is_sent_as_kingdom_speaking_not_as_the_king() {
+        let mut brief = brief_with(vec![Turn::Message(factory_core::Message::new(
+            Speaker::User,
+            "Keep going",
+        ))]);
+        brief.aside = Some("Your previous reply arrived with no content.".to_string());
+
+        let messages = messages(&brief, false);
+        let last = messages.last().expect("the aside is sent last");
+
+        assert_eq!(
+            last["role"], "system",
+            "the user did not say this: {last:#?}"
+        );
+        assert_eq!(
+            last["content"],
+            "Your previous reply arrived with no content."
+        );
+        assert_eq!(
+            messages.iter().filter(|m| m["role"] == "user").count(),
+            1,
+            "the aside must not add a turn the user never took"
+        );
+    }
+
+    /// A later choice reporting `length` must not be masked by an earlier one
+    /// that finished cleanly.
+    ///
+    /// The model was cut off mid-thought. Reporting `tool_calls` because
+    /// `choices[0]` said so hands the user a truncation dressed as a clean
+    /// ending -- the same misdiagnosis the empty-reply branch exists to avoid.
+    #[test]
+    fn a_truncated_later_choice_is_not_masked_by_an_earlier_clean_one() {
+        let response = serde_json::json!({
+            "choices": [
+                {
+                    "finish_reason": "stop",
+                    "message": {"role": "assistant", "content": ""}
+                },
+                {
+                    "finish_reason": "length",
+                    "message": {"role": "assistant", "content": ""}
+                }
+            ]
+        });
+
+        let err = answer_from(&response).expect_err("an empty reply is an error");
+        let said = err.to_string();
+        assert!(
+            said.contains("output budget"),
+            "a turn cut off by the output cap must be reported as that rather than as \
+             an empty reply of unknown cause -- they have different fixes: {said}"
+        );
+    }
+
+    /// A reply Copilot cut off at its output limit, in the shape it really
+    /// sends: the prose and the calls as separate choices, each marked `length`,
+    /// with whatever was left of the last call's arguments.
+    fn a_cut_off_reply(calls: &[(&str, Value)]) -> Vec<Act> {
+        let tool_calls: Vec<Value> = calls
+            .iter()
+            .enumerate()
+            .map(|(i, (name, arguments))| {
+                json!({
+                    "id": format!("toolu_{i}"),
+                    "type": "function",
+                    "function": {"name": name, "arguments": arguments.to_string()}
+                })
+            })
+            .collect();
+        let response = json!({
+            "choices": [
+                {
+                    "finish_reason": "length",
+                    "message": {"role": "assistant", "content": "Writing the change now."}
+                },
+                {
+                    "finish_reason": "length",
+                    "message": {"role": "assistant", "tool_calls": tool_calls}
+                }
+            ],
+            "usage": {"completion_tokens": 16000, "prompt_tokens": 611, "total_tokens": 16611}
+        });
+        match answer_from(&response).unwrap().reply {
+            Reply::Acts(acts) => acts.calls,
+            _ => panic!("expected tool calls"),
+        }
+    }
+
+    /// What the model is told about a call, when it is refused.
+    async fn refusal_of(act: Act) -> String {
+        let shop = crate::tools::Sandbox::new(factory_core::Workspace::in_place("/tmp"))
+            .under(factory_core::Permissions::Full);
+        match crate::tools::invoke(&act.tool, act.input, &shop).await {
+            factory_core::ToolOutcome::Refused { reason } => reason,
+            other => panic!("a call that was cut off must not run, got {other:?}"),
+        }
+    }
+
+    /// Copilot stops a whole reply from a Claude model at 16,000 tokens, far
+    /// below the `max_tokens` it was asked for. Only a streamed one may use the
+    /// model's full output limit.
+    #[test]
+    fn cut_off_reply_is_avoided_by_asking_chat_models_to_stream() {
+        let body = request_body("claude-opus-5.6", None, Vec::new(), &[], Some(128_000));
+        assert_eq!(
+            body["stream"],
+            json!(true),
+            "a reply that is not streamed is cut off at 16,000 tokens"
+        );
+        assert_eq!(
+            body["stream_options"]["include_usage"],
+            json!(true),
+            "a streamed reply reports no usage unless asked, and costs are read from it"
+        );
+    }
+
+    /// WO-391: each long command came back as `{}`, and the model was told only
+    /// that `cmd` was missing. So it wrote the same command again, five times.
+    #[tokio::test]
+    async fn cut_off_reply_tells_the_model_why_its_call_did_not_run() {
+        for (tool, left) in [
+            ("bash", json!({})),
+            (
+                "patch",
+                json!({"path": "crates/factory-app/src/self_update.rs"}),
+            ),
+        ] {
+            let act = a_cut_off_reply(&[(tool, left)]).remove(0);
+            let told = refusal_of(act).await;
+            assert!(
+                told.contains("output limit"),
+                "`{tool}` was cut off by the output limit, but the model was told: {told}"
+            );
+        }
+    }
+
+    /// Only the last call can be incomplete, and it can look whole when it is
+    /// not. The ones before it arrived in full and still run.
+    #[tokio::test]
+    async fn cut_off_reply_loses_only_its_last_call() {
+        let whole = json!({"path": "Cargo.toml"});
+        let mut calls = a_cut_off_reply(&[
+            ("read_file", whole.clone()),
+            ("read_file", json!({"path": "/tmp"})),
+        ]);
+        assert_eq!(calls.len(), 2);
+        let last = calls.pop().unwrap();
+        assert_eq!(calls[0].input, whole, "the first call arrived in full");
+        let told = refusal_of(last).await;
+        assert!(
+            told.contains("output limit"),
+            "the last call was cut off by the output limit, but the model was told: {told}"
+        );
+    }
+
+    /// A stream as Copilot sends one: each piece on its own `data:` line.
+    pub(in crate::llm) fn streamed(pieces: &[Value]) -> String {
+        let mut body: String = pieces.iter().map(|p| format!("data: {p}\n\n")).collect();
+        body.push_str("data: [DONE]\n\n");
+        body
+    }
+
+    /// One piece of the first choice.
+    fn piece(delta: Value, finish: Option<&str>) -> Value {
+        json!({ "choices": [{ "index": 0, "delta": delta, "finish_reason": finish }] })
+    }
+
+    /// Claude's pieces, in the order and shape Copilot really sent them:
+    /// thinking, its signature, prose, then two calls numbered from 2.
+    pub(in crate::llm) fn a_streamed_reply() -> Vec<Value> {
+        let call = |index: u64, function: Value| {
+            piece(
+                json!({"content": null, "tool_calls": [{"index": index, "function": function}]}),
+                None,
+            )
+        };
+        let opens = |index: u64, id: &str| {
+            piece(
+                json!({"content": null, "tool_calls": [
+                    {"index": index, "id": id, "type": "function", "function": {"name": "bash"}}
+                ]}),
+                None,
+            )
+        };
+        let mut last = piece(json!({"content": null}), Some("tool_calls"));
+        last["usage"] =
+            json!({"completion_tokens": 193, "prompt_tokens": 406, "total_tokens": 599});
+        vec![
+            piece(
+                json!({"content": null, "role": "assistant", "reasoning_text": ""}),
+                None,
+            ),
+            piece(
+                json!({"content": null, "role": "assistant", "reasoning_text": "Which "}),
+                None,
+            ),
+            piece(
+                json!({"content": null, "role": "assistant", "reasoning_text": "first?"}),
+                None,
+            ),
+            piece(
+                json!({"content": "", "role": "assistant", "reasoning_opaque": "c2ln"}),
+                None,
+            ),
+            piece(json!({"content": "I'll ", "role": "assistant"}), None),
+            piece(json!({"content": "look.", "role": "assistant"}), None),
+            opens(2, "toolu_a"),
+            call(2, json!({"arguments": ""})),
+            call(2, json!({"arguments": "{\"cmd\":"})),
+            call(2, json!({"arguments": " \"echo é\\nls\"}"})),
+            opens(3, "toolu_b"),
+            call(3, json!({"arguments": "{\"cmd\": \"pwd\"}"})),
+            last,
+        ]
+    }
+
+    pub(in crate::llm) fn assert_is_the_streamed_reply(answer: Answer) {
+        assert_eq!(answer.tokens, Some(599));
+        assert_eq!(answer.usage, Some((406, 193)));
+        let Reply::Acts(acts) = answer.reply else {
+            panic!("expected tool calls");
+        };
+        let calls: Vec<_> = acts
+            .calls
+            .iter()
+            .map(|c| (c.id.as_str(), c.tool.as_str(), c.input.clone()))
+            .collect();
+        assert_eq!(
+            calls,
+            [
+                ("toolu_a", "bash", json!({"cmd": "echo é\nls"})),
+                ("toolu_b", "bash", json!({"cmd": "pwd"})),
+            ]
+        );
+        assert_eq!(acts.narration.as_deref(), Some("I'll look."));
+        let reasoning = acts.reasoning.expect("the thinking is kept");
+        assert_eq!(reasoning.text.as_deref(), Some("Which first?"));
+        assert_eq!(reasoning.opaque["reasoning_opaque"], json!("c2ln"));
+    }
+
+    #[test]
+    fn streamed_reply_is_put_back_together() {
+        let whole = chat_from_stream(&streamed(&a_streamed_reply())).unwrap();
+        assert_is_the_streamed_reply(answer_from(&whole).unwrap());
+    }
+
+    /// Gemini opens and finishes a call in one piece, beside its prose.
+    #[test]
+    fn streamed_reply_may_carry_a_whole_call_in_one_piece() {
+        let body = streamed(&[
+            piece(
+                json!({"content": "Now.", "role": "assistant", "tool_calls": [{
+                    "index": 0, "id": "c1", "type": "function",
+                    "function": {"name": "bash", "arguments": "{\"cmd\":\"ls\"}"}
+                }]}),
+                None,
+            ),
+            piece(
+                json!({"content": null, "role": "assistant"}),
+                Some("tool_calls"),
+            ),
+        ]);
+        let Reply::Acts(acts) = answer_from(&chat_from_stream(&body).unwrap())
+            .unwrap()
+            .reply
+        else {
+            panic!("expected tool calls");
+        };
+        assert_eq!(acts.calls[0].input, json!({"cmd": "ls"}));
+        assert_eq!(acts.narration.as_deref(), Some("Now."));
+    }
+
+    /// Half a reply is a lost connection, to be asked for again. None of it may
+    /// be acted on, however complete the calls in it look.
+    #[test]
+    fn streamed_reply_that_breaks_is_asked_for_again() {
+        let mut pieces = a_streamed_reply();
+        pieces.pop();
+        let unfinished = streamed(&pieces);
+        let without_end = unfinished.replace("data: [DONE]\n\n", "");
+        let mid_piece = &without_end[..without_end.len() - 12];
+        let error = json!({"error": {"message": "upstream went away"}});
+        let failed = format!("{without_end}data: {error}\n\n");
+
+        for body in ["", &unfinished, &without_end, mid_piece, &failed] {
+            let err = chat_from_stream(body).expect_err("half a reply is not a reply");
+            assert!(err.is_transient(), "{err}");
+        }
+        let said = chat_from_stream(&failed).unwrap_err().to_string();
+        assert!(said.contains("upstream went away"), "{said}");
+    }
+
+    /// The model's full limit can still be reached, and is reported the same way.
+    #[tokio::test]
+    async fn streamed_reply_can_still_be_cut_off() {
+        let mut pieces = a_streamed_reply();
+        pieces.truncate(pieces.len() - 2);
+        pieces.push(piece(json!({"content": null}), Some("length")));
+        let whole = chat_from_stream(&streamed(&pieces)).unwrap();
+        let Reply::Acts(mut acts) = answer_from(&whole).unwrap().reply else {
+            panic!("expected tool calls");
+        };
+        let last = acts.calls.pop().unwrap();
+        assert_eq!(acts.calls[0].input, json!({"cmd": "echo é\nls"}));
+        assert!(refusal_of(last).await.contains("output limit"));
+    }
+
+    /// A gateway reply with `"choices": []` is not a model that chose to say
+    /// nothing: no choice was delivered at all (WO-62, haiku 4.5 subagents).
+    /// It must be named for what it is, not folded into "empty reply".
+    #[test]
+    fn a_reply_with_no_choices_is_reported_as_such() {
+        let response = serde_json::json!({
+            "choices": [],
+            "usage": {"completion_tokens": 2, "prompt_tokens": 9355, "total_tokens": 9357},
+            "model": "claude-haiku-4.5"
+        });
+        let err = answer_from(&response).expect_err("no choices is an error");
+        let said = err.to_string();
+        assert!(
+            said.contains("no choices") && !said.contains("empty reply"),
+            "a reply carrying no choices must say so: {said}"
+        );
+        assert!(err.is_transient());
+    }
+
+    /// The `usage` block is the only honest source of how full the window is,
+    /// and like the rest of the `/chat/completions` shape it is not ours and
+    /// cannot fail at compile time.
+    ///
+    /// The absent case is the one that matters. `None` means "no bar"; a `0`
+    /// would be drawn as an empty window, which is a *claim* about a
+    /// conversation that may in fact be nearly full -- the exact misreading the
+    /// bar exists to prevent.
+    #[test]
+    fn how_full_the_window_is_comes_from_the_reply_or_not_at_all() {
+        let with_total = serde_json::json!({
+            "usage": {"prompt_tokens": 900, "completion_tokens": 100, "total_tokens": 1000}
+        });
+        assert_eq!(
+            tokens_used(&with_total),
+            Some(1000),
+            "the total is what the next turn will resend, so it is what fills the window"
+        );
+
+        let prompt_only = serde_json::json!({"usage": {"prompt_tokens": 900}});
+        assert_eq!(tokens_used(&prompt_only), Some(900));
+        assert_eq!(
+            usage_of(&serde_json::json!({"usage": {"prompt_tokens": 9, "completion_tokens": 2}})),
+            Some((9, 2))
+        );
+        assert_eq!(
+            usage_of(&serde_json::json!({"usage": {"input_tokens": 10, "output_tokens": 5}})),
+            Some((10, 5))
+        );
+
+        assert_eq!(
+            tokens_used(&serde_json::json!({"choices": []})),
+            None,
+            "a reply that says nothing about usage must yield no reading, not zero"
+        );
+    }
+}

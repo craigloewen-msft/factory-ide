@@ -104,6 +104,7 @@ the factory adds):
 | auto run starting a stuck stage again | `stop::restart_due`, `Event::AutoRestarted`, `WorkItem::restarts` |
 | a project not taken in | `UncoveredProject`, `intake::uncovered` |
 | a language | `Language` |
+| a model server | `ModelServer`, `llm/custom.rs` |
 
 The crates are `factory-*` as of 1.0 (DEV-PLAN M0.7). `Kingdom` and `City` are
 historical type names that stay: they are in every signature and in the JSON
@@ -145,7 +146,8 @@ How the agent loop works is in [`docs/agent-loop.md`](docs/agent-loop.md); a
 plan can be given a network or a machine of its own
 ([`architecture.md`](docs/architecture.md#how-far-a-plan-is-walled-off)) and a
 project or the user can declare shared resources it reaches
-([`shared-resources.md`](docs/shared-resources.md)).
+([`shared-resources.md`](docs/shared-resources.md)). The user can add model
+servers of his own, such as Ollama ([`models.md`](docs/models.md)).
 
 **Why one crate builds two targets.** `factory-app` compiles twice: natively
 with `--features ssr` into the Axum server, and to `wasm32` with
@@ -170,6 +172,8 @@ setting still reads its older `KINGDOM_*` name (`profile::env`):
   settings.json                durable settings: last folder, model, effort, project filter
   services.toml                shared resources the user keeps for every project
   sources.toml                 where requests come from, and the triage model
+  models.toml                  model servers of the user's own, such as Ollama
+  model-servers.json           what each of those last offered
   kingdoms/<key>/
     kingdom.json               which root this folder is for
     isolation.json             project defaults edited on Plant & resources

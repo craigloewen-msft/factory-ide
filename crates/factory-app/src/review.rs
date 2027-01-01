@@ -835,13 +835,15 @@ async fn untracked(root: &Path) -> (Vec<ChangedFile>, bool) {
 /// `kingdoms/` or `realms/`, and only the profile's own records under it are
 /// dropped, so a project's own `.factory/lines/` and charter still count.
 fn untracked_paths<'a>(root: &Path, raw: &'a str) -> Vec<&'a str> {
-    const RECORDS: [&str; 6] = [
+    const RECORDS: [&str; 8] = [
         "kingdoms",
         "realms",
         "archive",
         "settings.json",
         "services.toml",
         "sources.toml",
+        "models.toml",
+        "model-servers.json",
     ];
     let mut profiles: HashMap<std::path::PathBuf, bool> = HashMap::new();
     raw.split('\0')

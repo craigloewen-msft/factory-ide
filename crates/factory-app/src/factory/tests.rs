@@ -139,6 +139,7 @@ async fn direct_launch_uses_the_latest_default_unless_the_user_overrode_it() {
         let catalogue = ModelCatalogue {
             options: vec![option("mock", false)],
             default_id: "mock".into(),
+            pinned_offline: false,
             credential: CredentialState::Ready,
             detail: String::new(),
         };
@@ -291,6 +292,7 @@ async fn a_later_override_does_not_name_the_run_or_its_other_actions() {
     let catalogue = ModelCatalogue {
         options: vec![option("astra", false), option("opus", true)],
         default_id: "opus".into(),
+        pinned_offline: false,
         credential: CredentialState::Ready,
         detail: String::new(),
     };

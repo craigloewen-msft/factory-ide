@@ -113,6 +113,7 @@ mod tests {
                 },
             ],
             default_id: "copilot/claude-opus-5".into(),
+            pinned_offline: false,
             credential: CredentialState::Ready,
             detail: String::new(),
         }

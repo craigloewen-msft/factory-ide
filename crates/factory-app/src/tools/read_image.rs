@@ -7,7 +7,7 @@
 //!
 //! Unlike every other tool here, the result of this one is not words. See
 //! [`factory_core::ToolOutcome::seen`] for why images travel beside the text
-//! rather than inside it, and `llm/copilot.rs` for how they reach a model that
+//! rather than inside it, and `llm/chat.rs` for how they reach a model that
 //! can actually see.
 //!
 //! It also names the file it read, so the *user* sees the picture in the

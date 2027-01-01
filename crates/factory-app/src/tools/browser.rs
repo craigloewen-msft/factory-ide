@@ -369,7 +369,7 @@ impl Tool for BrowserTakeScreenshot {
                     // deciding; it is a round trip with a foregone conclusion,
                     // and 27 of them fell inside four plans alone.
                     //
-                    // Nothing about the *weight* changes. `copilot::shown` puts
+                    // Nothing about the *weight* changes. `chat::shown` puts
                     // an image on the wire only while it is within
                     // `RECENT_REPLIES`, so a picture delivered here decays
                     // exactly as one delivered by `read_image` did -- it simply

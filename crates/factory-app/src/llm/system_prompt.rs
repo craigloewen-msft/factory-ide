@@ -291,7 +291,7 @@ const MERMAID: &str = "The factory renders Markdown mermaid code fences as diagr
 ///
 /// No Phoenix counterpart, kept for the same reason [`shared_machine_block`] is: it
 /// states a fact about *Kingdom's* transport rather than improving on Phoenix's
-/// wording. `copilot::armed` sets `parallel_tool_calls` and its comment already
+/// wording. `chat::request_body` sets `parallel_tool_calls` and its comment already
 /// says what that buys -- "(N-1) round trips whenever the model recognises a
 /// batch as independent... every round resends the entire transcript, so a round
 /// avoided is the whole conversation not re-sent." The capability was armed and
@@ -1458,7 +1458,7 @@ mod tests {
     ///
     /// The [`shared_machine_block`] case rather than the `label`/`since` case: no
     /// Phoenix counterpart, kept because it states a fact about Kingdom's own
-    /// transport. `copilot::armed` sets `parallel_tool_calls` and nothing had
+    /// transport. `chat::request_body` sets `parallel_tool_calls` and nothing had
     /// ever asked a model to use it -- four real plans averaged 1.20 tool calls
     /// per round, with 84% of rounds carrying exactly one.
     ///
