@@ -454,7 +454,9 @@ The heart of "lights-out" is that the builder cannot grade its own homework.
   checked. Locally this is rebase → re-check → fast-forward; with PR transport
   it's a PR through the same queue. A project whose default branch takes only
   pull requests always goes that way, nothing lands on the local branch, and the
-  user merges it: until he does, the item is shipped but awaiting merge. A stop before the work lands keeps it from
+  user merges it: until he does, the item is shipped but awaiting merge. Where
+  Ship merges a pull request itself, it waits for the checks GitHub requires, and
+  names the others without waiting for them. A stop before the work lands keeps it from
   landing. One that comes later does not undo it: the item is shipped once Ship
   finishes, and resuming an item whose work has landed never ships it again.
 - **Watch** stays open for the line's window, which starts at the merge. Signals are: issue reopened,

@@ -1462,8 +1462,9 @@ async fn push_target(
 /// What [`catch_up_pull_request`] did.
 #[derive(Debug, PartialEq, Eq)]
 pub enum CatchUp {
-    /// The base merged in cleanly and the result was pushed to the branch.
-    Pushed,
+    /// The base merged in cleanly and the result was pushed to the branch,
+    /// which is now at this commit.
+    Pushed(String),
     /// The base conflicts with the branch on these files; nothing was pushed.
     Conflicts(Vec<String>),
     /// It could not be tried, and why.
@@ -1518,7 +1519,7 @@ pub async fn catch_up_pull_request(
         )
         .await?;
         if is_ancestor(&checkout, &base_ref, "HEAD").await {
-            return Ok(CatchUp::Pushed);
+            return Ok(CatchUp::Pushed(head_of(&checkout).await?));
         }
         let message = format!("Merge {base} into {}", pr.head);
         if git(
@@ -1543,7 +1544,7 @@ pub async fn catch_up_pull_request(
         }
         let refspec = format!("HEAD:refs/heads/{}", pr.head);
         Ok(match push(&checkout, &target, &refspec).await {
-            Ok(()) => CatchUp::Pushed,
+            Ok(()) => CatchUp::Pushed(head_of(&checkout).await?),
             Err(said) => CatchUp::Refused(format!(
                 "Merging {base} into `{}` worked, but the push was refused:\n{said}",
                 pr.head
@@ -5311,7 +5312,7 @@ mod tests {
         let got = catch_up_pull_request(root, &pull_seven(&sha), "main", "WO-1")
             .await
             .unwrap();
-        assert_eq!(got, CatchUp::Pushed);
+        assert!(matches!(got, CatchUp::Pushed(_)), "{got:?}");
         let tip = git_bare(&remote, &["rev-parse", "author"]).await.unwrap();
         let main = git_bare(&remote, &["rev-parse", "main"]).await.unwrap();
         assert!(git_bare(

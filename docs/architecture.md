@@ -1015,6 +1015,23 @@ branch would never be the one GitHub ends up with, and the two would diverge. So
 If GitHub cannot be asked, Ship stops rather than guess. A user who cannot push
 to the repository, and a security advisory's fix, land locally as before.
 
+**Merging a pull request that waits on checks.** Ship approves a pull request
+once, for the commit its branch is at, and merges only that commit
+(`--match-head-commit`). Where the repository allows auto-merge, GitHub does the
+waiting. Where it does not, GitHub refuses the merge until the required checks
+pass, so `ship_pull_request` polls and asks again. `github::required_checks`
+reads which those are from both branch protection and rulesets, because each
+leaves out the other's, and includes checks that have not reported.
+
+- It stops when a required check fails for good or needs somebody to act, when a
+  review is missing, when new commits arrive, after three refusals in a row with
+  no check left to wait for, or after `MERGE_PATIENCE` (3 hours). The reason
+  names the check. A failed check sends a fix back to Build, as before.
+- A check that is not required is named on the order and never waited for, even
+  when it failed.
+- If GitHub will not say what is required, every check counts as required.
+- The project's merge queue is held throughout, so its other orders wait.
+
 **Landing over uncommitted edits.** The landing sets the user's own edits aside
 and puts them back (`git merge --autostash`). Git exits 0 even when that
 conflicts, so `worktree::land` first merges the edits with the incoming commit in

@@ -655,14 +655,151 @@ pub(crate) fn pull_request_to_merge(item: &WorkItem) -> Option<u64> {
 }
 
 /// How often a merge waiting on GitHub is checked, and for how long.
-const MERGE_POLL: std::time::Duration = std::time::Duration::from_secs(30);
+const MERGE_POLL: std::time::Duration = if cfg!(test) {
+    std::time::Duration::from_millis(50)
+} else {
+    std::time::Duration::from_secs(30)
+};
+const MERGE_PATIENCE: std::time::Duration = std::time::Duration::from_secs(3 * 60 * 60);
+/// How many times in a row GitHub may refuse the merge with no check left to
+/// wait for. More than once, because it can lag behind what has just changed.
+const MAX_REFUSALS: u32 = 3;
+/// How many polls GitHub gets to show a commit that was just pushed.
+const HEAD_POLLS: u32 = 10;
 /// How many times Ship brings a pull request up to date before giving up.
 const MAX_UPDATES: u32 = 3;
 
 /// How many times Ship re-runs checks that failed on something other than
 /// the code -- a rate limit, the network -- before it hands the failure on.
 const MAX_RERUNS: u32 = 2;
-const MERGE_PATIENCE: std::time::Duration = std::time::Duration::from_secs(3 * 60 * 60);
+
+/// Where Ship's request to merge a pull request stands.
+enum Ask {
+    /// Not made yet for the commit its branch is at.
+    First,
+    /// GitHub took it, and merges once it can.
+    Accepted,
+    /// GitHub refused it this many `times` in a row with no check to wait
+    /// for, last for this reason.
+    Refused { times: u32, why: String },
+}
+
+/// What Ship does next about a pull request with nothing for it to clear.
+#[derive(Debug, PartialEq, Eq)]
+enum Next {
+    /// Ask GitHub to merge it.
+    Ask,
+    /// Look again at the next poll.
+    Wait,
+    /// Waiting will not help.
+    Stop(String),
+}
+
+/// Whether `check` has to pass. Every check does where GitHub would not say
+/// which are `required`.
+fn is_required(required: Option<&[String]>, check: &str) -> bool {
+    required.is_none_or(|names| names.iter().any(|n| n == check))
+}
+
+/// The checks on `pull` a merge does, or does not, need, each with how it
+/// stands: `None` is one GitHub requires that has not reported.
+fn standings<'a>(
+    pull: &'a crate::github::Pull,
+    required: Option<&'a [String]>,
+    needed: bool,
+) -> std::collections::BTreeMap<&'a str, Option<crate::github::Standing>> {
+    let mut out = std::collections::BTreeMap::new();
+    if needed {
+        out.extend(required.into_iter().flatten().map(|n| (n.as_str(), None)));
+    }
+    for (name, standing) in &pull.checks {
+        if is_required(required, name) == needed {
+            let worst = out.entry(name.as_str()).or_insert(None);
+            *worst = (*worst).max(Some(*standing));
+        }
+    }
+    out
+}
+
+/// The checks a merge does, or does not, need that have not passed, in words.
+/// Empty when there are none.
+fn outstanding(pull: &crate::github::Pull, required: Option<&[String]>, needed: bool) -> String {
+    use crate::github::Standing;
+    standings(pull, required, needed)
+        .into_iter()
+        .filter_map(|(name, standing)| {
+            let how = match standing {
+                None => "has not reported",
+                Some(Standing::Pending) => "is still running",
+                Some(Standing::NeedsAction) => "needs somebody to act on it",
+                Some(Standing::Failed) => "failed",
+                Some(Standing::Passed) => return None,
+            };
+            Some(format!("`{name}` {how}"))
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// What to do about pull request `number`, approved but refused a merge
+/// `times` in a row, last for the reason `why`. Failed required checks are
+/// dealt with before this is asked.
+fn after_refusal(
+    number: u64,
+    pull: &crate::github::Pull,
+    required: Option<&[String]>,
+    times: u32,
+    why: &str,
+) -> Next {
+    use crate::github::Standing;
+    let settle = |what: String| Next::Stop(format!("{what} Settle that on GitHub, then retry."));
+    if pull.draft {
+        return settle(format!(
+            "GitHub will not merge #{number}, because it is a draft."
+        ));
+    }
+    // GitHub can take a moment to count the approval it was just given.
+    let review = match pull.review.as_str() {
+        "REVIEW_REQUIRED" => Some("it still needs an approving review"),
+        "CHANGES_REQUESTED" => Some("a reviewer has requested changes"),
+        _ => None,
+    };
+    if let Some(review) = review {
+        return if times < MAX_REFUSALS {
+            Next::Ask
+        } else {
+            settle(format!("GitHub will not merge #{number}: {review}."))
+        };
+    }
+    let checks = outstanding(pull, required, true);
+    if checks.is_empty() {
+        return if times < MAX_REFUSALS {
+            Next::Ask
+        } else {
+            Next::Stop(why.to_string())
+        };
+    }
+    let needed = standings(pull, required, true);
+    if needed.values().any(|s| *s == Some(Standing::NeedsAction)) {
+        return settle(format!(
+            "#{number} is approved, but GitHub will not merge it. Checks it needs: {checks}."
+        ));
+    }
+    Next::Wait
+}
+
+/// Why Ship gives up on pull request `number` once [`MERGE_PATIENCE`] is over.
+fn out_of_patience(number: u64, pull: &crate::github::Pull, required: Option<&[String]>) -> String {
+    let checks = match outstanding(pull, required, true) {
+        c if c.is_empty() => String::new(),
+        c => format!(" Checks it needs: {c}."),
+    };
+    format!(
+        "#{number} is approved, but GitHub has not merged it after {} hours.{checks} Retry to \
+         look again.",
+        MERGE_PATIENCE.as_secs() / 3600
+    )
+}
 
 /// Ships a pull request: pushes a fix's work to its branch, approves it and
 /// asks GitHub to merge it with the user's `gh`, waits until it has, then
@@ -706,6 +843,8 @@ async fn ship_pull_request(item: &WorkItem, number: u64) -> Event {
         .cloned();
     let id = &item.id;
     let doing = |what: String| super::engine::note_doing(id, Some(what));
+    // The commit the pull request's branch was last pushed to from here.
+    let mut pushed_to: Option<String> = None;
 
     // 1. A fix goes to the pull request's branch first.
     if item.fixes.is_some() && !settled {
@@ -733,6 +872,12 @@ async fn ship_pull_request(item: &WorkItem, number: u64) -> Event {
         match pushed {
             Ok(finish @ (Finish::Settled(_) | Finish::CleanupPending(..))) => {
                 note_warning(id, &finish);
+                if let Finish::Settled(factory_core::Outcome::Pushed { commit, .. })
+                | Finish::CleanupPending(factory_core::Outcome::Pushed { commit, .. }, _) =
+                    &finish
+                {
+                    pushed_to = Some(commit.clone());
+                }
                 let _ = crate::api::conclude(&run, &workspace, &root, None, finish).await;
             }
             Ok(Finish::Diverged(why)) => {
@@ -770,37 +915,81 @@ async fn ship_pull_request(item: &WorkItem, number: u64) -> Event {
         return Event::Shipped { commit, into };
     }
 
-    // 2. Approve it and ask GitHub to merge it.
-    doing(format!("approving #{number} and asking GitHub to merge it"));
-    super::engine::note_command_started(
-        id,
-        "ship: approve and merge",
-        "gh pr review + gh pr merge",
-    );
-    let asked = {
-        let _whole = crate::self_update::unbreakable().await;
-        crate::github::approve_and_merge(&city_root, number).await
+    // 2. Approve it, ask GitHub to merge it, and watch until it has. Where
+    // the repository has auto-merge off, GitHub refuses until the required
+    // checks have passed, so ask again then.
+    let mut pull = match crate::github::read_pull(&city_root, number).await {
+        Ok(pull) => pull,
+        Err(why) => return Event::ShipRefused { why },
     };
-    super::engine::note_command_finished(id, Some(i32::from(asked.is_err())));
-    // A pull request that conflicts or is behind comes back unapproved, and
-    // is approved and merged once Ship has cleared that.
-    let mut merge_asked = asked.as_ref().is_ok_and(crate::github::should_approve);
-    let mut state = match asked {
-        Ok(state) => state,
-        // GitHub may refuse to merge, or even queue, a pull request that
-        // conflicts or is behind; clear that below and ask again.
-        Err(why) => match crate::github::pull_state(&city_root, number).await {
-            Ok(state @ PullState::Open { blocked: Some(_) }) => state,
-            _ => return Event::ShipRefused { why },
-        },
-    };
-
-    // 3. Watch until it has merged: auto-merge waits on required checks.
     let mut started = std::time::Instant::now();
     let mut updates = 0;
     let mut reruns = 0;
-    while let PullState::Open { blocked } = state {
+    // The commit approved. An approval outlives the commit it was for, so
+    // only one whose head is final gets it, and only that one is merged.
+    let mut approved: Option<String> = None;
+    let mut ask = Ask::First;
+    // The head an update or a cleared conflict replaces, until GitHub shows
+    // another.
+    let mut left: Option<String> = None;
+    let mut unseen = 0;
+    let mut required: Option<Vec<String>> = None;
+    let mut unsure = false;
+    let mut told = String::new();
+    while let PullState::Open { blocked } = pull.state.clone() {
+        let mut waiting = format!("waiting for GitHub to merge #{number}");
+        if pushed_to.as_ref() == Some(&pull.head) {
+            pushed_to = None;
+        }
+        if left.as_ref() != Some(&pull.head) {
+            left = None;
+        }
         match blocked {
+            _ if approved.as_ref().is_some_and(|a| *a != pull.head) => {
+                let still = match ask {
+                    Ask::Accepted => " GitHub may still merge it, because it was asked to.",
+                    _ => "",
+                };
+                return Event::ShipRefused {
+                    why: format!(
+                        "New commits were pushed to #{number} after it was approved, so it was \
+                         not merged from here.{still} Look at them, then retry to approve it as \
+                         it is now."
+                    ),
+                };
+            }
+            // What it says about that branch would be the old commit's.
+            _ if left.is_some() && unseen < HEAD_POLLS => {
+                unseen += 1;
+                waiting = format!("waiting for GitHub to show the latest commit on #{number}");
+            }
+            Some(Blocked::Conflicting) => {
+                match resolve_conflicts(item, number, pr.as_ref(), &city_root).await {
+                    Ok(commit) => {
+                        left = (commit != pull.head).then(|| pull.head.clone());
+                        pushed_to = Some(commit);
+                    }
+                    Err(answer) => return *answer,
+                }
+                unseen = 0;
+                approved = None;
+                ask = Ask::First;
+            }
+            // Likewise after a fix, except for a conflict: that is read from
+            // the branches themselves.
+            _ if pushed_to.is_some() && unseen < HEAD_POLLS => {
+                unseen += 1;
+                waiting = format!("waiting for GitHub to show the latest commit on #{number}");
+            }
+            _ if pushed_to.is_some() => {
+                return Event::ShipRefused {
+                    why: format!(
+                        "#{number} does not show the commit Ship pushed to it, so it was not \
+                         approved. Somebody may have pushed after it. Look at it on GitHub, \
+                         then retry."
+                    ),
+                };
+            }
             Some(Blocked::Behind) if updates >= MAX_UPDATES => {
                 return Event::ShipRefused {
                     why: format!(
@@ -831,117 +1020,150 @@ async fn ship_pull_request(item: &WorkItem, number: u64) -> Event {
                     id,
                     format!("#{number} was behind its base; asked GitHub to update it."),
                 );
+                left = Some(pull.head.clone());
+                unseen = 0;
+                approved = None;
+                ask = Ask::First;
             }
-            Some(Blocked::Conflicting) => {
-                if let Some(answer) = resolve_conflicts(item, number, pr.as_ref(), &city_root).await
-                {
-                    return answer;
-                }
-            }
-            Some(Blocked::ChecksFailed(failed)) => {
-                let mut evidence = String::new();
-                let mut transient = true;
-                let mut runs = Vec::new();
-                for check in &failed {
-                    let log = match check.run_id {
-                        Some(run_id) => {
-                            runs.push(run_id);
-                            crate::github::failed_log(&city_root, run_id)
-                                .await
-                                .unwrap_or_default()
+            blocked => {
+                if required.is_none() {
+                    match crate::github::required_checks(&city_root, &pull.base).await {
+                        Ok(names) => required = Some(names),
+                        Err(why) if !unsure => {
+                            unsure = true;
+                            note(
+                                id,
+                                format!(
+                                    "GitHub did not say which checks #{number} needs, so Ship \
+                                     takes every one as required. {why}"
+                                ),
+                            );
                         }
-                        None => String::new(),
-                    };
-                    transient &=
-                        check.run_id.is_some() && crate::github::is_transient_failure(&log);
-                    evidence.push_str(&format!("\n\n{} failed: {}\n{log}", check.name, check.url));
-                }
-                let names = failed
-                    .iter()
-                    .map(|c| c.name.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                if transient && reruns < MAX_RERUNS {
-                    reruns += 1;
-                    runs.sort_unstable();
-                    runs.dedup();
-                    doing(format!("re-running {names} on #{number}"));
-                    super::engine::note_command_started(
-                        id,
-                        "ship: re-run checks",
-                        "gh run rerun --failed",
-                    );
-                    let mut asked = Ok(());
-                    for run_id in runs {
-                        asked = asked.and(crate::github::rerun_failed(&city_root, run_id).await);
+                        Err(_) => {}
                     }
-                    super::engine::note_command_finished(id, Some(i32::from(asked.is_err())));
-                    if let Err(e) = asked {
-                        return Event::ShipRefused {
-                            why: format!("{names} failed on #{number} for a reason outside the code, and GitHub would not re-run it: {e}{evidence}"),
-                        };
-                    }
-                    note(
-                        id,
-                        format!("{names} failed on #{number} for a reason outside the code (a rate limit or the network); asked GitHub to re-run it."),
-                    );
-                    started = std::time::Instant::now();
-                } else if transient {
-                    return Event::ShipRefused {
-                        why: format!("{names} on #{number} still fails for a reason outside the code after {MAX_RERUNS} re-runs. Look at the CI service, then retry.{evidence}"),
-                    };
-                } else if item.fixes.is_some() {
-                    return Event::ShipNeedsRework {
-                        why: format!("{names} failed on #{number}. Fix what it reports.{evidence}"),
-                        results: Vec::new(),
-                    };
-                } else {
-                    return Event::ShipRefused {
-                        why: format!(
-                            "{names} failed on #{number}, so GitHub will not merge it.{evidence}"
-                        ),
-                    };
                 }
-            }
-            None if !merge_asked => {
-                super::engine::note_command_started(id, "ship: merge", "gh pr merge");
-                let asked = {
-                    let _whole = crate::self_update::unbreakable().await;
-                    crate::github::approve_and_merge(&city_root, number).await
+                let required = required.as_deref();
+                let mut failed = match blocked {
+                    Some(Blocked::ChecksFailed(failed)) => failed,
+                    _ => Vec::new(),
                 };
-                super::engine::note_command_finished(id, Some(i32::from(asked.is_err())));
-                match asked {
-                    Ok(_) => merge_asked = true,
-                    Err(why) => return Event::ShipRefused { why },
+                failed.retain(|c| is_required(required, &c.name));
+                let checks = outstanding(&pull, required, true);
+                let optional = outstanding(&pull, required, false);
+                let next = match &ask {
+                    _ if !failed.is_empty() => {
+                        if let Some(answer) =
+                            rerun_or_give_up(item, number, &city_root, &failed, &mut reruns).await
+                        {
+                            return answer;
+                        }
+                        started = std::time::Instant::now();
+                        Next::Wait
+                    }
+                    Ask::Accepted => Next::Wait,
+                    // Asked whatever its checks say: `--auto` waits on them.
+                    Ask::First => Next::Ask,
+                    Ask::Refused { times, why } => {
+                        after_refusal(number, &pull, required, *times, why)
+                    }
+                };
+                match next {
+                    Next::Stop(why) => return Event::ShipRefused { why },
+                    Next::Wait => {
+                        if let Ask::Refused { times, .. } = &mut ask {
+                            *times = 0;
+                        }
+                        if !checks.is_empty() {
+                            waiting.push_str(&format!(". Checks it needs: {checks}"));
+                        }
+                    }
+                    Next::Ask => {
+                        if approved.is_none() {
+                            doing(format!("approving #{number}"));
+                            super::engine::note_command_started(
+                                id,
+                                "ship: approve",
+                                "gh pr review",
+                            );
+                            let done = {
+                                let _whole = crate::self_update::unbreakable().await;
+                                crate::github::approve(&city_root, number).await
+                            };
+                            super::engine::note_command_finished(
+                                id,
+                                Some(i32::from(done.is_err())),
+                            );
+                            if let Err(why) = done {
+                                return Event::ShipRefused { why };
+                            }
+                            approved = Some(pull.head.clone());
+                        }
+                        if !optional.is_empty() && told != optional {
+                            note(
+                                id,
+                                format!(
+                                    "Asking GitHub to merge #{number} without waiting for \
+                                     checks it does not require: {optional}."
+                                ),
+                            );
+                            told.clone_from(&optional);
+                        }
+                        doing(format!("asking GitHub to merge #{number}"));
+                        super::engine::note_command_started(id, "ship: merge", "gh pr merge");
+                        let asked = {
+                            let _whole = crate::self_update::unbreakable().await;
+                            crate::github::merge(&city_root, number, &pull.head).await
+                        };
+                        super::engine::note_command_finished(id, Some(i32::from(asked.is_err())));
+                        match asked {
+                            Ok(()) => {
+                                ask = Ask::Accepted;
+                                // Most often it has merged by now.
+                                if let Ok(now) = crate::github::read_pull(&city_root, number).await
+                                {
+                                    pull = now;
+                                }
+                                continue;
+                            }
+                            Err(why) => {
+                                let times = match ask {
+                                    Ask::Refused { times, .. } => times + 1,
+                                    _ => 1,
+                                };
+                                ask = Ask::Refused { times, why };
+                                waiting = format!("GitHub would not merge #{number} yet");
+                                if !checks.is_empty() {
+                                    waiting.push_str(&format!(". Checks it needs: {checks}"));
+                                }
+                            }
+                        }
+                    }
+                }
+                if !optional.is_empty() {
+                    waiting.push_str(&format!(". Not required: {optional}"));
                 }
             }
-            None => {}
         }
-        if started.elapsed() > MERGE_PATIENCE {
-            return Event::ShipRefused {
-                why: format!(
-                    "#{number} is approved and set to merge, but GitHub has not merged it \
-                     yet -- most likely its checks are still running or failed. Retry to \
-                     look again."
-                ),
-            };
-        }
-        doing(format!(
-            "waiting for GitHub to merge #{number} (its checks may be running)"
-        ));
-        tokio::time::sleep(MERGE_POLL).await;
-        if !super::engine::item(id).is_some_and(|i| i.state == ItemState::Running) {
-            return Event::ShipRefused {
-                why: "Stopped while waiting for the merge.".into(),
-            };
-        }
-        state = match crate::github::pull_state(&city_root, number).await {
-            Ok(s) => s,
+        doing(waiting);
+        pull = loop {
+            if started.elapsed() > MERGE_PATIENCE {
+                return Event::ShipRefused {
+                    why: out_of_patience(number, &pull, required.as_deref()),
+                };
+            }
+            tokio::time::sleep(MERGE_POLL).await;
+            if !super::engine::item(id).is_some_and(|i| i.state == ItemState::Running) {
+                return Event::ShipRefused {
+                    why: "Stopped while waiting for the merge.".into(),
+                };
+            }
             // A gh hiccup is no answer; look again next time.
-            Err(_) => PullState::OPEN,
+            if let Ok(now) = crate::github::read_pull(&city_root, number).await {
+                break now;
+            }
         };
     }
-    let (commit, into) = match state {
+    let (commit, into) = match pull.state {
         PullState::Merged { commit, into } => (commit, into),
         _ => {
             return Event::ShipRefused {
@@ -951,7 +1173,7 @@ async fn ship_pull_request(item: &WorkItem, number: u64) -> Event {
     };
 
     let _whole = crate::self_update::unbreakable().await;
-    // 4. Locally: the review's checkout goes, and the base catches up.
+    // 3. Locally: the review's checkout goes, and the base catches up.
     if item.fixes.is_none() && !settled {
         crate::terminal::shutdown(&run);
         crate::namespaces::shutdown(&run);
@@ -976,6 +1198,85 @@ async fn ship_pull_request(item: &WorkItem, number: u64) -> Event {
     Event::Shipped { commit, into }
 }
 
+/// Checks pull request `number` needs have `failed`. Asks GitHub to re-run
+/// them where the cause was outside the code, and returns `None` to keep
+/// waiting. Otherwise a fix goes back to Build, and anything else stops.
+async fn rerun_or_give_up(
+    item: &WorkItem,
+    number: u64,
+    city_root: &Path,
+    failed: &[crate::github::FailedCheck],
+    reruns: &mut u32,
+) -> Option<Event> {
+    let id = &item.id;
+    let mut evidence = String::new();
+    let mut transient = true;
+    let mut runs = Vec::new();
+    for check in failed {
+        let log = match check.run_id {
+            Some(run_id) => {
+                runs.push(run_id);
+                crate::github::failed_log(city_root, run_id)
+                    .await
+                    .unwrap_or_default()
+            }
+            None => String::new(),
+        };
+        transient &= check.run_id.is_some() && crate::github::is_transient_failure(&log);
+        evidence.push_str(&format!("\n\n{} failed: {}\n{log}", check.name, check.url));
+    }
+    let names = failed
+        .iter()
+        .map(|c| c.name.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+    if transient && *reruns < MAX_RERUNS {
+        *reruns += 1;
+        runs.sort_unstable();
+        runs.dedup();
+        super::engine::note_doing(id, Some(format!("re-running {names} on #{number}")));
+        super::engine::note_command_started(id, "ship: re-run checks", "gh run rerun --failed");
+        let mut asked = Ok(());
+        for run_id in runs {
+            asked = asked.and(crate::github::rerun_failed(city_root, run_id).await);
+        }
+        super::engine::note_command_finished(id, Some(i32::from(asked.is_err())));
+        if let Err(e) = asked {
+            return Some(Event::ShipRefused {
+                why: format!(
+                    "{names} failed on #{number} for a reason outside the code, and GitHub \
+                     would not re-run it: {e}{evidence}"
+                ),
+            });
+        }
+        note(
+            id,
+            format!(
+                "{names} failed on #{number} for a reason outside the code (a rate limit or the \
+                 network); asked GitHub to re-run it."
+            ),
+        );
+        return None;
+    }
+    Some(if transient {
+        Event::ShipRefused {
+            why: format!(
+                "{names} on #{number} still fails for a reason outside the code after \
+                 {MAX_RERUNS} re-runs. Look at the CI service, then retry.{evidence}"
+            ),
+        }
+    } else if item.fixes.is_some() {
+        Event::ShipNeedsRework {
+            why: format!("{names} failed on #{number}. Fix what it reports.{evidence}"),
+            results: Vec::new(),
+        }
+    } else {
+        Event::ShipRefused {
+            why: format!("{names} failed on #{number}, so GitHub will not merge it.{evidence}"),
+        }
+    })
+}
+
 /// Puts what a finished landing left for the user on `id`'s trail. The run's
 /// own log has it too, but the order is what he reads.
 fn note_warning(id: &factory_core::WorkItemId, finish: &crate::worktree::Finish) {
@@ -998,8 +1299,8 @@ pub(super) fn note(id: &factory_core::WorkItemId, text: String) {
 }
 
 /// Pull request `number` conflicts with its base on GitHub. Merges the base
-/// into its branch and pushes that when it goes cleanly, and returns `None`
-/// to keep waiting. A real conflict sends a fix back to Build to resolve,
+/// into its branch and pushes that when it goes cleanly, and returns the commit
+/// that is now its head. A real conflict sends a fix back to Build to resolve,
 /// where the line shows the resolution before it ships again; someone
 /// else's pull request, which the factory has no work on, stops for its
 /// author.
@@ -1008,12 +1309,12 @@ async fn resolve_conflicts(
     number: u64,
     pr: Option<&factory_core::PullRequestRef>,
     city_root: &Path,
-) -> Option<Event> {
+) -> Result<String, Box<Event>> {
     let id = &item.id;
     let Some(pr) = pr else {
-        return Some(Event::ShipRefused {
+        return Err(Box::new(Event::ShipRefused {
             why: format!("#{number} has merge conflicts on GitHub, and the factory does not know its branch to fix them."),
-        });
+        }));
     };
     super::engine::note_doing(
         id,
@@ -1033,11 +1334,11 @@ async fn resolve_conflicts(
         id,
         Some(i32::from(!matches!(
             tried,
-            Ok(crate::worktree::CatchUp::Pushed)
+            Ok(crate::worktree::CatchUp::Pushed(_))
         ))),
     );
     match tried {
-        Ok(crate::worktree::CatchUp::Pushed) => {
+        Ok(crate::worktree::CatchUp::Pushed(commit)) => {
             note(
                 id,
                 format!(
@@ -1045,7 +1346,7 @@ async fn resolve_conflicts(
                     pr.base, pr.base
                 ),
             );
-            None
+            Ok(commit)
         }
         Ok(crate::worktree::CatchUp::Conflicts(files)) => {
             let list = files.iter().map(|f| format!("  {f}\n")).collect::<String>();
@@ -1054,7 +1355,7 @@ async fn resolve_conflicts(
                  Merge {} into `{}`, resolve them and push.\n\nConflicting files:\n{list}",
                 pr.base, pr.base, pr.head
             );
-            Some(if item.fixes.is_some() {
+            Err(Box::new(if item.fixes.is_some() {
                 Event::ShipNeedsRework {
                     why,
                     results: Vec::new(),
@@ -1063,16 +1364,16 @@ async fn resolve_conflicts(
                 Event::ShipRefused {
                     why: format!("{why}\nThis is someone else's pull request, so its author must resolve them."),
                 }
-            })
+            }))
         }
-        Ok(crate::worktree::CatchUp::Refused(why)) => Some(Event::ShipRefused {
+        Ok(crate::worktree::CatchUp::Refused(why)) => Err(Box::new(Event::ShipRefused {
             why: format!(
                 "#{number} has merge conflicts on GitHub, and they could not be cleared: {why}"
             ),
-        }),
-        Err(e) => Some(Event::ShipRefused {
+        })),
+        Err(e) => Err(Box::new(Event::ShipRefused {
             why: format!("git failed while clearing #{number}'s merge conflicts: {e}"),
-        }),
+        })),
     }
 }
 
@@ -1107,7 +1408,7 @@ fn note_on_review(item: &WorkItem, fixes: &factory_core::External, number: u64) 
 
 #[cfg(test)]
 mod tests {
-    use super::pull_request_to_merge;
+    use super::{after_refusal, out_of_patience, pull_request_to_merge, Next, MAX_REFUSALS};
     use factory_core::{CityId, External, Pipeline, WorkItem, WorkItemId};
 
     fn ext(key: &str, n: u64) -> External {
@@ -1116,6 +1417,58 @@ mod tests {
             number: n,
             url: String::new(),
         }
+    }
+
+    /// What Ship does once GitHub has refused a merge, and what it says.
+    #[test]
+    fn a_refused_merge_waits_only_for_what_waiting_can_settle() {
+        use crate::github::{Pull, PullState, Standing};
+        let pull = |checks: &[(&str, Standing)]| Pull {
+            state: PullState::OPEN,
+            head: "abc".into(),
+            base: "main".into(),
+            draft: false,
+            review: "APPROVED".into(),
+            checks: checks.iter().map(|(n, s)| (n.to_string(), *s)).collect(),
+        };
+        let build = ["build".to_string()];
+        let needs = Some(build.as_slice());
+        let after = |p: &Pull, needs, times| after_refusal(7, p, needs, times, "GitHub said no");
+        let says = |next: Next, words: &str| match next {
+            Next::Stop(why) => assert!(why.contains(words), "{why}"),
+            other => panic!("{other:?} is not a stop"),
+        };
+
+        let cla = ("license/cla", Standing::Pending);
+        let running = pull(&[("build", Standing::Pending), cla]);
+        assert_eq!(after(&running, needs, MAX_REFUSALS), Next::Wait);
+        assert_eq!(after(&pull(&[cla]), needs, MAX_REFUSALS), Next::Wait);
+        // Of two checks with one name, the one that has not passed counts.
+        let twice = pull(&[("build", Standing::Passed), ("build", Standing::Pending)]);
+        assert_eq!(after(&twice, needs, 1), Next::Wait);
+
+        // Only a check nobody requires is left: ask, but not for ever.
+        let passed = pull(&[("build", Standing::Passed), cla]);
+        assert_eq!(after(&passed, needs, 1), Next::Ask);
+        says(after(&passed, needs, MAX_REFUSALS), "GitHub said no");
+        // Where GitHub would not say what it requires, all of them count.
+        assert_eq!(after(&passed, None, 1), Next::Wait);
+
+        let act = pull(&[("build", Standing::NeedsAction)]);
+        says(after(&act, needs, 1), "`build` needs somebody to act on it");
+        let mut other = running.clone();
+        other.draft = true;
+        says(after(&other, needs, 1), "draft");
+        let mut other = running.clone();
+        other.review = "REVIEW_REQUIRED".into();
+        assert_eq!(after(&other, needs, 1), Next::Ask, "it may just be behind");
+        says(after(&other, needs, MAX_REFUSALS), "approving review");
+
+        let why = out_of_patience(7, &running, needs);
+        assert!(why.contains("`build` is still running"), "{why}");
+        assert!(!why.contains("cla"), "{why}");
+        let why = out_of_patience(7, &pull(&[cla]), needs);
+        assert!(why.contains("`build` has not reported"), "{why}");
     }
 
     // WO-308: a nested Cargo check must not queue behind builds in the

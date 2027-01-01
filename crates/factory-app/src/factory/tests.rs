@@ -4926,63 +4926,22 @@ async fn an_order_stopped_before_it_lands_does_not_land_until_it_is_resumed() {
 /// Ship must not approve a pull request on GitHub that cannot merge: an
 /// approval cannot be taken back, and a conflicting pull request goes back
 /// to Build, whose new head that approval would then wrongly endorse
-/// (WO-283, PR #56). The state comes back so Ship can deal with it first.
+/// (WO-283, PR #56).
 #[tokio::test]
 async fn a_conflicting_pull_request_is_not_approved() {
     let _gate = GLOBAL_KINGDOM.lock().await;
     let floor = floor();
-    let gh = floor._dir.path().join("gh");
-    std::fs::create_dir_all(&gh).unwrap();
-    std::fs::write(
-        gh.join("pr7.json"),
-        serde_json::json!({
-            "number": 7, "baseRefName": "main", "state": "OPEN",
-            "mergeCommit": null, "mergeable": "CONFLICTING", "mergeStateStatus": "DIRTY",
-        })
-        .to_string(),
-    )
-    .unwrap();
-    let script = gh.join("gh");
-    let calls = gh.join("calls.log");
-    std::fs::write(
-        &script,
-        format!(
-            "#!/bin/sh\necho \"$*\" >> {calls}\ncase \"$1 $2\" in\n\
-             \"repo view\") echo '{{\"nameWithOwner\":\"acme/testburg\"}}' ;;\n\
-             \"pr view\") cat {d}/pr7.json ;;\n\
-             \"pr review\") ;;\n\
-             \"pr merge\") echo 'Pull request is not mergeable' >&2; exit 1 ;;\n\
-             *) echo \"fake gh does not know $*\" >&2; exit 1 ;;\nesac\n",
-            calls = calls.display(),
-            d = gh.display()
-        ),
-    )
-    .unwrap();
-    use std::os::unix::fs::PermissionsExt as _;
-    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-    *crate::github::testing::GH.lock().unwrap() = Some(script.display().to_string());
-    struct Unset;
-    impl Drop for Unset {
-        fn drop(&mut self) {
-            *crate::github::testing::GH
-                .lock()
-                .unwrap_or_else(|e| e.into_inner()) = None;
-        }
-    }
-    let _unset = Unset;
+    let pr = PullRequest::open(&floor);
+    let project = &floor.project;
+    std::fs::write(project.join("README.md"), "hello from main\n").unwrap();
+    git(project, &["commit", "-qam", "main's change"]);
+    git(project, &["push", "-q", "origin", "main"]);
+    pr.shows("DIRTY", check("build", "SUCCESS"));
 
-    let state = crate::github::approve_and_merge(&floor.project, 7).await;
-    let log = std::fs::read_to_string(&calls).unwrap_or_default();
-    assert!(
-        !log.lines().any(|l| l.starts_with("pr review")),
-        "a conflicting pull request was approved on GitHub:\n{log}"
-    );
-    assert_eq!(
-        state,
-        Ok(crate::github::PullState::Open {
-            blocked: Some(crate::github::Blocked::Conflicting)
-        })
-    );
+    let id = pr.accept_fix().await;
+    until(&id, "back at Build", |i| i.ship_repairs > 0).await;
+    assert_eq!(pr.asked("pr review"), 0, "{}", pr.calls());
+    engine::apply(&id, stopped_by_user()).unwrap();
 }
 
 /// A fix that Ship finds conflicting on GitHub, with conflicts no merge can
@@ -5093,6 +5052,389 @@ async fn a_conflicting_pull_request_goes_back_to_build_in_a_fresh_run() {
         fresh.workspace.mode.fixing().is_some(),
         "the new run is on the pull request's branch"
     );
+}
+
+/// Where a repository has auto-merge off, GitHub refuses to merge a pull
+/// request whose required check is still running. That is not final: Ship
+/// waits for the check and merges once it passes, rather than stopping the
+/// order a minute too early. A check that is not required is not waited for.
+#[tokio::test]
+async fn a_pending_required_check_is_waited_for_when_auto_merge_is_off() {
+    let _gate = GLOBAL_KINGDOM.lock().await;
+    let floor = floor();
+    let project = &floor.project;
+    let remote = floor._dir.path().join("remote.git");
+    let remote_arg = remote.to_string_lossy().to_string();
+    git(project, &["init", "-q", "--bare", &remote_arg]);
+    git(project, &["remote", "add", "origin", &remote_arg]);
+    git(project, &["push", "-q", "origin", "main"]);
+    git(project, &["checkout", "-q", "-b", "author"]);
+    std::fs::write(project.join("README.md"), "hello from the author\n").unwrap();
+    git(project, &["commit", "-qam", "author's change"]);
+    git(
+        project,
+        &["push", "-q", "origin", "author", "author:refs/pull/7/head"],
+    );
+    git(project, &["checkout", "-q", "main"]);
+
+    let gh = floor._dir.path().join("gh");
+    std::fs::create_dir_all(&gh).unwrap();
+    let _fake = FakeGh::install(&gh);
+    // `HEAD_OID` becomes the branch's real tip, so it follows Ship's push.
+    let answer = |name: &str, state: &str, merge_state: &str, build: serde_json::Value| {
+        let pr = serde_json::json!({
+            "number": 7, "title": "Say hello", "author": { "login": "author" },
+            "headRefName": "author", "baseRefName": "main", "headRefOid": "HEAD_OID",
+            "url": "u", "isDraft": false, "body": "", "state": state,
+            "reviewDecision": "APPROVED",
+            "mergeCommit": (state == "MERGED").then(|| serde_json::json!({ "oid": "HEAD_OID" })),
+            "mergeable": "MERGEABLE", "mergeStateStatus": merge_state,
+            "statusCheckRollup": [
+                build,
+                { "__typename": "StatusContext", "context": "license/cla",
+                  "state": "PENDING", "targetUrl": "" },
+            ],
+        });
+        std::fs::write(gh.join(name), pr.to_string()).unwrap();
+    };
+    let build = |status: &str, conclusion: &str| {
+        serde_json::json!({
+            "__typename": "CheckRun", "name": "build", "status": status,
+            "conclusion": conclusion, "detailsUrl": "",
+        })
+    };
+    answer("pending.json", "OPEN", "BLOCKED", build("IN_PROGRESS", ""));
+    let passed = || build("COMPLETED", "SUCCESS");
+    answer("passed.json", "OPEN", "UNSTABLE", passed());
+    answer("merged.json", "MERGED", "UNKNOWN", passed());
+    // The check is still running the first time the pull request is read after
+    // its approval, and has passed by the second.
+    std::fs::write(
+        gh.join("gh"),
+        format!(
+            r#"#!/bin/sh
+cd {d}
+echo "$*" >> calls.log
+case "$*" in
+"repo view"*) echo '{{"nameWithOwner":"acme/testburg"}}' ;;
+"pr view"*)
+    now=pending
+    if [ -e merged ]; then now=merged
+    elif [ -e read-once ]; then touch passed; now=passed
+    elif [ -e approved ]; then touch read-once
+    fi
+    sed "s/HEAD_OID/$(git --git-dir={remote_arg} rev-parse refs/heads/author)/g" $now.json ;;
+"pr review"*) touch approved ;;
+"pr merge"*" --auto"*)
+    echo 'GraphQL: Auto merge is not allowed for this repository (enablePullRequestAutoMerge)' >&2
+    exit 1 ;;
+"pr merge"*)
+    if [ ! -e passed ]; then
+        echo 'X Pull request acme/testburg#7 is not mergeable: the base branch policy prohibits the merge.' >&2
+        exit 1
+    fi
+    touch merged ;;
+"api "*rules/branches/main*) echo '[]' ;;
+"api "*branches/main*)
+    echo '{{"protected":true,"protection":{{"enabled":true,"required_status_checks":{{"enforcement_level":"non_admins","contexts":["build"],"checks":[{{"context":"build","app_id":null}}]}}}}}}' ;;
+*) echo "fake gh does not know $*" >&2; exit 1 ;;
+esac
+"#,
+            d = gh.display(),
+        ),
+    )
+    .unwrap();
+
+    // How far the build is walled off is not under test, and a network of its
+    // own cannot be made on every machine this runs on.
+    let mut line = line();
+    line.isolation = factory_core::Isolation::Shared;
+    let item = engine::create_with(&CityId::new("c1"), "Fix PR #7", line, |i| {
+        i.fixes = Some(factory_core::External {
+            key: "pr:acme/testburg#7".into(),
+            number: 7,
+            url: "u".into(),
+        });
+    })
+    .unwrap();
+    let id = item.id.clone();
+    let waiting = until(&id, "QC", |i| matches!(i.state, ItemState::Waiting(_))).await;
+    let run = waiting.run.clone().expect("a run did the fix");
+    let tree = PathBuf::from(crate::api::snapshot(&run).unwrap().workspace.path);
+    std::fs::write(tree.join("NOTES.md"), "the fix\n").unwrap();
+    git(&tree, &["add", "."]);
+    git(&tree, &["commit", "-qm", "the fix"]);
+
+    engine::apply(&id, Event::Verdict(factory_core::Verdict::Accept)).unwrap();
+    let after = until(&id, "shipped or stopped", |i| {
+        i.state.is_settled() || i.stop_kind().is_some()
+    })
+    .await;
+    let calls = std::fs::read_to_string(gh.join("calls.log")).unwrap_or_default();
+    assert!(
+        matches!(after.state, ItemState::Shipped { .. }),
+        "Ship did not wait for the required check: {:?}\ngh was asked:\n{calls}",
+        after.state,
+    );
+    assert_eq!(
+        calls.lines().filter(|l| l.starts_with("pr review")).count(),
+        1,
+        "waiting must not approve it again:\n{calls}"
+    );
+}
+
+/// Pull request #7 on a repository with auto-merge off, whose base requires
+/// the check `build`, behind a fake `gh`. GitHub merges it, when asked
+/// plainly, only while it is shown as `UNSTABLE`.
+struct PullRequest {
+    _gh: FakeGh,
+    dir: PathBuf,
+    remote: PathBuf,
+}
+
+/// A check as `gh pr view` gives it; without a conclusion it is still running.
+fn check(name: &str, conclusion: &str) -> serde_json::Value {
+    let status = if conclusion.is_empty() {
+        "IN_PROGRESS"
+    } else {
+        "COMPLETED"
+    };
+    serde_json::json!({ "__typename": "CheckRun", "name": name, "status": status,
+        "conclusion": conclusion, "detailsUrl": "" })
+}
+
+impl PullRequest {
+    fn open(floor: &Floor) -> Self {
+        let project = &floor.project;
+        let remote = floor._dir.path().join("remote.git");
+        let remote_arg = remote.to_string_lossy().to_string();
+        git(project, &["init", "-q", "--bare", &remote_arg]);
+        git(project, &["remote", "add", "origin", &remote_arg]);
+        git(project, &["push", "-q", "origin", "main"]);
+        git(project, &["checkout", "-q", "-b", "author"]);
+        std::fs::write(project.join("README.md"), "hello from the author\n").unwrap();
+        git(project, &["commit", "-qam", "author's change"]);
+        git(
+            project,
+            &["push", "-q", "origin", "author", "author:refs/pull/7/head"],
+        );
+        git(project, &["checkout", "-q", "main"]);
+        let dir = floor._dir.path().join("gh");
+        std::fs::create_dir_all(&dir).unwrap();
+        let gh = FakeGh::install(&dir);
+        std::fs::write(
+            dir.join("gh"),
+            format!(
+                r#"#!/bin/sh
+cd {d}
+echo "$*" >> calls.log
+tip() {{ git --git-dir={remote_arg} rev-parse refs/heads/author; }}
+case "$*" in
+"repo view"*) echo '{{"nameWithOwner":"acme/testburg"}}' ;;
+"pr view"*) sed "s/HEAD_OID/$(tip)/g" now.json ;;
+"pr review"*) ;;
+"pr update-branch"*)
+    new=$(git --git-dir={remote_arg} -c user.name=t -c user.email=t@t \
+        commit-tree -p $(tip) -m update $(tip)^{{tree}})
+    git --git-dir={remote_arg} update-ref refs/heads/author $new
+    sed -i s/BEHIND/BLOCKED/ now.json ;;
+"pr merge"*" --auto"*) echo 'Auto merge is not allowed for this repository' >&2; exit 1 ;;
+"pr merge"*)
+    grep -q UNSTABLE now.json || {{ echo 'the base branch policy prohibits the merge' >&2; exit 1; }}
+    sed -i 's/"OPEN"/"MERGED"/' now.json ;;
+"api "*rules/branches/main*)
+    echo '[{{"type":"required_status_checks","parameters":{{"required_status_checks":[{{"context":"build"}}]}}}}]' ;;
+"api "*branches/main*) echo '{{"protected":true}}' ;;
+*) echo "fake gh does not know $*" >&2; exit 1 ;;
+esac
+"#,
+                d = dir.display(),
+            ),
+        )
+        .unwrap();
+        let pr = PullRequest {
+            _gh: gh,
+            dir,
+            remote,
+        };
+        pr.shows("BLOCKED", check("build", ""));
+        pr
+    }
+
+    /// Shows it with this `mergeStateStatus` and these `checks`, at whatever
+    /// its branch is at.
+    fn shows(&self, merge_state: &str, checks: serde_json::Value) {
+        let checks = match checks {
+            serde_json::Value::Array(all) => all,
+            one => vec![one],
+        };
+        let pr = serde_json::json!({
+            "number": 7, "title": "Say hello", "author": { "login": "author" },
+            "headRefName": "author", "baseRefName": "main", "headRefOid": "HEAD_OID",
+            "url": "u", "isDraft": false, "body": "", "state": "OPEN",
+            "reviewDecision": "APPROVED", "mergeCommit": { "oid": "HEAD_OID" },
+            "mergeable": if merge_state == "DIRTY" { "CONFLICTING" } else { "MERGEABLE" },
+            "mergeStateStatus": merge_state, "statusCheckRollup": checks,
+        });
+        // Whole or not at all: `gh` may be reading it.
+        std::fs::write(self.dir.join("next.json"), pr.to_string()).unwrap();
+        std::fs::rename(self.dir.join("next.json"), self.dir.join("now.json")).unwrap();
+    }
+
+    /// Builds a fix for it, and approves that at QC.
+    async fn accept_fix(&self) -> WorkItemId {
+        let mut line = line();
+        line.isolation = factory_core::Isolation::Shared;
+        let item = engine::create_with(&CityId::new("c1"), "Fix PR #7", line, |i| {
+            i.fixes = Some(factory_core::External {
+                key: "pr:acme/testburg#7".into(),
+                number: 7,
+                url: "u".into(),
+            });
+        })
+        .unwrap();
+        let waiting = until(&item.id, "QC", |i| matches!(i.state, ItemState::Waiting(_))).await;
+        let run = waiting.run.expect("a run did the fix");
+        let tree = PathBuf::from(crate::api::snapshot(&run).unwrap().workspace.path);
+        std::fs::write(tree.join("NOTES.md"), "the fix\n").unwrap();
+        git(&tree, &["add", "."]);
+        git(&tree, &["commit", "-qm", "the fix"]);
+        engine::apply(&item.id, Event::Verdict(factory_core::Verdict::Accept)).unwrap();
+        item.id
+    }
+
+    fn calls(&self) -> String {
+        std::fs::read_to_string(self.dir.join("calls.log")).unwrap_or_default()
+    }
+
+    /// How many times `gh` was asked for this.
+    fn asked(&self, what: &str) -> usize {
+        self.calls().lines().filter(|l| l.starts_with(what)).count()
+    }
+}
+
+/// Turns the crank until the order says it is waiting on `what`.
+async fn waiting_on(id: &WorkItemId, what: &str) {
+    until(id, what, |i| {
+        assert_eq!(i.stop_kind(), None, "{:?}", i.state);
+        i.doing.as_ref().is_some_and(|d| d.contains(what))
+    })
+    .await;
+}
+
+/// Updating a branch that was behind starts its checks again, and those are
+/// waited for too. The approval waits for the head it is for.
+#[tokio::test]
+async fn an_updated_pull_requests_checks_are_waited_for() {
+    let _gate = GLOBAL_KINGDOM.lock().await;
+    let floor = floor();
+    let pr = PullRequest::open(&floor);
+    pr.shows("BEHIND", check("build", ""));
+    let id = pr.accept_fix().await;
+    waiting_on(&id, "`build` is still running").await;
+    pr.shows("UNSTABLE", check("build", "SUCCESS"));
+    let after = until(&id, "shipped", |i| i.state.is_settled()).await;
+    assert!(matches!(after.state, ItemState::Shipped { .. }));
+    let calls = pr.calls();
+    assert_eq!(pr.asked("pr review"), 1, "{calls}");
+    assert!(
+        calls.find("pr update-branch") < calls.find("pr review"),
+        "it was approved before its head was final:\n{calls}"
+    );
+}
+
+/// A required check that has not reported is named while it is waited for, and
+/// the user's stop ends the wait.
+#[tokio::test]
+async fn a_check_that_has_not_reported_is_waited_for_until_the_user_stops_it() {
+    let _gate = GLOBAL_KINGDOM.lock().await;
+    let floor = floor();
+    let pr = PullRequest::open(&floor);
+    pr.shows("BLOCKED", serde_json::json!([]));
+    let id = pr.accept_fix().await;
+    waiting_on(&id, "`build` has not reported").await;
+    engine::apply(&id, stopped_by_user()).unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let merges = pr.asked("pr merge");
+    pr.shows("UNSTABLE", check("build", "SUCCESS"));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(pr.asked("pr merge"), merges, "{}", pr.calls());
+    assert_eq!(
+        engine::item(&id).unwrap().stop_kind(),
+        Some(StopKind::Pulled)
+    );
+}
+
+/// A required check that fails during the wait sends a fix back to Build.
+#[tokio::test]
+async fn a_required_check_failing_during_the_wait_sends_the_fix_back() {
+    let _gate = GLOBAL_KINGDOM.lock().await;
+    let floor = floor();
+    let pr = PullRequest::open(&floor);
+    let id = pr.accept_fix().await;
+    waiting_on(&id, "`build` is still running").await;
+    pr.shows("BLOCKED", check("build", "FAILURE"));
+    let back = until(&id, "back at Build", |i| i.ship_repairs > 0).await;
+    assert!(
+        back.trail
+            .iter()
+            .any(|t| t.note.contains("build failed on #7")),
+        "{:#?}",
+        back.trail
+    );
+    engine::apply(&id, stopped_by_user()).unwrap();
+}
+
+/// A failed check that is not required does not stop the merge. The order
+/// names it, and so does its log.
+#[tokio::test]
+async fn a_failed_check_that_is_not_required_is_named_and_not_waited_for() {
+    let _gate = GLOBAL_KINGDOM.lock().await;
+    let floor = floor();
+    let pr = PullRequest::open(&floor);
+    let cla = check("license/cla", "FAILURE");
+    pr.shows("BLOCKED", serde_json::json!([check("build", ""), cla]));
+    let id = pr.accept_fix().await;
+    waiting_on(&id, "Not required: `license/cla` failed").await;
+    pr.shows(
+        "UNSTABLE",
+        serde_json::json!([check("build", "SUCCESS"), cla]),
+    );
+    let after = until(&id, "shipped", |i| i.state.is_settled()).await;
+    assert!(matches!(after.state, ItemState::Shipped { .. }));
+    let said = |t: &&factory_core::TrailEntry| t.note.contains("`license/cla` failed");
+    assert_eq!(after.trail.iter().filter(said).count(), 1, "said once");
+}
+
+/// The approval was for the commit it was given on: one pushed during the
+/// wait is not merged on the strength of it.
+#[tokio::test]
+async fn a_commit_pushed_during_the_wait_is_not_merged() {
+    let _gate = GLOBAL_KINGDOM.lock().await;
+    let floor = floor();
+    let pr = PullRequest::open(&floor);
+    let id = pr.accept_fix().await;
+    waiting_on(&id, "`build` is still running").await;
+    let merges = pr.asked("pr merge");
+    let main = git(&floor.project, &["rev-parse", "main"]);
+    git(
+        &pr.remote,
+        &["update-ref", "refs/heads/author", main.trim()],
+    );
+    pr.shows("UNSTABLE", check("build", "SUCCESS"));
+    let after = until(&id, "stopped", |i| {
+        i.stop_kind().is_some() || i.state.is_settled()
+    })
+    .await;
+    assert_eq!(after.stop_kind(), Some(StopKind::ShipRefused));
+    assert!(
+        format!("{:?}", after.state).contains("New commits were pushed to #7"),
+        "{:?}",
+        after.state
+    );
+    // The race between the two is GitHub's to refuse.
+    assert_eq!(pr.asked("pr merge"), merges, "{}", pr.calls());
+    assert!(pr.calls().contains("--match-head-commit"));
 }
 
 /// WO-173: "Mark as seen" said a real git project was "not a git

@@ -539,33 +539,14 @@ pub struct FailedCheck {
 
 /// The failed checks in a `statusCheckRollup`.
 fn failed_checks(v: &Value) -> Vec<FailedCheck> {
-    const FAILED: [&str; 5] = [
-        "FAILURE",
-        "TIMED_OUT",
-        "CANCELLED",
-        "STARTUP_FAILURE",
-        "ERROR",
-    ];
     let Some(rows) = v.get("statusCheckRollup").and_then(Value::as_array) else {
         return Vec::new();
     };
     rows.iter()
-        .filter(|c| {
-            // A CheckRun reports `conclusion`; a commit status reports `state`.
-            let verdict = c
-                .get("conclusion")
-                .and_then(Value::as_str)
-                .or_else(|| c.get("state").and_then(Value::as_str))
-                .unwrap_or_default();
-            FAILED.contains(&verdict)
-        })
+        .filter(|c| check_standing(c) == Standing::Failed)
         .map(|c| {
             let text = |k: &str| c.get(k).and_then(Value::as_str).unwrap_or_default();
-            let name = [text("name"), text("context")]
-                .into_iter()
-                .find(|s| !s.is_empty())
-                .unwrap_or("a check")
-                .to_string();
+            let name = check_name(c);
             let url = [text("detailsUrl"), text("targetUrl")]
                 .into_iter()
                 .find(|s| !s.is_empty())
@@ -575,6 +556,44 @@ fn failed_checks(v: &Value) -> Vec<FailedCheck> {
             FailedCheck { name, url, run_id }
         })
         .collect()
+}
+
+/// How a check stands. In order: where two share a name, the greater counts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Standing {
+    /// Passed, or finished without counting against the merge.
+    Passed,
+    Pending,
+    /// GitHub waits for somebody to act on it, so waiting will not pass it.
+    NeedsAction,
+    Failed,
+}
+
+/// How one row of a `statusCheckRollup` stands. A CheckRun reports a
+/// `conclusion` once it is over; a commit status reports a `state`.
+fn check_standing(c: &Value) -> Standing {
+    let verdict = ["conclusion", "state"]
+        .into_iter()
+        .filter_map(|k| c.get(k).and_then(Value::as_str))
+        .find(|s| !s.is_empty())
+        .unwrap_or_default();
+    match verdict {
+        "SUCCESS" | "NEUTRAL" | "SKIPPED" => Standing::Passed,
+        "ACTION_REQUIRED" | "STALE" => Standing::NeedsAction,
+        "FAILURE" | "TIMED_OUT" | "CANCELLED" | "STARTUP_FAILURE" | "ERROR" => Standing::Failed,
+        _ => Standing::Pending,
+    }
+}
+
+/// The name a check goes by: a CheckRun has a `name`, a commit status a
+/// `context`.
+fn check_name(c: &Value) -> String {
+    ["name", "context"]
+        .into_iter()
+        .filter_map(|k| c.get(k).and_then(Value::as_str))
+        .find(|s| !s.is_empty())
+        .unwrap_or("a check")
+        .to_string()
 }
 
 /// The run id in an Actions link: `.../actions/runs/<id>/...`.
@@ -607,6 +626,7 @@ pub fn is_transient_failure(log: &str) -> bool {
     SIGNS.iter().any(|s| log.contains(s))
 }
 
+#[cfg(test)]
 impl PullState {
     /// Open, with nothing in the way that Ship could fix.
     pub const OPEN: PullState = PullState::Open { blocked: None };
@@ -673,8 +693,105 @@ pub async fn activity(city_root: &Path, number: u64) -> Result<(String, u64), St
     Ok((row.head, row.comments))
 }
 
+/// One reading of a pull request: what Ship decides its next step from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Pull {
+    pub state: PullState,
+    /// The commit its branch is at.
+    pub head: String,
+    /// The branch it merges into.
+    pub base: String,
+    pub draft: bool,
+    /// GitHub's `reviewDecision`; empty where no review is asked for.
+    pub review: String,
+    /// Every check on `head`, required or not.
+    pub checks: Vec<(String, Standing)>,
+}
+
+fn parse_reading(json: &str) -> Result<Pull, String> {
+    let state = parse_pull_state(json)?;
+    let v: Value = serde_json::from_str(json).map_err(|e| e.to_string())?;
+    let text = |k: &str| {
+        v.get(k)
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string()
+    };
+    Ok(Pull {
+        state,
+        head: text("headRefOid"),
+        base: text("baseRefName"),
+        draft: v.get("isDraft").and_then(Value::as_bool).unwrap_or(false),
+        review: text("reviewDecision"),
+        checks: v
+            .get("statusCheckRollup")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            // GitHub's own placeholder for a check that has not reported.
+            .filter(|c| c["state"] != "EXPECTED")
+            .map(|c| (check_name(c), check_standing(c)))
+            .collect(),
+    })
+}
+
+/// The names of the checks `branch` requires before a merge. Branch protection
+/// and rulesets each keep their own, and each leaves out the other's. `Err`
+/// when GitHub would not say, or requires something it does not name.
+pub async fn required_checks(city_root: &Path, branch: &str) -> Result<Vec<String>, String> {
+    let repository = repository(city_root).await?;
+    let branch = branch.replace('/', "%2F");
+    let protection = format!("repos/{repository}/branches/{branch}");
+    let protection = gh(city_root, &["api", &protection]).await?;
+    let rules = format!("repos/{repository}/rules/branches/{branch}?per_page=100");
+    let rules = match gh(city_root, &["api", &rules]).await {
+        Ok(json) => json,
+        // A private repository on a free plan can have no rules at all.
+        Err(e) if e.contains("Upgrade to GitHub") => "[]".to_string(),
+        Err(e) => return Err(e),
+    };
+    parse_required_checks(&protection, &rules)
+}
+
+/// Reads the answers [`required_checks`] asked for.
+fn parse_required_checks(protection: &str, rules: &str) -> Result<Vec<String>, String> {
+    let read = |json: &str| {
+        serde_json::from_str::<Value>(json)
+            .map_err(|e| format!("gh answered with something unreadable: {e}"))
+    };
+    let (branch, rules) = (read(protection)?, read(rules)?);
+    let rules = rules
+        .as_array()
+        .ok_or("gh answered, but not with a branch's rules.")?;
+    if rules.iter().any(|r| r["type"] == "workflows") {
+        return Err("A ruleset requires workflows, and does not name their checks.".into());
+    }
+    let protected = &branch["protection"]["required_status_checks"]["contexts"];
+    let ruled = rules
+        .iter()
+        .filter(|r| r["type"] == "required_status_checks")
+        .filter_map(|r| r["parameters"]["required_status_checks"].as_array())
+        .flatten()
+        .map(|c| &c["context"]);
+    let mut names: Vec<String> = protected
+        .as_array()
+        .into_iter()
+        .flatten()
+        .chain(ruled)
+        .filter_map(|c| c.as_str().map(str::to_string))
+        .collect();
+    names.sort_unstable();
+    names.dedup();
+    Ok(names)
+}
+
 /// Reads whether pull request `number` is merged yet.
 pub async fn pull_state(city_root: &Path, number: u64) -> Result<PullState, String> {
+    read_pull(city_root, number).await.map(|p| p.state)
+}
+
+/// Reads where pull request `number` stands, with its checks.
+pub async fn read_pull(city_root: &Path, number: u64) -> Result<Pull, String> {
     let repository = repository(city_root).await?;
     let json = gh(
         city_root,
@@ -685,11 +802,12 @@ pub async fn pull_state(city_root: &Path, number: u64) -> Result<PullState, Stri
             "--repo",
             &repository,
             "--json",
-            "state,mergeCommit,baseRefName,mergeable,mergeStateStatus,statusCheckRollup",
+            "state,mergeCommit,baseRefName,headRefOid,isDraft,reviewDecision,mergeable,\
+             mergeStateStatus,statusCheckRollup",
         ],
     )
     .await?;
-    parse_pull_state(&json)
+    parse_reading(&json)
 }
 
 /// [`pull_state`], for a pull request known by its address.
@@ -912,71 +1030,59 @@ pub async fn update_branch(city_root: &Path, number: u64) -> Result<(), String> 
     .map(|_| ())
 }
 
-/// The `gh` commands that approve pull request `number` and ask GitHub to
-/// merge it: squashed, its branch deleted, and with `--auto` so a pull
-/// request still waiting on required checks merges the moment they pass
+/// The `gh` command that asks GitHub to merge pull request `number` at commit
+/// `head` and no other: squashed, its branch deleted, and with `--auto` so a
+/// pull request still waiting on required checks merges the moment they pass
 /// rather than being refused.
-pub(crate) fn approve_and_merge_args(repository: &str, number: u64) -> [Vec<String>; 2] {
-    let n = number.to_string();
-    let base = |verb: &str| -> Vec<String> {
-        ["pr", verb, &n, "--repo", repository]
-            .iter()
-            .map(|s| s.to_string())
-            .collect()
-    };
-    let mut approve = base("review");
-    approve.push("--approve".into());
-    let mut merge = base("merge");
-    merge.extend(["--squash", "--delete-branch", "--auto"].map(String::from));
-    [approve, merge]
+pub(crate) fn merge_args(repository: &str, number: u64, head: &str) -> Vec<String> {
+    let number = number.to_string();
+    [
+        "pr",
+        "merge",
+        &number,
+        "--repo",
+        repository,
+        "--squash",
+        "--delete-branch",
+        "--match-head-commit",
+        head,
+        "--auto",
+    ]
+    .map(String::from)
+    .to_vec()
 }
 
-/// Whether a pull request in `state` may be approved now. Not one already
-/// merged or closed, and not one whose head must still change -- conflicting
-/// with its base or behind it -- because the approval would outlive that head.
-/// Failed or pending checks do not stop it: `--auto` waits on them.
-pub(crate) fn should_approve(state: &PullState) -> bool {
-    !matches!(
-        state,
-        PullState::Merged { .. }
-            | PullState::Closed
-            | PullState::Open {
-                blocked: Some(Blocked::Conflicting | Blocked::Behind)
-            }
-    )
-}
-
-/// Approves pull request `number` and asks GitHub to merge it, with the
-/// user's own `gh`. Approval GitHub refuses because the pull request is his
-/// own is skipped rather than fatal: he may still merge it. Returns where it
-/// stands after.
-pub async fn approve_and_merge(city_root: &Path, number: u64) -> Result<PullState, String> {
+/// Approves pull request `number` with the user's own `gh`. Approval GitHub
+/// refuses because the pull request is his own is skipped rather than fatal:
+/// he may still merge it. An approval cannot be taken back, so ask only once
+/// nothing about its head has to change.
+pub async fn approve(city_root: &Path, number: u64) -> Result<(), String> {
     let repository = repository(city_root).await?;
-    // Already done, by a Ship that was interrupted, or by hand on GitHub --
-    // or not mergeable as it stands. An approval cannot be taken back, so a
-    // pull request that conflicts with or lags its base is not approved
-    // until Ship has dealt with that and the head it approves is final.
-    match pull_state(city_root, number).await {
-        Ok(state) if !should_approve(&state) => return Ok(state),
-        _ => {}
+    let number = number.to_string();
+    let args = ["pr", "review", &number, "--repo", &repository, "--approve"];
+    match gh(city_root, &args).await {
+        Err(e) if !is_own_pull_request(&e) => {
+            Err(format!("GitHub would not approve #{number}: {e}"))
+        }
+        _ => Ok(()),
     }
-    let [approve, merge] = approve_and_merge_args(&repository, number);
-    let approve: Vec<&str> = approve.iter().map(String::as_str).collect();
-    match gh(city_root, &approve).await {
-        Ok(_) => {}
-        Err(e) if is_own_pull_request(&e) => {}
-        Err(e) => return Err(format!("GitHub would not approve #{number}: {e}")),
-    }
-    let merge: Vec<&str> = merge.iter().map(String::as_str).collect();
-    if let Err(e) = gh(city_root, &merge).await {
+}
+
+/// Asks GitHub to merge pull request `number` if its branch is still at `head`.
+/// `Ok` means it took the request, not that it has merged.
+pub async fn merge(city_root: &Path, number: u64, head: &str) -> Result<(), String> {
+    let repository = repository(city_root).await?;
+    let args = merge_args(&repository, number, head);
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    if let Err(e) = gh(city_root, &args).await {
         // `--auto` is refused where the repository has auto-merge off; a plain
         // merge is then the only way, and its own refusal is the answer.
-        let plain: Vec<&str> = merge.iter().copied().filter(|a| *a != "--auto").collect();
+        let plain: Vec<&str> = args.iter().copied().filter(|a| *a != "--auto").collect();
         if let Err(e2) = gh(city_root, &plain).await {
             return Err(format!("GitHub would not merge #{number}: {e2}\n({e})"));
         }
     }
-    pull_state(city_root, number).await
+    Ok(())
 }
 
 fn is_own_pull_request(error: &str) -> bool {
@@ -1706,19 +1812,6 @@ mod tests {
         assert!(advisory(&serde_json::json!({ "summary": "no id" })).is_none());
     }
 
-    #[test]
-    fn only_a_pull_request_whose_head_is_final_is_approved() {
-        use super::{should_approve, Blocked, PullState};
-        let open = |blocked| PullState::Open { blocked };
-        assert!(should_approve(&open(None)));
-        assert!(should_approve(&open(Some(Blocked::ChecksFailed(
-            Vec::new()
-        )))));
-        assert!(!should_approve(&open(Some(Blocked::Conflicting))));
-        assert!(!should_approve(&open(Some(Blocked::Behind))));
-        assert!(!should_approve(&PullState::Closed));
-    }
-
     use super::*;
 
     #[test]
@@ -1824,10 +1917,8 @@ mod tests {
 
     #[test]
     fn approving_and_merging_asks_for_a_squash_that_waits_for_checks() {
-        let [approve, merge] = approve_and_merge_args("o/r", 7);
-        assert_eq!(approve, ["pr", "review", "7", "--repo", "o/r", "--approve"]);
         assert_eq!(
-            merge,
+            merge_args("o/r", 7, "abc"),
             [
                 "pr",
                 "merge",
@@ -1836,9 +1927,60 @@ mod tests {
                 "o/r",
                 "--squash",
                 "--delete-branch",
+                "--match-head-commit",
+                "abc",
                 "--auto"
             ]
         );
+    }
+
+    #[test]
+    fn required_checks_come_from_branch_protection_and_rulesets() {
+        let protected = r#"{"protected":true,"protection":{"enabled":true,
+            "required_status_checks":{"enforcement_level":"non_admins","contexts":["build"],
+            "checks":[{"context":"build","app_id":null}]}}}"#;
+        let bare = r#"{"protected":false}"#;
+        let ruled = r#"[{"type":"pull_request"},{"type":"required_status_checks","parameters":
+            {"required_status_checks":[{"context":"test"},{"context":"build"}]}}]"#;
+        let names = |p, r| parse_required_checks(p, r).unwrap();
+        assert_eq!(names(protected, "[]"), ["build"]);
+        assert_eq!(names(bare, ruled), ["build", "test"]);
+        assert_eq!(names(protected, ruled), ["build", "test"]);
+        assert!(names(bare, "[]").is_empty());
+        // Not "none are required": GitHub did not say.
+        assert!(parse_required_checks(bare, r#"{"message":"Not Found"}"#).is_err());
+        assert!(parse_required_checks(bare, r#"[{"type":"workflows"}]"#).is_err());
+    }
+
+    #[test]
+    fn every_check_is_read_with_how_it_stands() {
+        let pull = parse_reading(
+            r#"{"state":"OPEN","headRefOid":"abc","statusCheckRollup":[
+                {"name":"a","status":"COMPLETED","conclusion":"SKIPPED"},
+                {"name":"b","status":"QUEUED","conclusion":""},
+                {"name":"c","status":"COMPLETED","conclusion":"ACTION_REQUIRED"},
+                {"name":"d","status":"COMPLETED","conclusion":"TIMED_OUT"},
+                {"context":"e","state":"PENDING"},
+                {"context":"f","state":"SUCCESS"},
+                {"context":"g","state":"ERROR"}]}"#,
+        )
+        .unwrap();
+        use Standing::*;
+        let stands: Vec<Standing> = pull.checks.iter().map(|(_, s)| *s).collect();
+        assert_eq!(
+            stands,
+            [
+                Passed,
+                Pending,
+                NeedsAction,
+                Failed,
+                Pending,
+                Passed,
+                Failed
+            ]
+        );
+        assert_eq!(pull.checks[4].0, "e");
+        assert_eq!(pull.head, "abc");
     }
 
     #[test]
