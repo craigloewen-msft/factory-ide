@@ -530,6 +530,7 @@ Shown per line, per project and per model (mock: Metrics):
   limits from the previous 60 days. A run outside the limits is flagged with
   the likely cause (model switch, standards change).
 - **Cost**: cost per *verified outcome* (models + CI + machine), not per PR.
+  An order's own Metrics tab splits what it spent by model and by stage.
 - **The user's time**: minutes of QC per shipped item.
 - **Models**: pass@QC and $/item by role and model, plus a reviewer model's
   precision/recall against the user's verdicts. "Dry-run on N past orders"

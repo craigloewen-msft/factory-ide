@@ -481,6 +481,16 @@ impl Cost {
         }
     }
 
+    /// Adds what was spent elsewhere, already priced.
+    pub fn join(&mut self, other: &Cost) {
+        self.tokens_in += other.tokens_in;
+        self.tokens_out += other.tokens_out;
+        self.requests += other.requests;
+        if let Some(usd) = other.usd {
+            self.usd = Some(self.usd.unwrap_or(0.0) + usd);
+        }
+    }
+
     /// What one model call costs, priced when `model` has a known price.
     pub fn of(model: &str, tokens_in: u64, tokens_out: u64) -> Self {
         let mut c = Cost::default();
@@ -1142,19 +1152,14 @@ impl WorkItem {
             .map(|s| s.kind)
             .unwrap_or(StageKind::Build);
         let call = Cost::of(model, tokens_in, tokens_out);
+        // The kind too: a review moved onto the line that fixes its findings
+        // has another kind of stage at the same index.
         match self
             .spend
             .iter_mut()
             .find(|e| e.stage == stage && e.kind == kind && e.model == model)
         {
-            Some(e) => {
-                e.cost.tokens_in += call.tokens_in;
-                e.cost.tokens_out += call.tokens_out;
-                e.cost.requests += call.requests;
-                if let Some(u) = call.usd {
-                    e.cost.usd = Some(e.cost.usd.unwrap_or(0.0) + u);
-                }
-            }
+            Some(e) => e.cost.join(&call),
             None => self.spend.push(SpendEntry {
                 stage,
                 kind,
@@ -1393,6 +1398,28 @@ mod tests {
     }
 
     use super::*;
+
+    /// WO-570: a review became a fix, and Design ran at the index the review
+    /// had, on the same model.
+    #[test]
+    fn a_fixs_design_is_not_charged_to_the_review_it_came_from() {
+        let mut item = at_qc(1, Risk::Low, 0);
+        item.line = Pipeline::pr_review();
+        item.stage = 1;
+        item.note_usage("m", 100, 10);
+        item.line = Pipeline::feature();
+        item.note_usage("m", 7, 1);
+        item.note_usage("m", 7, 1);
+        let spent: Vec<_> = item
+            .spend
+            .iter()
+            .map(|e| (e.kind, e.cost.tokens_in, e.cost.requests))
+            .collect();
+        assert_eq!(
+            spent,
+            [(StageKind::Review, 100, 1), (StageKind::Spec, 14, 2)]
+        );
+    }
 
     #[test]
     fn an_item_is_attached_to_a_pull_request_only_through_one() {

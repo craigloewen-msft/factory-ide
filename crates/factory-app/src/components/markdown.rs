@@ -212,8 +212,7 @@ const load = () => {
   return window.__kingdomMermaid;
 };
 
-(async () => {
-  try { await load(); } catch (e) { return; }
+const setUp = () => {
   window.mermaid.initialize({
     startOnLoad: false,
     // 'base' rather than 'dark': the named themes compute their own palette and
@@ -242,21 +241,38 @@ const load = () => {
       titleColor: '#d4af37',
     },
   });
-  for (const node of nodes) {
-    if (node.dataset.kingdomDrawn) continue;
-    const source = node.textContent;
-    node.dataset.kingdomDrawn = '1';
-    try {
-      await window.mermaid.run({ nodes: [node], suppressErrors: false });
-    } catch (e) {
-      // Put the source back: an unreadable diagram must not become an
-      // unreadable blank.
-      node.removeAttribute('data-processed');
-      node.textContent = source;
-      node.classList.add('mermaid-failed');
-    }
+};
+
+const draw = async (node) => {
+  if (node.dataset.kingdomDrawn) return;
+  // Hidden again while mermaid was loading.
+  if (!node.getClientRects().length) return shown.observe(node);
+  const source = node.textContent;
+  node.dataset.kingdomDrawn = '1';
+  try {
+    await window.mermaid.run({ nodes: [node], suppressErrors: false });
+  } catch (e) {
+    // Put the source back: an unreadable diagram must not become an
+    // unreadable blank.
+    node.removeAttribute('data-processed');
+    node.textContent = source;
+    node.classList.add('mermaid-failed');
   }
-})();
+};
+
+// Mermaid sizes a diagram by measuring its labels, and what is hidden measures
+// nothing. So each one waits until it has a size, which may be when the user
+// comes back to the tab it is on.
+let ready;
+const shown = new ResizeObserver((entries) => {
+  for (const { target, contentRect } of entries) {
+    if (!contentRect.width) continue;
+    shown.unobserve(target);
+    ready = (ready ?? load().then(setUp)).then(() => draw(target));
+    ready.catch(() => {});
+  }
+});
+nodes.forEach((node) => shown.observe(node));
 "#;
 
     let draw = js_sys::Function::new_no_args(DRAW);

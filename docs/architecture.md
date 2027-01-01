@@ -60,7 +60,8 @@ crates/
     gate.rs         What a QC gate shows the user when it stops. Whether it
                     stops is the line's alone: `always` or `never`. Pure
     metrics.rs      Throughput, lead time, first-pass yield and its p-chart,
-                    escapes, cost, the value stream -- from items. Pure
+                    escapes, cost, the value stream -- from items; and one
+                    order's cost by model and by stage. Pure
     insights.rs     What the metrics screen shows. `insights/time.rs` splits
                     each order's life into working and waiting time. Pure
     charter.rs      .factory/charter.md, and its sensitive-path globs. Pure

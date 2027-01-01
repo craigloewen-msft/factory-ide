@@ -1492,10 +1492,15 @@ fn chat_from_responses(response: &Value) -> Value {
 
     let usage = &response["usage"];
     let mut chat = json!({ "choices": [{ "message": message, "finish_reason": finish }] });
-    if let Some(total) = usage["total_tokens"].as_u64() {
-        chat["usage"] = json!({ "total_tokens": total });
-    } else if let Some(input) = usage["input_tokens"].as_u64() {
-        chat["usage"] = json!({ "prompt_tokens": input });
+    // Input and output apart as well as the total: they are priced apart.
+    for (name, chat_name) in [
+        ("input_tokens", "prompt_tokens"),
+        ("output_tokens", "completion_tokens"),
+        ("total_tokens", "total_tokens"),
+    ] {
+        if let Some(n) = usage[name].as_u64() {
+            chat["usage"][chat_name] = json!(n);
+        }
     }
     chat
 }
@@ -3103,7 +3108,8 @@ mod tests {
             "usage": {"input_tokens": 10, "output_tokens": 5, "total_tokens": 15}
         }));
         let answer = answer_from(&acted).unwrap();
-        assert_eq!(answer.tokens, Some(15));
+        assert_eq!(answer.tokens, Some(15), "the window's fill is the total");
+        assert_eq!(answer.usage, Some((10, 5)), "billed apart");
         match answer.reply {
             Reply::Acts(acts) => {
                 assert_eq!(acts.calls[0].id, "c1");

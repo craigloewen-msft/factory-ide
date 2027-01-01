@@ -153,6 +153,9 @@ fn look(action: &Action) -> &'static str {
 pub(crate) fn ActionBar(
     item: Memo<Option<WorkItem>>,
     #[prop(optional)] drafts: Option<Drafts>,
+    /// Where the packet is, while the page shows something else in its place.
+    #[prop(optional, into)]
+    packet_at: Signal<Option<String>>,
 ) -> impl IntoView {
     let state = expect_context::<KingdomState>();
     let now = item.get_untracked();
@@ -175,6 +178,15 @@ pub(crate) fn ActionBar(
     let draft = RwSignal::new(Draft::default());
     let comments = move || drafts.and_then(|d| d.comments.get());
     let comments_now = move || drafts.and_then(|d| d.comments.get_untracked());
+    // Sends what the user edits in the packet, so not while he cannot see it.
+    let out_of_sight = move |kind: ActionKind| {
+        let from_packet = match kind {
+            ActionKind::FileReview | ActionKind::AnswerFeedback => true,
+            ActionKind::Accept => drafts.is_some_and(|d| d.feedback.with(Option::is_some)),
+            _ => false,
+        };
+        packet_at.get().filter(|_| from_packet)
+    };
     let open = Memo::new(move |_| {
         let filing = comments().is_some_and(|c| c.filing.get());
         let kind = if filing {
@@ -182,9 +194,8 @@ pub(crate) fn ActionBar(
         } else {
             draft.with(|d| d.open)?
         };
-        offered
-            .with(|all| all.iter().any(|a| a.kind == kind))
-            .then_some(kind)
+        let offered = offered.with(|all| all.iter().any(|a| a.kind == kind));
+        (offered && out_of_sight(kind).is_none()).then_some(kind)
     });
     let show = move |kind: Option<ActionKind>| {
         let filing = kind == Some(ActionKind::FileReview);
@@ -254,12 +265,20 @@ pub(crate) fn ActionBar(
                     .into_any();
                 }
                 let opens = action.opens_panel();
+                if let Some(packet) = out_of_sight(kind).filter(|_| opens) {
+                    return view! {
+                        <a class=class href=packet title=title on:click=move |_| show(Some(kind))>
+                            {label}
+                        </a>
+                    }
+                    .into_any();
+                }
                 view! {
                     <button
                         class=class
                         title=title
                         aria-expanded=move || opens.then(|| (open.get() == Some(kind)).to_string())
-                        disabled=move || busy.get()
+                        disabled=move || busy.get() || out_of_sight(kind).is_some()
                         on:click=move |_| {
                             if !opens {
                                 act.dispatch(action.clone());
@@ -276,6 +295,21 @@ pub(crate) fn ActionBar(
                 .into_any()
             })
             .collect_view()
+    };
+
+    // The one that opens a panel leads to the packet by itself.
+    let elsewhere = move || {
+        let (label, packet) = offered.get().into_iter().find_map(|a| {
+            let packet = out_of_sight(a.kind).filter(|_| !a.opens_panel())?;
+            Some((a.label, packet))
+        })?;
+        Some(view! {
+            <p class="small muted">
+                {format!("\u{201c}{label}\u{201d} sends the answers on the ")}
+                <a href=packet>"Work order tab"</a>
+                ". Check them there first."
+            </p>
+        })
     };
 
     let panel = move || {
@@ -361,6 +395,7 @@ pub(crate) fn ActionBar(
                 <Restarts item=item/>
             })}
             <div class="row wrap action-buttons">{buttons}</div>
+            {elsewhere}
             {panel}
             <UnsentBox name=format!("actions-{}", id.get_value()) held=held put_back=put_back/>
         </div>

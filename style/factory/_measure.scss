@@ -369,3 +369,20 @@
     .gate-head { flex-direction: column; align-items: stretch; }
   }
 }
+
+// ---------- one order's metrics ----------
+.factory-page .order-metrics {
+  .card + .card { margin-top: 0; }
+  .table-wrap { overflow-x: auto; }
+  .summary-stat { display: flex; gap: 4px 10px; align-items: baseline; flex-wrap: wrap; color: var(--muted); }
+  .summary-stat strong { font-weight: 600; font-size: 26px; color: var(--text); }
+  p { margin: 6px 0 0; }
+  p.amber { color: var(--tone); }
+}
+.factory-page .spend-table {
+  th:not(:first-child), td:not(:first-child) { text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; }
+  td:first-child { min-width: 130px; overflow-wrap: anywhere; }
+  .stage td { font-weight: 600; }
+  .within td { color: var(--muted); }
+  .within td:first-child { padding-left: 24px; }
+}

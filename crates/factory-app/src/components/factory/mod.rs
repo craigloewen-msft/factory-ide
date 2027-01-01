@@ -17,6 +17,7 @@ mod line_control;
 mod lines;
 mod metrics;
 pub(crate) mod order;
+mod order_metrics;
 mod plant;
 mod qc;
 mod queue;

@@ -14,6 +14,7 @@ use super::items::{
 };
 use super::line_control::LineControl;
 use super::metrics::span;
+use super::order_metrics::{model_calls, OrderMetrics};
 use super::waits::Waits;
 use crate::app::KingdomState;
 use crate::components::conversation::ConversationOf;
@@ -28,7 +29,7 @@ use factory_core::{
     WorkItem, WorkItemId,
 };
 use leptos::prelude::*;
-use leptos_router::hooks::use_params_map;
+use leptos_router::hooks::{use_params_map, use_query_map};
 
 /// Whether an `/order/` id names a work item rather than a plan.
 pub(crate) fn is_item_id(id: &str) -> bool {
@@ -40,9 +41,11 @@ pub fn OrderPage() -> impl IntoView {
     let params = use_params_map();
     let id = Memo::new(move |_| params.with(|p| p.get("id").unwrap_or_default()));
     let item = Memo::new(move |_| is_item_id(&id.get()));
+    let query = use_query_map();
+    let metrics = Memo::new(move |_| query.with(|q| q.get_str("view") == Some("metrics")));
     view! {
         <Show when=move || item.get() fallback=|| view! { <Conversation/> }>
-            <ItemPage id=id/>
+            <ItemPage id=id metrics=metrics/>
         </Show>
     }
 }
@@ -59,8 +62,17 @@ pub(crate) fn absorb(state: KingdomState, item: WorkItem) {
 }
 
 #[component]
-fn ItemPage(id: Memo<String>) -> impl IntoView {
+fn ItemPage(
+    id: Memo<String>,
+    /// Whether the Metrics tab is the one shown.
+    #[prop(into)]
+    metrics: Signal<bool>,
+) -> impl IntoView {
     let state = expect_context::<KingdomState>();
+    let tab_href = move |query: &str| {
+        let path = format!("/order/{}{query}", id.get());
+        super::project_href(&path, &state.project.get())
+    };
     let item = Memo::new(move |_| {
         let id = WorkItemId::new(id.get());
         state
@@ -70,6 +82,7 @@ fn ItemPage(id: Memo<String>) -> impl IntoView {
     let run = Memo::new(move |_| item.with(|i| i.as_ref().and_then(|i| i.run.clone())));
     let run_id = Memo::new(move |_| run.get());
     let drafts = drafts(state, item);
+    let packet_at = Memo::new(move |_| metrics.get().then(|| tab_href("")));
 
     let status = move || {
         item.with(|i| {
@@ -110,8 +123,8 @@ fn ItemPage(id: Memo<String>) -> impl IntoView {
     let spent = move || {
         item.with(|i| {
             i.as_ref().map(|i| match i.cost.usd_label() {
-                Some(usd) => format!("{usd} \u{b7} {} model calls", i.cost.requests),
-                None => format!("{} model calls", i.cost.requests),
+                Some(usd) => format!("{usd} \u{b7} {}", model_calls(i.cost.requests)),
+                None => model_calls(i.cost.requests),
             })
         })
     };
@@ -130,7 +143,7 @@ fn ItemPage(id: Memo<String>) -> impl IntoView {
                         {facts}
                         <IsolationControl item=item/>
                         <span class="faint">"\u{b7}"</span>
-                        <span class="small muted">{spent}</span>
+                        <a class="small spent" href=move || tab_href("?view=metrics")>{spent}</a>
                     </div>
                     {move || item.with(|i| i.as_ref().map(dates))}
                 </div>
@@ -155,42 +168,65 @@ fn ItemPage(id: Memo<String>) -> impl IntoView {
                 <div class="item-top">
                     {head()}
                     <Stepper item=item/>
-                    <ItemActions item=item drafts=drafts/>
+                    <ItemActions item=item drafts=drafts packet_at=packet_at/>
                 </div>
-                <div class="item-layout">
-                    <div class="item-main">
-                        <Packet item=item drafts=drafts/>
-                    </div>
-                    <ItemRail item=item/>
-                </div>
-                <details class="card logbook">
-                    <summary>
-                        <h2>"Logbook"</h2>
-                        <span class="small muted">
-                            {move || {
-                                if item.with(|i| i.as_ref().is_some_and(WorkItem::is_review_at_gate)) {
-                                    "The review's conversation"
-                                } else {
-                                    "The agent's full log"
-                                }
-                            }}
-                        </span>
-                    </summary>
-                    <div class="logbook-body">
-                    <Show
-                        when=move || run.with(|r| r.is_some())
-                        fallback=|| {
-                            view! {
-                                <p class="sub small">
-                                    "No agent has worked on this yet. The logbook opens with its first run."
-                                </p>
-                            }
-                        }
+                <nav class="tabs" aria-label="Work order views">
+                    <a
+                        href=move || tab_href("")
+                        class:active=move || !metrics.get()
+                        aria-current=move || (!metrics.get()).then_some("page")
                     >
-                        <ConversationOf plan_id=run_id/>
-                    </Show>
+                        "Work order"
+                    </a>
+                    <a
+                        href=move || tab_href("?view=metrics")
+                        class:active=move || metrics.get()
+                        aria-current=move || metrics.get().then_some("page")
+                    >
+                        "Metrics"
+                    </a>
+                </nav>
+                <Show when=move || metrics.get()>
+                    <OrderMetrics item=item/>
+                </Show>
+                // Hidden rather than taken down, so that what the user has
+                // typed or opened in it is there when he comes back.
+                <div hidden=move || metrics.get()>
+                    <div class="item-layout">
+                        <div class="item-main">
+                            <Packet item=item drafts=drafts/>
+                        </div>
+                        <ItemRail item=item/>
                     </div>
-                </details>
+                    <details class="card logbook">
+                        <summary>
+                            <h2>"Logbook"</h2>
+                            <span class="small muted">
+                                {move || {
+                                    if item.with(|i| i.as_ref().is_some_and(WorkItem::is_review_at_gate)) {
+                                        "The review's conversation"
+                                    } else {
+                                        "The agent's full log"
+                                    }
+                                }}
+                            </span>
+                        </summary>
+                        <div class="logbook-body">
+                        <Show
+                            when=move || run.with(|r| r.is_some())
+                            fallback=|| {
+                                view! {
+                                    <p class="sub small">
+                                        "No agent has worked on this yet. The logbook opens with its first run."
+                                    </p>
+                                }
+                            }
+                        >
+                            <ConversationOf plan_id=run_id/>
+                        </Show>
+                        </div>
+                    </details>
+                </div>
             </Show>
         </div>
     }
@@ -361,7 +397,12 @@ fn standing(item: &WorkItem) -> (&'static str, &'static str) {
 
 /// What the user can do to an item from where it stands.
 #[component]
-fn ItemActions(item: Memo<Option<WorkItem>>, drafts: Drafts) -> impl IntoView {
+fn ItemActions(
+    item: Memo<Option<WorkItem>>,
+    drafts: Drafts,
+    /// See [`ActionBar`].
+    packet_at: Memo<Option<String>>,
+) -> impl IntoView {
     let state = expect_context::<KingdomState>();
 
     // Its own memo, so a new state does not close the picker.
@@ -408,7 +449,7 @@ fn ItemActions(item: Memo<Option<WorkItem>>, drafts: Drafts) -> impl IntoView {
                     <b>{move || looks.get().1}</b>
                     <span class="muted">{move || item.with(|i| i.as_ref().map(whereabouts))}</span>
                 </div>
-                {move || decision.get().map(|_| view! { <ActionBar item=item drafts=drafts/> })}
+                {move || decision.get().map(|_| view! { <ActionBar item=item drafts=drafts packet_at=packet_at/> })}
                 <div class="row wrap quiet-actions">
                     {move || restart.get().map(|(request, item, pr)| view! {
                         <RestartFromIntake request=request item=item pr=pr/>
@@ -2242,6 +2283,63 @@ mod packet_tests {
         });
     }
 
+    /// What posts to GitHub from the packet cannot be pressed on the Metrics
+    /// tab, which hides what would be posted.
+    #[test]
+    fn what_the_packet_holds_is_not_sent_while_it_is_hidden() {
+        let bar = |item: WorkItem, filing: bool, packet_at: Option<&str>| {
+            let packet_at = packet_at.map(String::from);
+            Owner::new().with(|| {
+                let page = Shown::new(item);
+                page.state
+                    .kingdom
+                    .update(|k| k.plans.push(a_reviewed_run()));
+                provide_context(page.state);
+                let (item, drafts) = (page.item, drafts(page.state, page.item));
+                if let Some(c) = drafts.comments.get_untracked() {
+                    c.filing.set(filing);
+                }
+                view! { <ActionBar item=item drafts=drafts packet_at=packet_at/> }.to_html()
+            })
+        };
+        let hidden = Some("/order/WO-1");
+        // The tag `label` is on.
+        let tag = |html: &str, label: &str| {
+            let before = html.split(label).next().unwrap();
+            before[before.rfind('<').unwrap()..].to_string()
+        };
+
+        let mut review = at_qc(Pipeline::pr_review(), StageKind::Review);
+        review.run = Some(PlanId::new("mine"));
+        assert!(bar(review.clone(), true, None).contains("action-panel"));
+        let html = bar(review, true, hidden);
+        assert!(!html.contains("action-panel"), "{html}");
+        let file = tag(&html, "File comments");
+        assert!(file.contains("href=\"/order/WO-1\""), "{file}");
+
+        let mut design = at_qc(Pipeline::pr_feedback(), StageKind::Spec);
+        design.feedback = some_feedback();
+        let mut done = at_qc(Pipeline::pr_feedback(), StageKind::Review);
+        done.feedback = some_feedback();
+        for (item, label) in [
+            (design, "Post the answers and finish"),
+            (done, "Ship the fixes and post the answers"),
+        ] {
+            let html = bar(item.clone(), false, None);
+            assert!(!tag(&html, label).contains(" disabled"), "{html}");
+            assert!(!html.contains("Work order tab"), "{html}");
+            let html = bar(item, false, hidden);
+            assert!(tag(&html, label).contains(" disabled"), "{html}");
+            assert!(html.contains("Work order tab"), "{html}");
+            let rework = tag(&html, "Request changes");
+            assert!(!rework.contains(" disabled"), "{rework}");
+        }
+
+        // Nothing else is held back.
+        let html = bar(at_qc(Pipeline::bug_fix(), StageKind::Build), false, hidden);
+        assert!(!html.contains(" disabled"), "{html}");
+    }
+
     /// The user's edits to the answers are saved before a verdict is sent, so
     /// neither that nor a note may redraw their card. The next gate must.
     #[test]
@@ -2342,7 +2440,7 @@ mod isolated_orders {
         let id = item.id.to_string();
         drawn(
             item,
-            || view! { <ItemPage id=Memo::new(move |_| id.clone())/> },
+            || view! { <ItemPage id=Memo::new(move |_| id.clone()) metrics=false/> },
         )
     }
 
@@ -2424,7 +2522,7 @@ mod isolated_orders {
         let id = item.id.to_string();
         let html = drawn(&item, || {
             expect_context::<KingdomState>().requests.set(vec![request]);
-            view! { <ItemPage id=Memo::new(move |_| id.clone())/> }
+            view! { <ItemPage id=Memo::new(move |_| id.clone()) metrics=false/> }
         });
         assert!(html.contains("Fix dates"), "no order was drawn");
         assert!(

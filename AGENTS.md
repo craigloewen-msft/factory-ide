@@ -94,6 +94,7 @@ the factory adds):
 | why this needs you | `gate::review_reasons`, `ReviewReason` |
 | an escape, the shipped ledger | `WatchOutcome::Escaped`, `factory/watch.rs`, `LedgerPage` |
 | the metrics screen | `insights::compute`, `MetricsPage` |
+| an order's Metrics tab | `metrics::order_spend`, `OrderMetrics` |
 | the charter | `.factory/charter.md`, `charter.rs` |
 | a proving ground (fixture) | `FixtureSpec`, `fixtures.rs` |
 | a request filed by a project, about the factory | `SourceKind::AgentReport`, `file_factory_request`, `intake::file_from_run` |

@@ -1,6 +1,7 @@
 //! Text being typed into a work order's boxes must survive the page's own
 //! updates: another agent speaking, or a note on the order itself. And a tab
 //! must reload once the server restarts into a newer build, without losing it.
+//! An order's Metrics tab, which hides those boxes, must not lose it either.
 //!
 //! What empties a box is a view being rebuilt in the browser, which nothing
 //! native can observe. So this starts the real server on a throwaway proving
@@ -443,6 +444,102 @@ async fn typed_text_survives_the_pages_own_updates() {
         cases.len(),
         lost.join("\n  ")
     );
+}
+
+/// The Metrics tab hides the rest of an order's page: what is typed there stays,
+/// a diagram in it is drawn once it can be measured, and what its packet holds
+/// is not sent from where it cannot be read.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "launches a real browser and needs `cargo leptos build`"]
+async fn an_orders_page_outlives_its_metrics_tab() {
+    const REPLY: &str = "document.querySelector('textarea.feedback-reply')";
+    const POST: &str = "document.querySelector('.action-panel .send')";
+    let tab = |name: &str| {
+        format!(
+            "[...document.querySelectorAll('nav.tabs a')]\
+             .find(a => a.textContent.trim() === {name:?})"
+        )
+    };
+    let button = |label: &str| {
+        format!(
+            "[...document.querySelectorAll('.action-buttons > *')]\
+             .find(b => b.textContent.trim().startsWith({label:?}))"
+        )
+    };
+
+    let home = tempfile::tempdir().unwrap();
+    let port = spare_port();
+    seed(home.path(), port);
+    let diagram = "```mermaid\nflowchart LR\n  A[\"Request comes in\"] --> B[\"Build it\"]\n```";
+    amend(
+        &items_dir(home.path()),
+        "WO-152",
+        "report",
+        json!({"stage": 4, "attempt": 1, "status": "Done", "summary": diagram}),
+    );
+    let _server = serve(home.path(), port);
+    let page = Page {
+        name: "metrics-tab",
+        browsers: BrowserSessionManager::new(),
+        base: format!("http://127.0.0.1:{port}"),
+        say: String::new(),
+        set_dependencies: String::new(),
+    };
+    let open = async |path: &str| {
+        let url = format!("{}{path}", page.base);
+        let opened = page.browsers.navigate(page.name, &url, PATIENCE).await;
+        opened.expect("the page loads");
+        page.until(
+            "!!document.querySelector('.spend-table, .order-metrics')",
+            path,
+        )
+        .await;
+        tokio::time::sleep(SETTLE).await;
+    };
+
+    open("/order/WO-152?view=metrics").await;
+    let ship = button("Ship the fixes");
+    assert_eq!(page.eval(&format!("{ship}.disabled")).await, json!(true));
+    page.eval(&format!("{}.click()", tab("Work order"))).await;
+    page.until(
+        "[...document.querySelectorAll('pre.mermaid foreignObject')]\
+         .filter(l => l.textContent.trim() && l.getBoundingClientRect().width > 40).length === 2",
+        "the diagram's two labels have a size",
+    )
+    .await;
+    assert_eq!(page.eval(&format!("{ship}.disabled")).await, json!(false));
+    page.eval(&format!(
+        "(() => {{ const b = {REPLY}; b.focus(); b.select(); \
+         return document.execCommand('insertText', false, {TYPED:?}) }})()"
+    ))
+    .await;
+    for name in ["Metrics", "Work order"] {
+        page.eval(&format!("{}.click()", tab(name))).await;
+        tokio::time::sleep(SETTLE).await;
+        let hidden = page
+            .eval(&format!("!{REPLY}.getClientRects().length"))
+            .await;
+        assert_eq!(hidden, json!(name == "Metrics"));
+        let text = page.eval(&format!("{REPLY}.value")).await;
+        assert_eq!(text, json!(TYPED), "on {name}");
+    }
+
+    open("/order/WO-120?view=metrics").await;
+    page.eval(&format!("{}.click()", button("File comments")))
+        .await;
+    let comment = "!!document.querySelector('.report-comment-text')?.getClientRects().length";
+    page.until(
+        &format!("!!{POST} && {comment}"),
+        "the form and its comments",
+    )
+    .await;
+    page.eval(&format!("{}.click()", tab("Metrics"))).await;
+    page.until(&format!("!{POST}"), "no posting what is hidden")
+        .await;
+    page.eval(&format!("{}.click()", tab("Work order"))).await;
+    page.until(&format!("!!{POST} && {comment}"), "the form comes back")
+        .await;
+    page.browsers.close(page.name).await;
 }
 
 /// See [`Updating::slow`].

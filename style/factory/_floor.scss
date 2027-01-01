@@ -195,6 +195,8 @@ details.card.direct {
 @media (max-width: 700px) {
   .order-pick-panel { position: fixed; left: 16px; right: 16px; top: auto; bottom: 16px; width: auto; }
 }
+.action-bar p a { color: var(--text); text-decoration: underline; text-underline-offset: 3px; }
+.page-head .facts .spent { text-decoration: underline dotted; text-underline-offset: 3px; &:hover { color: var(--text); } }
 .item-layout {
   display: grid; grid-template-columns: minmax(0, 2fr) minmax(280px, 1fr);
   gap: 16px; align-items: start;

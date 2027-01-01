@@ -18,9 +18,9 @@
 use crate::model::{City, Plan, Timestamp};
 use crate::stop::StopKind;
 use crate::{
-    CheckOutcome, CheckResult, External, Gate, ItemState, Landed, OpenedPullRequest, Pipeline,
-    QcVerdict, ReportStatus, Risk, Size, StageKind, StageReport, TrailEntry, TrailKind, Verdict,
-    WatchOutcome, WorkItem, WorkItemId,
+    CheckOutcome, CheckResult, Executor, External, Gate, ItemState, Landed, OpenedPullRequest,
+    Pipeline, QcVerdict, ReportStatus, Risk, Size, StageKind, StageReport, TrailEntry, TrailKind,
+    Verdict, WatchOutcome, WorkItem, WorkItemId,
 };
 
 const HOUR: i64 = 60 * 60 * 1000;
@@ -117,7 +117,14 @@ impl Story {
                         TrailKind::Reported,
                         format!("{} reported done.", kind.label()),
                     );
-                    self.item.cost.add("claude-sonnet-4", 42_000, 3_100);
+                    if kind.executor() == Executor::Agent {
+                        self.item.note_usage("claude-sonnet-4", 42_000, 3_100);
+                    }
+                    if kind == StageKind::Build {
+                        // A helper on a cheaper model.
+                        self.item
+                            .note_usage("copilot/mai-code-2-flash", 18_000, 900);
+                    }
                 }
             }
             self.item.stage += 1;
@@ -543,7 +550,7 @@ pub fn catalogue(cities: &[City], _plans: &[Plan]) -> Vec<WorkItem> {
     )
     .risk(Risk::Medium, Size::XL, &[])
     .walk_to(build);
-    s.item.cost.add("claude-opus-4", 2_400_000, 180_000);
+    s.item.note_usage("claude-opus-4", 2_400_000, 180_000);
     items.push(
         s.stop(
             StopKind::BudgetExceeded,

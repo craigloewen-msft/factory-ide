@@ -7,7 +7,8 @@
 //! days before it. A day outside its limits is flagged, with the likely cause
 //! when the data shows one (the build model changed).
 
-use crate::work::{Verdict, WatchOutcome, WorkItem};
+use crate::pipeline::StageKind;
+use crate::work::{Cost, Verdict, WatchOutcome, WorkItem};
 use crate::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -119,6 +120,129 @@ pub(crate) fn model_usage(finished: &[&WorkItem]) -> Vec<ModelUsage> {
             .then((b.tokens_in + b.tokens_out).cmp(&(a.tokens_in + a.tokens_out)))
     });
     rows
+}
+
+/// One line of an order's own cost.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SpendRow {
+    pub label: String,
+    pub cost: Cost,
+    /// Of the order's dollars, or of its tokens when nothing it used has a
+    /// known price. `None` for a cost with no price beside ones that have.
+    pub share: Option<f64>,
+}
+
+/// One stage's cost, and what each model spent there.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StageSpend {
+    pub row: SpendRow,
+    /// Spent on the review, before the order moved to the line that fixes
+    /// its findings.
+    pub before_fix: bool,
+    pub models: Vec<SpendRow>,
+}
+
+/// What one order cost, by model and by stage. The rows of each, with
+/// `unsplit`, add up to `total`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OrderSpend {
+    pub total: Cost,
+    /// Costliest first.
+    pub models: Vec<SpendRow>,
+    /// In the order the line runs them.
+    pub stages: Vec<StageSpend>,
+    /// Recorded before spend was kept per stage and model.
+    pub unsplit: Option<SpendRow>,
+    /// Some of it has no known price, so the dollars are not all of it.
+    pub partial: bool,
+}
+
+fn unpriced(cost: &Cost) -> bool {
+    cost.tokens() > 0 && cost.usd.is_none()
+}
+
+pub fn order_spend(item: &WorkItem) -> OrderSpend {
+    let total = item.cost;
+    let dollars = total.usd.filter(|usd| *usd > 0.0);
+    let row = |label: String, cost: Cost| SpendRow {
+        label,
+        share: match dollars {
+            Some(all) => cost.usd.map(|usd| usd / all),
+            None => (total.tokens() > 0).then(|| cost.tokens() as f64 / total.tokens() as f64),
+        },
+        cost,
+    };
+    let rows = |by: BTreeMap<&str, Cost>| {
+        let mut rows: Vec<SpendRow> = by.into_iter().map(|(m, c)| row(m.into(), c)).collect();
+        rows.sort_by(|a, b| {
+            let usd = |r: &SpendRow| r.cost.usd.unwrap_or(0.0);
+            usd(b)
+                .total_cmp(&usd(a))
+                .then(b.cost.tokens().cmp(&a.cost.tokens()))
+        });
+        rows
+    };
+
+    let mut split = Cost::default();
+    let mut models: BTreeMap<&str, Cost> = BTreeMap::new();
+    // By what sorts them: what came before the fix first, then the line's order.
+    type Key = (bool, usize, &'static str);
+    let mut stages: BTreeMap<Key, (StageKind, Cost, BTreeMap<&str, Cost>)> = BTreeMap::new();
+    for e in &item.spend {
+        split.join(&e.cost);
+        models.entry(&e.model).or_default().join(&e.cost);
+        let on_line = item
+            .line
+            .stages
+            .get(e.stage)
+            .is_some_and(|s| s.kind == e.kind);
+        let (_, cost, by) = stages
+            .entry((on_line, e.stage, e.kind.key()))
+            .or_insert_with(|| (e.kind, Cost::default(), BTreeMap::new()));
+        cost.join(&e.cost);
+        by.entry(&e.model).or_default().join(&e.cost);
+    }
+    let stages = stages
+        .into_iter()
+        .map(|((on_line, index, _), (kind, cost, by))| {
+            let of_kind = |upto: usize| {
+                let stages = item.line.stages.iter().take(upto);
+                stages.filter(|s| s.kind == kind).count()
+            };
+            // A line may have two stages of a kind.
+            let label = if on_line && of_kind(usize::MAX) > 1 {
+                format!("{} {}", kind.label(), of_kind(index + 1))
+            } else {
+                kind.label().to_string()
+            };
+            StageSpend {
+                row: row(label, cost),
+                before_fix: !on_line,
+                models: rows(by),
+            }
+        })
+        .collect();
+
+    let rest = Cost {
+        tokens_in: total.tokens_in.saturating_sub(split.tokens_in),
+        tokens_out: total.tokens_out.saturating_sub(split.tokens_out),
+        requests: total.requests.saturating_sub(split.requests),
+        // The two sums are of the same prices, added in another order.
+        usd: total
+            .usd
+            .map(|usd| usd - split.usd.unwrap_or(0.0))
+            .filter(|usd| *usd > 1e-6),
+    };
+    let unsplit = (rest.tokens() > 0 || rest.requests > 0)
+        .then(|| row("Not split by stage and model".into(), rest));
+    OrderSpend {
+        total,
+        partial: item.spend.iter().any(|e| unpriced(&e.cost))
+            || unsplit.as_ref().is_some_and(|r| unpriced(&r.cost)),
+        models: rows(models),
+        stages,
+        unsplit,
+    }
 }
 
 /// The model that built an item: the one that made most of its building
@@ -400,6 +524,114 @@ mod tests {
             (usd - item.cost.usd.unwrap_or(0.0)).abs() < 1e-9,
             "the rows add up to the order's cost"
         );
+    }
+
+    const OPUS: &str = "copilot/claude-opus-5.5";
+    const FLASH: &str = "copilot/mai-code-2-flash";
+    const NO_PRICE: &str = "copilot/mai-code-2";
+
+    /// An order on `line` after `(stage, model, input, output)` calls.
+    fn spent(line: Pipeline, calls: &[(usize, &str, u64, u64)]) -> WorkItem {
+        let id = WorkItemId::numbered(1);
+        let mut i = WorkItem::new(id, CityId::new("web"), "Fix it", line, None);
+        for (stage, model, tokens_in, tokens_out) in calls {
+            i.stage = *stage;
+            i.note_usage(model, *tokens_in, *tokens_out);
+        }
+        i
+    }
+
+    /// Checks that each breakdown adds up to the order, and returns it with
+    /// its stages' names.
+    fn adds_up(item: &WorkItem) -> (OrderSpend, Vec<String>) {
+        let s = order_spend(item);
+        let stages: Vec<&SpendRow> = s.stages.iter().map(|s| &s.row).collect();
+        let within: Vec<&SpendRow> = s.stages.iter().flat_map(|s| &s.models).collect();
+        for rows in [s.models.iter().collect(), stages, within] {
+            let mut sum = Cost::default();
+            let mut share = 0.0;
+            for r in rows.into_iter().chain(&s.unsplit) {
+                sum.join(&r.cost);
+                share += r.share.unwrap_or(0.0);
+            }
+            let counts = |c: &Cost| (c.tokens_in, c.tokens_out, c.requests);
+            assert_eq!(counts(&sum), counts(&item.cost));
+            assert_eq!(sum.usd.is_some(), item.cost.usd.is_some());
+            let apart = sum.usd.unwrap_or(0.0) - item.cost.usd.unwrap_or(0.0);
+            assert!(apart.abs() < 1e-9, "off by ${apart}");
+            assert!((share - 1.0).abs() < 1e-9, "shares add up to {share}");
+        }
+        let names = s.stages.iter().map(|s| s.row.label.clone()).collect();
+        (s, names)
+    }
+
+    #[test]
+    fn an_orders_cost_is_split_by_model_and_by_stage_with_its_helpers() {
+        let (s, stages) = adds_up(&spent(
+            Pipeline::bug_fix(),
+            &[
+                (4, FLASH, 90_000, 0),
+                (4, OPUS, 50_000, 900),
+                (1, OPUS, 10_000, 500),
+                (4, FLASH, 80_000, 0),
+            ],
+        ));
+        assert_eq!(stages, ["Design", "Build"], "in the line's order");
+        let names = |rows: &[SpendRow]| rows.iter().map(|r| r.label.clone()).collect::<Vec<_>>();
+        assert_eq!(names(&s.models), [OPUS, FLASH], "costliest first");
+        assert_eq!(names(&s.stages[1].models), [OPUS, FLASH]);
+        assert!(!s.partial && s.unsplit.is_none());
+    }
+
+    #[test]
+    fn a_model_with_no_price_has_no_share_of_the_dollars() {
+        let calls = [(1, OPUS, 1_000, 100), (4, NO_PRICE, 9_000, 0)];
+        let (s, _) = adds_up(&spent(Pipeline::bug_fix(), &calls));
+        assert!(s.partial);
+        assert_eq!((s.models[1].cost.usd, s.models[1].share), (None, None));
+        // With no price at all the tokens are shared out instead.
+        let calls = [(1, NO_PRICE, 1_000, 0), (4, NO_PRICE, 3_000, 0)];
+        let (s, _) = adds_up(&spent(Pipeline::bug_fix(), &calls));
+        assert_eq!(s.stages[1].row.share, Some(0.75));
+    }
+
+    #[test]
+    fn spend_from_before_it_was_split_is_kept_apart() {
+        let mut old = spent(Pipeline::bug_fix(), &[]);
+        assert_eq!(order_spend(&old).unsplit, None, "nothing spent yet");
+        old.cost.add(OPUS, 5_000, 200);
+        let (s, stages) = adds_up(&old);
+        assert!(stages.is_empty() && s.models.is_empty());
+        assert_eq!(s.unsplit.unwrap().cost, old.cost);
+        // One that went on after the split was first recorded has both.
+        old.stage = 4;
+        old.note_usage(OPUS, 1_000, 50);
+        let (s, stages) = adds_up(&old);
+        assert_eq!(stages, ["Build"]);
+        assert_eq!(s.unsplit.unwrap().cost.requests, 1);
+    }
+
+    #[test]
+    fn a_review_that_became_a_fix_keeps_its_own_row() {
+        let mut i = spent(Pipeline::pr_review(), &[(1, OPUS, 9_000, 90)]);
+        i.line = Pipeline::feature();
+        for stage in [1, 3, 4] {
+            i.stage = stage;
+            i.note_usage(OPUS, 1_000, 10);
+        }
+        let (s, stages) = adds_up(&i);
+        assert_eq!(stages, ["Agent review", "Design", "Build", "Agent review"]);
+        let before: Vec<bool> = s.stages.iter().map(|s| s.before_fix).collect();
+        assert_eq!(before, [true, false, false, false]);
+    }
+
+    #[test]
+    fn two_stages_of_a_kind_are_told_apart() {
+        let mut line = Pipeline::feature();
+        let build = line.stages[3].clone();
+        line.stages.insert(4, build);
+        let (_, stages) = adds_up(&spent(line, &[(3, OPUS, 10, 1), (4, OPUS, 10, 1)]));
+        assert_eq!(stages, ["Build 1", "Build 2"]);
     }
 
     #[test]
