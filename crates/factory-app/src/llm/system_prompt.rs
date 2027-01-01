@@ -928,7 +928,8 @@ const REVIEW: &str = "You are in Review mode. You are reviewing someone else's p
         report are shown to the user beside your findings so he can see it work too. Test what \
         it claims, then the edges it is likely to have missed. If it cannot be run in a browser, say why and test it \
         the way it can be.\n\
-     3. Run the project's tests and checks.\n\
+     3. Run the project's tests and checks, except any that the project's guidance says not \
+        to repeat.\n\
      4. Read the code: correctness, edge cases, error handling, security, performance, \
         readability, tests that are missing (unless you are told what this project wants \
         instead), and whether it fits how the project already does \
@@ -1623,6 +1624,17 @@ mod tests {
         let block = workspace_block(&workspace, factory_core::Isolation::Sealed, &[]);
         assert!(block.contains("target/plans/plan-1"), "{block}");
         assert!(block.contains(".kingdom/cargo-home"), "{block}");
+    }
+
+    /// The remit is read after the project's guidance, so a flat "run the tests"
+    /// would undo guidance that says not to repeat what has already passed.
+    #[test]
+    fn a_review_runs_the_tests_unless_the_guidance_says_not_to_repeat_them() {
+        let remit = permissions_block(Permissions::Review, false);
+        assert!(remit.contains(
+            "Run the project's tests and checks, except any that the project's guidance says \
+             not to repeat."
+        ));
     }
 
     /// An approved plan is told it is carrying out a plan; an unapproved one is

@@ -590,6 +590,7 @@ mod tests {
                 format!("build/app-{OURS}/output"),
                 format!("deps/libmd5-{HASH}.rlib"),
                 format!("deps/app-{OURS}"),
+                "incremental/app-1a2b3c/s-1/query-cache.bin".to_string(),
                 "app".to_string(),
             ] {
                 self.write(&format!("{target}/debug/{file}"));

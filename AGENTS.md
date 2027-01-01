@@ -264,6 +264,22 @@ background test run to finish before starting Clippy or another build. They
 share a target directory and can block each other. Separate worktrees have
 separate targets and can build in parallel.
 
+**Check once, not repeatedly.** Building and testing take more of an order's
+time than the model does, so:
+
+- While you work, run only the tests for what you changed, such as
+  `cargo test -p factory-app --no-default-features --features ssr --lib -- <name>`.
+  Run the full check once, at the end of Build, and again only if you change
+  code after it.
+- A review does not repeat a full check that Build reports as passing on the
+  same code. Spend the time reading the change and using the app.
+- If a test you did not touch fails, run it alone, once. If it passes, name it
+  in your report and move on. Do not build a second copy of the project or loop
+  the suite to prove it unreliable, unless the order is about that test.
+- When you start the app with `tmux_run`, wait for port 3000, not for text.
+- Run a command that takes several minutes with `tmux_run` and send its output
+  to a file. It survives a restart of the factory; a `bash` command does not.
+
 No test launches a browser by default, so the suite needs nothing installed. The
 exception is opt-in: `cargo test -p factory-browser -- --ignored` launches a
 real Chrome. The factory finds Chrome itself at runtime — `PATH`, the usual install

@@ -3096,7 +3096,7 @@ mod tests {
             // not end up in the user's own Cargo home.
             .env("CARGO_HOME", root.join("target/cargo-home"))
             .env("CARGO_TARGET_DIR", plan_target(root, workspace).unwrap())
-            .env("CARGO_INCREMENTAL", "0")
+            .env_remove("CARGO_INCREMENTAL")
             .env_remove("RUSTC_WRAPPER")
             .output()
             .unwrap();

@@ -1077,6 +1077,11 @@ When a plan *lands*, the third-party crates it compiled move to
   Never a sealed plan's (`worktree::discard_sealed_build`): it could have left a
   program there that no diff shows, for a later plan to run outside a seal.
 - **A seed ends 14 days after its first build**, or old versions would pile up.
+- **Incremental builds are on**, as Cargo has them by default, so an edit does
+  not compile a whole crate again. They take disk: for this repository a plan's
+  directory is about 12 GB after its first builds rather than 6.6 GB, and grows
+  from there (16 GB has been seen). They are never in the seed. Do not set
+  `CARGO_INCREMENTAL=1`: sccache then refuses to run.
 - A seed that is missing or cannot be copied leaves the target empty.
 
 A kingdom recorded under the old layout is migrated on open. It **copies** and

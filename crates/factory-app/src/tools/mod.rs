@@ -902,9 +902,9 @@ pub fn child_environment(shop: &Sandbox) -> Vec<(String, String)> {
     }
     if let Some(dir) = plan_cargo_target(shop.root()) {
         out.push(("CARGO_TARGET_DIR".to_string(), dir.display().to_string()));
-        // Incremental output is local to this target directory, cannot be
-        // shared by sccache, and otherwise accounts for most of each plan.
-        out.push(("CARGO_INCREMENTAL".to_string(), "0".to_string()));
+        // `CARGO_INCREMENTAL` is left alone. Off, every edit compiles a whole
+        // crate again; on, sccache refuses to run. Left to Cargo, the
+        // workspace's own crates are incremental and sccache passes them by.
         // `which` answers for WSL, and a Windows build cannot run WSL's.
         if shop.isolation().is_sealed() {
             // Empty rather than absent, which also overrides an inherited one.
@@ -1207,9 +1207,8 @@ mod tests {
                 .map(|(_, value)| Path::new(value));
             let expected = dir.path().join("target").join("plans").join(id);
             assert_eq!(target, Some(expected.as_path()));
-            assert!(env
-                .iter()
-                .any(|(key, value)| key == "CARGO_INCREMENTAL" && value == "0"));
+            // Neither value will do: see `child_environment`.
+            assert!(env.iter().all(|(key, _)| key != "CARGO_INCREMENTAL"));
         }
     }
 
