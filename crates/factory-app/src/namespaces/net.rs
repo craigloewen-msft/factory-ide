@@ -2285,9 +2285,17 @@ pub(crate) mod tests {
         }
         assert_eq!(seen.len(), 625, "every block is tried before giving up");
 
-        let ours = choose_host_ports(&plan, &[]).expect("some block is free");
-        assert_ne!(choose_host_ports(&plan, &[ours]), Some(ours), "held");
-        let _busy = std::net::TcpListener::bind(("127.0.0.1", ours + 7)).unwrap();
+        assert_ne!(choose_host_ports(&plan, &[first]), Some(first), "held");
+        // Another program may have any one block, so use the first plan whose
+        // block has the port free, and keep it.
+        let (plan, ours, _busy) = (0..1000)
+            .find_map(|n| {
+                let plan = PlanId::new(format!("plan-with-ports-{n}"));
+                let first = choose_block(&plan, |_| true)?;
+                let busy = std::net::TcpListener::bind(("127.0.0.1", first + 7)).ok()?;
+                Some((plan, first, busy))
+            })
+            .expect("some port is free");
         assert_ne!(choose_host_ports(&plan, &[]), Some(ours), "busy");
     }
 
@@ -2295,22 +2303,47 @@ pub(crate) mod tests {
     /// other port never does, or a plan's `:3000` would take the user's.
     #[test]
     fn only_a_port_in_the_block_keeps_its_number() {
-        let first = choose_host_ports(&PlanId::new("plan-keeping-numbers"), &[]).unwrap();
-        let opened = |guest, block| {
-            let listener = open_host_port(guest, block).expect("some port is free");
-            listener.local_addr().unwrap().port()
-        };
+        let port = |l: &std::net::TcpListener| l.local_addr().unwrap().port();
+        let open = |guest, block| open_host_port(guest, block).expect("some port is free");
+        // Kept open throughout. Once let go, a port can be taken by another
+        // program, or still be held by a child another test is starting.
+        let (first, _held) = (HOST_BLOCKS_LOW..=HOST_BLOCKS_HIGH)
+            .step_by(HOST_BLOCK.into())
+            .find_map(|first| {
+                let ends = [first, first + HOST_BLOCK - 1];
+                let held = ends.map(|guest| open(guest, Some(first)));
+                (held.each_ref().map(port) == ends).then_some((first, held))
+            })
+            .expect("a port in a free block keeps its number");
+
         let elsewhere = HOST_PORT_LOW..=HOST_PORT_HIGH;
+        for (guest, block, why) in [
+            (first + HOST_BLOCK, Some(first), "past the block"),
+            (3000, Some(first), "below the block"),
+            (first + 1, None, "no block"),
+            (first, Some(first), "taken"),
+        ] {
+            assert!(elsewhere.contains(&port(&open(guest, block))), "{why}");
+        }
+    }
 
-        let last = first + HOST_BLOCK - 1;
-        assert_eq!(opened(first, Some(first)), first);
-        assert_eq!(opened(last, Some(first)), last);
-        assert!(elsewhere.contains(&opened(last + 1, Some(first))));
-        assert!(elsewhere.contains(&opened(3000, Some(first))));
-        assert!(elsewhere.contains(&opened(first, None)));
-
-        let _taken = std::net::TcpListener::bind(("127.0.0.1", first)).unwrap();
-        assert!(elsewhere.contains(&opened(first, Some(first))));
+    /// WO-586: the two tests above failed when something else on the machine had
+    /// the port they were about to open. Here that is other copies of the test.
+    #[test]
+    fn the_block_tests_pass_whatever_else_runs() {
+        let tests: [(&str, fn()); 2] = [
+            (
+                "keeps its number",
+                only_a_port_in_the_block_keeps_its_number,
+            ),
+            ("free block", each_plan_gets_a_free_block_of_its_own),
+        ];
+        let failed = tests.map(|(name, test)| {
+            let copies: Vec<_> = (0..16).map(|_| std::thread::spawn(test)).collect();
+            let failed = copies.into_iter().filter_map(|c| c.join().err()).count();
+            (name, failed)
+        });
+        assert!(failed.iter().all(|(_, n)| *n == 0), "of 16: {failed:?}");
     }
 
     /// A plan clearing up with `pkill` stops its own server and nobody else's.

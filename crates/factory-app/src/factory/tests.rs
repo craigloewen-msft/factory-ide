@@ -2838,12 +2838,25 @@ mod stuck_stage {
 
     #[tokio::test]
     async fn auto_run_gives_up_on_a_stage_that_always_loops() {
+        gives_up_on_a_stage_that_always_loops(false).await;
+    }
+
+    /// WO-586: the test above failed when the investigation of the stop ended
+    /// just before its last look. Here it always has.
+    #[tokio::test]
+    async fn auto_run_gives_up_whatever_else_runs() {
+        gives_up_on_a_stage_that_always_loops(true).await;
+    }
+
+    async fn gives_up_on_a_stage_that_always_loops(investigated_first: bool) {
         let _gate = GLOBAL_KINGDOM.lock().await;
         let _floor = floor();
         auto_run(true).await;
+        // The stop is investigated too. A fix for it would start the stage again,
+        // so this investigation finds nothing to fix.
         let id = engine::create(
             &CityId::new("c1"),
-            "Add a greeting [[scenario:loop]]",
+            "Add a greeting [[scenario:loop]] [[finding:none]]",
             line(),
         )
         .unwrap()
@@ -2855,11 +2868,23 @@ mod stuck_stage {
             .await;
             backdate_the_stop(&id, 20);
         }
+        if investigated_first {
+            let filed = requests()
+                .into_iter()
+                .find(|r| r.investigates.as_ref().is_some_and(|s| s.item == id))
+                .expect("the stop is looked into");
+            let RequestState::Dispatched { item } = settled(&filed.id).await.state else {
+                panic!("the investigation did not start by itself");
+            };
+            until(&item, "an end", |i| i.state.is_settled()).await;
+        }
         for _ in 0..5 {
             engine::tick();
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        assert!(is_stopped(&engine::item(&id).unwrap()));
+        let left = engine::item(&id).unwrap();
+        assert!(is_stopped(&left), "{:#?}", left.trail);
+        assert_eq!(left.restarts, 3, "{:#?}", left.trail);
         scrap(&id);
     }
 
