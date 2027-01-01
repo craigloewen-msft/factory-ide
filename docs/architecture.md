@@ -726,9 +726,10 @@ whether to run a check or rewrite a manifest, uses `disk::stat`, `found` or
 `windows::never_ran` tells a command that failed from one that never started.
 
 **Ports.** A Windows project's dev servers share the machine's ports, so they are
-in the lease book. `tmux_run` takes a `port`, which is claimed before the server
-starts and let go if the server does not start or ends. A subagent's port is
-leased to its parent's work, and what it runs is stopped with its parent.
+in the lease book. `tmux_run` takes a `port`, or a `readiness.port` to wait for,
+which is claimed before the server starts and let go if the server does not start
+or ends. A subagent's port is leased to its parent's work, and what it runs is
+stopped with its parent.
 `leases::watch_windows_servers` also reads what each server's job is
 listening on, which finds undeclared ports and puts the book right after a
 restart. The job's name is kept on its `tmux` window for that. A port is tested

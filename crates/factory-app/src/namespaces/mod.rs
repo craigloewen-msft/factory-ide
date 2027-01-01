@@ -688,6 +688,11 @@ mod tests {
             "and must land in exactly the network its parent is in, not a second one"
         );
 
+        assert!(
+            net::PortWatch::start(&subagent_id).own_network(),
+            "a port it waits for is looked for in that network"
+        );
+
         // Its scratch files are its parent's too. That namespace has no `/tmp`,
         // so it is one from before they did, and must not be called private.
         let files =

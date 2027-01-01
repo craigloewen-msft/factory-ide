@@ -35,6 +35,7 @@
 //! OS-level sandbox, a deliberate later decision.
 
 use super::{Refusal, Sandbox, Tool};
+use crate::namespaces::net::PortWatch;
 use factory_core::{ToolOutcome, WaitBudget};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -57,13 +58,24 @@ const CLI_TIMEOUT: Duration = Duration::from_secs(10);
 /// showing only the last 24 rows would miss exactly the line the model wants.
 const CAPTURE_START: &str = "-500";
 
-/// How often a readiness wait re-reads the pane.
+/// How many lines of the pane a report shows. What a server says about itself
+/// is at the end, and the rest is a `capture-pane` away.
+const REPORT_LINES: usize = 80;
+
+/// How many characters of the pane a report shows, because one line of a
+/// bundle or a JSON log can fill the whole capture.
+const REPORT_CHARS: usize = 8_000;
+
+/// How often a readiness wait looks again.
 ///
 /// Polling rather than tmux's own `wait-for`: readiness here is *text on a
-/// screen*, which the command being waited on knows nothing about and cannot
-/// signal. 100ms is below human notice and costs nothing next to a process
+/// screen* or *an open port*, and the command being waited on does not know
+/// that anyone is waiting, so it cannot signal. 100ms is below human notice and costs nothing next to a process
 /// that is starting up.
 const POLL: Duration = Duration::from_millis(100);
+
+/// [`POLL`] for a port on Windows, where each look is a call to the helper.
+const WINDOWS_POLL: Duration = Duration::from_millis(500);
 
 /// The longest a readiness wait may be asked to block.
 ///
@@ -117,8 +129,12 @@ impl Tool for TmuxRun {
          plan: no other plan and no session of the user's can see or kill it. \
          The pane stays inspectable after the command exits, so you can still \
          read why it died.\n\n\
-         Give `readiness` to block until the command prints something -- a \
-         port, a `ready`, a prompt -- rather than guessing with sleeps.\n\n\
+         Give `readiness` to block until it is up, rather than guessing with \
+         sleeps. For a server, wait for its `port`: that needs no guess at what \
+         it prints. Wait for `text` for anything else. The wait ends early if \
+         the command does.\n\n\
+         Do not pipe a server through `tail`, which prints nothing until the \
+         server ends. The answer is already short: the last 80 lines at most.\n\n\
          Come back to the window with the `tmux` tool: capture-pane to read it, \
          send-keys to type at it, kill-window to stop it."
             .to_string()
@@ -144,7 +160,7 @@ impl Tool for TmuxRun {
                 },
                 "port": {
                     "type": "integer",
-                    "description": "Windows projects only: the port this server will listen on. It is reserved first, so another work order's server is named instead of collided with."
+                    "description": "Windows projects only, and not needed with `readiness.port`: the port this server will listen on. It is reserved first, so another work order's server is named instead of collided with."
                 },
                 "keep_open_on_exit": {
                     "type": "boolean",
@@ -152,16 +168,19 @@ impl Tool for TmuxRun {
                 },
                 "readiness": {
                     "type": "object",
-                    "description": "Block until this text appears in the pane. Omit to return as soon as the window exists.",
-                    "required": ["text"],
+                    "description": "Block until the port opens or the text appears, whichever is first. Give at least one. Omit to return as soon as the window exists.",
                     "properties": {
+                        "port": {
+                            "type": "integer",
+                            "description": "Port to wait for, e.g. 3000. Best for a server. One that was already listening does not count."
+                        },
                         "text": {
                             "type": "string",
-                            "description": "Substring to wait for, e.g. `Listening on`."
+                            "description": "Substring of the output to wait for, e.g. `Compiled successfully`."
                         },
                         "timeout_seconds": {
                             "type": "integer",
-                            "description": "How long to wait for it. Default 30, at most 300. Timing out is reported, not an error -- the window keeps running."
+                            "description": "How long to wait. Default 30, at most 300. Timing out is reported, not an error -- the window keeps running."
                         }
                     }
                 }
@@ -210,17 +229,21 @@ impl Tool for TmuxRun {
             }
         }
         // Let go again by every return below until the server is there.
-        let mut claim = None;
-        if let (Some(_), Some(port)) = (&on_windows, input.get("port").and_then(Value::as_u64)) {
-            let plan = shop.plan().clone();
-            let claimed = match u16::try_from(port) {
-                Ok(port) => crate::factory::leases::claim_port(&plan, port).await,
-                Err(_) => Err(format!("{port} is not a port.")),
-            };
-            claim = match claimed {
-                Ok(claimed) => Some(claimed),
-                Err(why) => return Refusal::Refused(why).into(),
-            };
+        let mut claims = Vec::new();
+        if on_windows.is_some() {
+            let waited_for = readiness.as_ref().and_then(|r| r.port).map(u64::from);
+            let mut ports = vec![input.get("port").and_then(Value::as_u64), waited_for];
+            ports.dedup();
+            for port in ports.into_iter().flatten() {
+                let claimed = match u16::try_from(port) {
+                    Ok(port) => crate::factory::leases::claim_port(shop.plan(), port).await,
+                    Err(_) => Err(format!("{port} is not a port.")),
+                };
+                match claimed {
+                    Ok(claimed) => claims.push(claimed),
+                    Err(why) => return Refusal::Refused(why).into(),
+                }
+            }
         }
 
         let socket = socket_for(shop);
@@ -271,6 +294,8 @@ impl Tool for TmuxRun {
             arguments.push(variable);
         }
         arguments.push(&shell_command);
+        // Before the command starts, so that its own port is a new one.
+        let mut ports = Ports::Plan(PortWatch::start(shop.plan()));
         let started = cli(&socket, &arguments).await;
 
         let started = match started {
@@ -296,9 +321,10 @@ impl Tool for TmuxRun {
                 )
                 .into();
             }
-            if let Some(claim) = claim {
-                claim.serve(job);
+            for claim in claims {
+                claim.serve(job.clone());
             }
+            ports = Ports::Job(job);
         }
 
         if !keep_open {
@@ -313,12 +339,12 @@ impl Tool for TmuxRun {
             .await;
         }
 
-        let seen = match &readiness {
-            Some((wanted, limit)) => await_text(&socket, &window, wanted, *limit).await,
+        let waited = match &readiness {
+            Some(wanted) => Some(wait(&socket, &window, wanted, &ports).await),
             None => None,
         };
-
-        ToolOutcome::done(report(&socket, &window, &name, cmd, readiness.as_ref(), seen).await)
+        let look = look(&socket, &window).await;
+        ToolOutcome::done(report(&window, &name, cmd, waited.as_deref(), look))
     }
 
     /// Only when `readiness` was asked for: without it this returns as soon as
@@ -327,12 +353,12 @@ impl Tool for TmuxRun {
     ///
     /// [`WaitBudget::Patience`], because the readiness wait is a wait on
     /// *watching*, not on the work. When it runs out the command is still
-    /// running in its window and the model is told the text was not seen -- the
+    /// running in its window and the model is told what was not seen -- the
     /// same shape as a `bash` handle, and not a failure to flag.
     fn waits_for(&self, input: &Value) -> Option<WaitBudget> {
-        let (_, limit) = readiness(input).ok().flatten()?;
+        let wanted = readiness(input).ok().flatten()?;
         Some(WaitBudget::Patience {
-            seconds: limit.as_secs(),
+            seconds: wanted.limit.as_secs(),
         })
     }
 }
@@ -443,43 +469,63 @@ fn args(input: &Value) -> Result<Vec<String>, Refusal> {
     Ok(args)
 }
 
+/// What a `tmux_run` waits for: whichever of the two comes first.
+struct Readiness {
+    text: Option<String>,
+    port: Option<u16>,
+    limit: Duration,
+}
+
 /// Reads the optional readiness wait.
-fn readiness(input: &Value) -> Result<Option<(String, Duration)>, Refusal> {
-    let Some(readiness) = input.get("readiness") else {
+fn readiness(input: &Value) -> Result<Option<Readiness>, Refusal> {
+    let Some(readiness) = input.get("readiness").filter(|r| !r.is_null()) else {
         return Ok(None);
     };
-    if readiness.is_null() {
-        return Ok(None);
-    }
+    let refused = |detail: String| Refusal::BadArguments {
+        tool: "tmux_run".to_string(),
+        detail,
+    };
 
-    let Some(text) = readiness
+    let port = match readiness.get("port").filter(|p| !p.is_null()) {
+        None => None,
+        Some(given) => match given.as_u64().and_then(|p| u16::try_from(p).ok()) {
+            Some(port) if port != 0 => Some(port),
+            _ => {
+                return Err(refused(format!(
+                    "`readiness.port` must be a port number; {given} is not"
+                )))
+            }
+        },
+    };
+    let text = readiness
         .get("text")
         .and_then(Value::as_str)
         .filter(|t| !t.is_empty())
-    else {
-        return Err(Refusal::BadArguments {
-            tool: "tmux_run".to_string(),
-            detail: "`readiness` needs a non-empty `text` to wait for; omit \
-                     `readiness` entirely to return straight away"
+        .map(str::to_string);
+    if text.is_none() && port.is_none() {
+        return Err(refused(
+            "`readiness` needs a `port` or a non-empty `text` to wait for; omit \
+             `readiness` entirely to return straight away"
                 .to_string(),
-        });
-    };
+        ));
+    }
 
     let seconds = readiness
         .get("timeout_seconds")
         .and_then(Value::as_u64)
         .unwrap_or(30);
     if seconds == 0 || seconds > MAX_READINESS_SECONDS {
-        return Err(Refusal::BadArguments {
-            tool: "tmux_run".to_string(),
-            detail: format!(
-                "`readiness.timeout_seconds` must be between 1 and \
-                 {MAX_READINESS_SECONDS}; {seconds} is not"
-            ),
-        });
+        return Err(refused(format!(
+            "`readiness.timeout_seconds` must be between 1 and \
+             {MAX_READINESS_SECONDS}; {seconds} is not"
+        )));
     }
 
-    Ok(Some((text.to_string(), Duration::from_secs(seconds))))
+    Ok(Some(Readiness {
+        text,
+        port,
+        limit: Duration::from_secs(seconds),
+    }))
 }
 
 /// Whether tmux is on this machine at all.
@@ -807,6 +853,12 @@ async fn ensure_server(
             "-d",
             "-s",
             SESSION,
+            // Nobody is attached to give it a size, and tmux's own 80 columns
+            // wrap most paths.
+            "-x",
+            "200",
+            "-y",
+            "50",
             "-c",
             &root.to_string_lossy(),
         ],
@@ -976,107 +1028,261 @@ async fn enter_cli(enter: &[String], socket: &Path, args: &[&str]) -> Result<Out
     }
 }
 
-/// Polls the pane until the awaited text shows up.
+/// What a window is doing, and what is in its pane.
+struct Look {
+    state: State,
+    pane: String,
+}
+
+enum State {
+    Running,
+    /// Its command has ended, and how: ` with code 1`, or nothing if unknown.
+    Ended(String),
+    /// The window closed, and its output went with it.
+    Closed,
+}
+
+/// Reads a window's state and its pane in one call, so that the two agree.
 ///
-/// Returns whether it was seen. A timeout is deliberately not an error: the
-/// command is still running, and the model's next move -- read more of the
-/// pane, wait again, give up -- depends on what the pane says, which it is
-/// about to be shown either way.
-async fn await_text(socket: &Path, window: &str, wanted: &str, limit: Duration) -> Option<bool> {
-    let deadline = std::time::Instant::now() + limit;
-    loop {
-        if capture(socket, window).await.contains(wanted) {
-            return Some(true);
-        }
-        if std::time::Instant::now() >= deadline {
-            return Some(false);
-        }
-        tokio::time::sleep(POLL).await;
-    }
-}
-
-async fn capture(socket: &Path, window: &str) -> String {
-    match cli(
-        socket,
-        &["capture-pane", "-p", "-t", window, "-S", CAPTURE_START],
-    )
-    .await
-    {
-        Ok(out) if out.status.success() => text(&out.stdout),
-        Ok(out) => text(&out.stderr),
-        Err(e) => e,
-    }
-}
-
-/// What the model is told about a window it just started.
-async fn report(
-    socket: &Path,
-    window: &str,
-    name: &str,
-    cmd: &str,
-    readiness: Option<&(String, Duration)>,
-    seen: Option<bool>,
-) -> String {
-    // `pane_dead_status` is why the exit code needs no marker printed into the
-    // pane: tmux keeps it for a pane held open by remain-on-exit, so the model
-    // reads the truth rather than something the command could have faked.
-    let dead = cli(
+/// An error is tmux not answering, which says nothing about the window.
+async fn look(socket: &Path, window: &str) -> Result<Look, String> {
+    // The exit code is tmux's own, so the command could not have faked it.
+    const STATE: &str = "#{window_id}|#{pane_dead}|#{pane_dead_status}|#{pane_dead_signal}";
+    // `-J` joins the lines tmux wrapped, so a long one is matched whole.
+    let out = cli(
         socket,
         &[
             "display-message",
             "-p",
             "-t",
             window,
-            "#{pane_dead}|#{pane_dead_status}",
+            STATE,
+            ";",
+            "capture-pane",
+            "-p",
+            "-J",
+            "-t",
+            window,
+            "-S",
+            CAPTURE_START,
         ],
     )
-    .await
-    .map(|out| text(&out.stdout).trim().to_string())
-    .unwrap_or_default();
-    let (alive, code) = match dead.split_once('|') {
-        Some(("1", status)) => (false, status.to_string()),
-        _ => (true, String::new()),
-    };
-
-    let mut out = String::new();
-    if alive {
-        out.push_str(&format!("{window} ({name}) is running `{cmd}`."));
+    .await?;
+    let said = text(&out.stdout);
+    let (state, pane) = said.split_once('\n').unwrap_or((&said, ""));
+    let mut fields = state.trim().split('|');
+    // tmux answers with empty fields for a window that is not there.
+    let state = if fields.next() != Some(window) {
+        State::Closed
+    } else if fields.next() != Some("1") {
+        State::Running
     } else {
-        out.push_str(&format!(
-            "{window} ({name}) ran `{cmd}` and it has already exited{}. The \
-             pane is kept so you can still read it.",
-            if code.is_empty() {
-                String::new()
-            } else {
-                format!(" with code {code}")
+        let mut next = || fields.next().filter(|f| !f.is_empty());
+        State::Ended(match (next(), next()) {
+            (_, Some(signal)) => format!(" on signal {signal}"),
+            (Some(code), None) => format!(" with code {code}"),
+            (None, None) => String::new(),
+        })
+    };
+    Ok(Look {
+        state,
+        pane: pane.to_string(),
+    })
+}
+
+/// Where the ports a command opens are read.
+enum Ports {
+    /// The plan's network, or this machine's when it has none of its own.
+    Plan(PortWatch),
+    /// The Windows job the command runs in.
+    Job(String),
+}
+
+impl Ports {
+    async fn opened(&self) -> Result<Vec<u16>, String> {
+        match self {
+            Ports::Plan(watch) => Ok(watch.opened()),
+            Ports::Job(job) => {
+                let job = vec![job.clone()];
+                tokio::task::spawn_blocking(move || crate::windows::listening(job))
+                    .await
+                    .map_err(|e| e.to_string())?
+                    .map(|ports| ports.into_iter().flatten().collect())
+                    .map_err(|e| e.to_string())
             }
-        ));
+        }
+    }
+}
+
+/// Waits for the port or the text, for as long as the command runs, and says
+/// what came of it.
+///
+/// Running out of time is deliberately not an error: the command is still
+/// running, and the model's next move depends on what the pane says, which it
+/// is about to be shown either way.
+async fn wait(socket: &Path, window: &str, wanted: &Readiness, ports: &Ports) -> String {
+    let deadline = std::time::Instant::now() + wanted.limit;
+    let poll = match ports {
+        Ports::Job(_) if wanted.port.is_some() => WINDOWS_POLL,
+        _ => POLL,
+    };
+    loop {
+        let seen = look(socket, window).await;
+        let mut unread = None;
+        let mut met = None;
+        if let (Some(text), Ok(seen)) = (&wanted.text, &seen) {
+            if seen.pane.contains(text.as_str()) {
+                met = Some(format!("`{text}` appeared"));
+            }
+        }
+        if let (Some(port), None) = (wanted.port, &met) {
+            match ports.opened().await {
+                Ok(open) if open.contains(&port) => met = Some(format!("Port {port} opened")),
+                Ok(_) => {}
+                Err(why) => unread = Some(why),
+            }
+        }
+
+        if let Some(met) = met {
+            // Looked at once more: a server that says it is starting and then
+            // fails is not ready.
+            tokio::time::sleep(POLL).await;
+            return match look(socket, window).await.map(|l| l.state) {
+                Ok(State::Running) => format!("{met}, so it is ready."),
+                Err(_) => format!("{met}."),
+                Ok(_) => format!("{met}, but the command has ended, so check what is still up."),
+            };
+        }
+
+        let ended = seen.is_ok_and(|s| !matches!(s.state, State::Running));
+        if ended || std::time::Instant::now() >= deadline {
+            return missed(wanted, ports, ended, unread).await;
+        }
+        tokio::time::sleep(poll).await;
+    }
+}
+
+/// What is said of a wait that saw neither the port nor the text.
+async fn missed(wanted: &Readiness, ports: &Ports, ended: bool, unread: Option<String>) -> String {
+    let text = wanted.text.as_ref().map(|t| format!("`{t}` appeared"));
+    let port = wanted.port.map(|p| format!("port {p} opened"));
+    let awaited: Vec<String> = text.into_iter().chain(port).collect();
+    let awaited = awaited.join(" or ");
+    let mut said = if ended {
+        format!("It ended before {awaited}.")
+    } else {
+        format!(
+            "{}s passed before {awaited}. It was NOT stopped -- read the pane below and decide.",
+            wanted.limit.as_secs()
+        )
+    };
+    if let Some(why) = unread {
+        said.push_str(&format!(" Its ports could not be read: {why}"));
+    }
+    if let Ports::Plan(watch) = ports {
+        if let Some(port) = wanted.port.filter(|port| watch.still_held(*port)) {
+            said.push_str(&format!(
+                " Port {port} is still held by something that was listening before this started."
+            ));
+        }
+        // On this machine's own network they could be anybody's.
+        let opened = watch.opened();
+        if !ended && watch.own_network() && !opened.is_empty() {
+            let opened: Vec<String> = opened.iter().map(u16::to_string).collect();
+            said.push_str(&format!(
+                " Opened meanwhile: port {}, so it may be up.",
+                opened.join(", ")
+            ));
+        }
+    }
+    said
+}
+
+/// What the model is told about a window it just started.
+fn report(
+    window: &str,
+    name: &str,
+    cmd: &str,
+    waited: Option<&str>,
+    look: Result<Look, String>,
+) -> String {
+    let (state, pane) = match look {
+        Ok(look) => (Some(look.state), look.pane),
+        Err(why) => (None, why),
+    };
+    let mut out = match &state {
+        Some(State::Running) => format!("{window} ({name}) is running `{cmd}`."),
+        Some(State::Ended(how)) => format!(
+            "{window} ({name}) ran `{cmd}` and it has already exited{how}. The pane is kept so \
+             you can still read it."
+        ),
+        Some(State::Closed) => format!(
+            "{window} ({name}) ran `{cmd}` and its window has closed, so its output is gone."
+        ),
+        None => format!("{window} ({name}) was started with `{cmd}`."),
+    };
+    if let Some(waited) = waited {
+        out.push(' ');
+        out.push_str(waited);
+    }
+    if matches!(state, Some(State::Closed)) {
+        return out;
     }
 
-    if let Some((wanted, limit)) = readiness {
-        out.push_str(&match seen {
-            Some(true) => format!(" `{wanted}` appeared, so it is ready."),
-            _ => format!(
-                " `{wanted}` did not appear within {}s. It was NOT stopped -- \
-                 read the pane below and decide.",
-                limit.as_secs()
-            ),
-        });
-    }
-
+    let (pane, cut) = end_of(&pane);
+    let more = if cut {
+        format!(
+            " Only the end of its output is below, at most {REPORT_LINES} lines and {REPORT_CHARS} \
+             characters; add \"-S\", \"{CAPTURE_START}\" for more."
+        )
+    } else {
+        String::new()
+    };
     out.push_str(&format!(
         "\nRead it again with tmux [\"capture-pane\", \"-p\", \"-t\", \"{window}\"], \
-         stop it with tmux [\"kill-window\", \"-t\", \"{window}\"].\n\n"
+         stop it with tmux [\"kill-window\", \"-t\", \"{window}\"].{more}\n\n"
     ));
-
-    let pane = capture(socket, window).await;
-    let pane = pane.trim_end();
-    if pane.is_empty() {
-        out.push_str("(the pane is empty so far)");
+    if !pane.is_empty() {
+        out.push_str(&pane);
+    } else if matches!(state, Some(State::Running)) && held_by_tail(cmd) {
+        out.push_str(
+            "(the pane is empty: `tail` prints nothing until the command before it ends. To see \
+             the output, start it again without `| tail`)",
+        );
     } else {
-        out.push_str(pane);
+        out.push_str("(the pane is empty so far)");
     }
     out
+}
+
+/// The end of a pane, with each run of blank lines made one, and whether that
+/// left anything out.
+fn end_of(pane: &str) -> (String, bool) {
+    let mut lines: Vec<&str> = pane.trim_end().lines().map(str::trim_end).collect();
+    lines.dedup_by(|a, b| a.is_empty() && b.is_empty());
+    let from = lines.len().saturating_sub(REPORT_LINES);
+    let mut end = lines[from..].join("\n");
+    // Where the last `REPORT_CHARS` characters start, if there are more.
+    let start = end.char_indices().rev().nth(REPORT_CHARS - 1);
+    let start = start.map_or(0, |(at, _)| at);
+    end.drain(..start);
+    (end, from > 0 || start > 0)
+}
+
+/// Whether a command pipes its output into a `tail` that waits for the end.
+fn held_by_tail(cmd: &str) -> bool {
+    // `||` is an "or", so what follows it is not fed by what came before.
+    let mut fed = cmd.split("||").flat_map(|list| list.split('|').skip(1));
+    fed.any(|stage| {
+        // `|&` is a pipe too.
+        let stage = stage.strip_prefix('&').unwrap_or(stage);
+        let mut words = stage.split_whitespace();
+        let follows = |w: &str| {
+            w.starts_with("--follow")
+                || (w.starts_with('-') && !w.starts_with("--") && w.contains(['f', 'F']))
+        };
+        words.next() == Some("tail") && !words.any(follows)
+    })
 }
 
 /// A window name taken from the command.
@@ -1316,6 +1522,235 @@ mod tests {
 
         assert!(output.contains("it is ready"), "{output}");
         let _ = cli(&socket_for(&shop), &["kill-server"]).await;
+    }
+
+    /// Runs `input` in a plan of its own, and ends its tmux server after.
+    async fn ran(plan: &str, input: Value) -> String {
+        let dir = tempfile::tempdir().unwrap();
+        let shop = shop_for(plan, dir.path());
+        let said = done(TmuxRun.run(input, &shop).await);
+        let _ = cli(&socket_for(&shop), &["kill-server"]).await;
+        said
+    }
+
+    /// The port is seen though `tail` holds the output back, and the report
+    /// says why the pane is empty.
+    #[tokio::test]
+    async fn a_wait_for_a_port_returns_when_it_opens() {
+        if !have_tmux() {
+            return;
+        }
+        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = free.local_addr().unwrap();
+        drop(free);
+        // Opened from here, so that the test needs no server program.
+        let server = tokio::task::spawn_blocking(move || {
+            std::thread::sleep(Duration::from_secs(1));
+            crate::namespaces::net::tests::bind_again(at)
+        });
+
+        let said = ran(
+            "plan-port",
+            json!({
+                "cmd": "(echo up; sleep 60) | tail -20",
+                "readiness": {"port": at.port(), "timeout_seconds": 30}
+            }),
+        )
+        .await;
+        drop(server.await.unwrap());
+
+        let ready = format!("Port {} opened, so it is ready", at.port());
+        assert!(said.contains(&ready), "{said}");
+        assert!(said.contains("without `| tail`"), "{said}");
+    }
+
+    #[tokio::test]
+    async fn a_server_that_was_there_before_is_not_the_one_waited_for() {
+        if !have_tmux() {
+            return;
+        }
+        let old = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = old.local_addr().unwrap().port();
+        let said = ran(
+            "plan-old-port",
+            json!({"cmd": "sleep 30", "readiness": {"port": port, "timeout_seconds": 1}}),
+        )
+        .await;
+        assert!(said.contains("was NOT stopped"), "{said}");
+        assert!(said.contains("still held by something"), "{said}");
+    }
+
+    #[tokio::test]
+    async fn a_wait_ends_with_the_command() {
+        if !have_tmux() {
+            return;
+        }
+        let wait = json!({"text": "listening", "timeout_seconds": 120});
+        let started = std::time::Instant::now();
+        let died = ran(
+            "plan-died",
+            json!({"cmd": "echo no such file; exit 3", "readiness": wait}),
+        )
+        .await;
+        assert!(died.contains("exited with code 3"), "{died}");
+        assert!(died.contains("ended before `listening` appeared"), "{died}");
+        assert!(died.contains("no such file"), "{died}");
+
+        let closed = ran(
+            "plan-closed",
+            json!({"cmd": "sleep 1", "keep_open_on_exit": false, "readiness": wait}),
+        )
+        .await;
+        assert!(closed.contains("its window has closed"), "{closed}");
+        assert!(started.elapsed() < Duration::from_secs(60));
+    }
+
+    #[tokio::test]
+    async fn a_command_that_has_ended_is_not_called_ready() {
+        if !have_tmux() {
+            return;
+        }
+        let said = ran(
+            "plan-not-ready",
+            json!({"cmd": "echo starting; exit 1", "readiness": {"text": "starting"}}),
+        )
+        .await;
+        assert!(said.contains("`starting` appeared, but"), "{said}");
+        assert!(!said.contains("it is ready"), "{said}");
+    }
+
+    /// A line longer than the window is matched whole.
+    #[tokio::test]
+    async fn a_report_shows_the_end_of_a_long_pane() {
+        if !have_tmux() {
+            return;
+        }
+        let long = "x".repeat(300);
+        let said = ran(
+            "plan-long",
+            json!({
+                "cmd": format!("seq 1000 1300; echo {long}; sleep 30"),
+                "readiness": {"text": long, "timeout_seconds": 30}
+            }),
+        )
+        .await;
+        assert!(said.contains("it is ready"), "{said}");
+        assert!(said.contains("Only the end of its output"), "{said}");
+        assert!(
+            said.contains("\n1300\n") && !said.contains("\n1200\n"),
+            "{said}"
+        );
+    }
+
+    /// One line can fill the whole capture. The text is still found before the
+    /// part that is shown.
+    #[tokio::test]
+    async fn a_report_of_a_very_long_line_is_cut() {
+        if !have_tmux() {
+            return;
+        }
+        let said = ran(
+            "plan-long-line",
+            json!({
+                "cmd": "x=$(head -c 50000 /dev/zero | tr '\\0' x); printf 'early\\n%s\\nlate\\n' $x; sleep 30",
+                "readiness": {"text": "early", "timeout_seconds": 30}
+            }),
+        )
+        .await;
+        assert!(said.contains("`early` appeared, so it is ready"), "{said}");
+        assert!(said.contains("Only the end of its output"), "{said}");
+        assert!(said.ends_with("x\nlate"), "{said}");
+        assert!(said.len() < REPORT_CHARS + 1_000, "{}", said.len());
+    }
+
+    #[test]
+    fn a_report_is_cut_by_lines_and_by_characters() {
+        assert_eq!(end_of("a\n\n\n\nb  \n\n"), ("a\n\nb".to_string(), false));
+        let fits = "é".repeat(REPORT_CHARS);
+        assert_eq!(end_of(&fits), (fits.clone(), false));
+        assert_eq!(end_of(&format!("a{fits}")), (fits, true));
+        // Few enough lines, but long ones.
+        let (end, cut) = end_of(&vec!["y".repeat(1_000); REPORT_LINES].join("\n"));
+        assert_eq!((end.chars().count(), cut), (REPORT_CHARS, true));
+    }
+
+    #[test]
+    fn a_wait_needs_a_port_or_a_text() {
+        let read = |wait: Value| readiness(&json!({ "readiness": wait }));
+        for bad in [
+            json!({}),
+            json!({"text": ""}),
+            json!({"port": 0}),
+            json!({"port": 70000}),
+            json!({"port": "3000"}),
+            json!({"port": 3000, "timeout_seconds": 301}),
+        ] {
+            assert!(read(bad.clone()).is_err(), "{bad}");
+        }
+        assert!(read(Value::Null).unwrap().is_none());
+        let both = read(json!({"text": "up", "port": 3000})).unwrap().unwrap();
+        assert_eq!((both.text.as_deref(), both.port), (Some("up"), Some(3000)));
+    }
+
+    #[test]
+    fn only_a_tail_that_waits_for_the_end_holds_output_back() {
+        for cmd in [
+            "serve 2>&1 | tail -20",
+            "serve | grep -v x | tail -n 5",
+            "serve |& tail -5",
+            "build || serve | tail -5",
+        ] {
+            assert!(held_by_tail(cmd), "{cmd}");
+        }
+        for cmd in [
+            "serve",
+            "serve | tee log",
+            "cat log | tail -f",
+            "tail -5 log",
+            "sleep 20 || tail app.log",
+            "serve | tee log || tail log",
+        ] {
+            assert!(!held_by_tail(cmd), "{cmd}");
+        }
+    }
+
+    /// In a network of its own, a wait finds the plan's server there, and one
+    /// for the wrong words names the port that opened instead.
+    #[tokio::test]
+    #[ignore = "creates a real namespace; needs tmux, slirp4netns, python3 and user namespaces"]
+    async fn a_port_is_waited_for_in_the_plans_own_network() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let shop = shop_for("plan-tmux-port-live", &root);
+        let request = crate::namespaces::Request {
+            workspace: root.clone(),
+            ..crate::namespaces::Request::network_only()
+        };
+        crate::namespaces::ensure(shop.plan(), &request)
+            .await
+            .expect("a namespace must come up");
+        // Taken out here, which must make no difference in there.
+        let _outside = std::net::TcpListener::bind("127.0.0.1:38611");
+
+        let serve = |port: u16, wait: Value| {
+            let cmd = format!("python3 -m http.server {port} --bind 127.0.0.1");
+            TmuxRun.run(json!({"cmd": cmd, "readiness": wait}), &shop)
+        };
+        let found = serve(38611, json!({"port": 38611, "timeout_seconds": 30})).await;
+        let guessed = serve(38612, json!({"text": "listening", "timeout_seconds": 5})).await;
+        crate::namespaces::shutdown(shop.plan());
+        let _ = std::fs::remove_file(socket_for(&shop));
+
+        let found = done(found);
+        assert!(
+            found.contains("Port 38611 opened, so it is ready"),
+            "{found}"
+        );
+        let guessed = done(guessed);
+        assert!(
+            guessed.contains("Opened meanwhile: port 38612,"),
+            "{guessed}"
+        );
     }
 
     /// A window starts where the plan works. Anywhere else and the model's

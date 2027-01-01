@@ -465,9 +465,10 @@ async fn a_windows_dev_server_is_seen_listening_and_stops_with_its_plan() {
     let serve = "powershell -NoProfile -Command \"\\$l=[Net.Sockets.TcpListener]::new(\
                  [Net.IPAddress]::Loopback,38477);\\$l.Start();'is up';Start-Sleep 60\"";
     let input = json!({
-        "cmd": serve, "port": 38477, "readiness": {"text": "is up", "timeout_seconds": 60},
+        "cmd": serve, "readiness": {"port": 38477, "timeout_seconds": 60},
     });
     let said = done(crate::tools::tmux::TmuxRun.run(input, &shop).await);
+    assert!(said.contains("it is ready"), "{said}");
     let jobs = crate::tools::tmux::windows_jobs(&plan);
     assert_eq!(jobs.len(), 1, "{said}");
     let open = crate::windows::listening(jobs).unwrap();

@@ -177,13 +177,8 @@ impl Namespace {
     /// hidden in [`forwards_of`], because unlike Chrome's CDP port there is no
     /// reason to carry it out of the namespace at all.
     fn listeners(&self) -> Vec<u16> {
-        let mut ports = Vec::new();
-        for family in ["tcp", "tcp6"] {
-            let path = format!("/proc/{}/net/{family}", self.holder);
-            if let Ok(text) = std::fs::read_to_string(&path) {
-                ports.extend(parse_listeners(&text));
-            }
-        }
+        let open = open_sockets(&self.holder.to_string());
+        let mut ports: Vec<u16> = open.into_iter().map(|(port, _)| port).collect();
         ports.sort_unstable();
         ports.dedup();
         forwardable(ports, &self.wells)
@@ -202,7 +197,82 @@ fn forwardable(mut ports: Vec<u16>, wells: &HashMap<u16, Well>) -> Vec<u16> {
     ports
 }
 
-/// Pulls the listening ports out of a `/proc/net/tcp` table.
+/// The listening sockets in the network of process `pid`, as [`parse_listeners`]
+/// gives them.
+fn open_sockets(pid: &str) -> Vec<(u16, u64)> {
+    ["tcp", "tcp6"]
+        .iter()
+        .filter_map(|family| std::fs::read_to_string(format!("/proc/{pid}/net/{family}")).ok())
+        .flat_map(|table| parse_listeners(&table))
+        .collect()
+}
+
+/// What opens in a plan's network from one moment on, for telling the server
+/// just started from one that was there before it.
+pub struct PortWatch {
+    owner: PlanId,
+    own_network: bool,
+    before: Vec<(u16, u64)>,
+}
+
+impl PortWatch {
+    /// A subagent's network is its parent's. A plan with none of its own is on
+    /// this machine's, where a port may be opened by anyone.
+    pub fn start(plan: &PlanId) -> Self {
+        // Read once: it copies the plan's record, and this is polled.
+        let owner = super::owner_of(plan);
+        let own_network = lock().contains_key(&owner);
+        let mut watch = Self {
+            owner,
+            own_network,
+            before: Vec::new(),
+        };
+        watch.before = watch.open();
+        watch
+    }
+
+    pub fn own_network(&self) -> bool {
+        self.own_network
+    }
+
+    fn open(&self) -> Vec<(u16, u64)> {
+        if !self.own_network {
+            return open_sockets("self");
+        }
+        // Nothing once the namespace has gone, rather than this machine's ports.
+        let holder = lock().get(&self.owner).map(|ns| ns.holder);
+        holder.map_or_else(Vec::new, |pid| open_sockets(&pid.to_string()))
+    }
+
+    /// Ports opened since the start, without shared services and browsers.
+    pub fn opened(&self) -> Vec<u16> {
+        let mut ports: Vec<u16> = self
+            .open()
+            .into_iter()
+            .filter(|socket| !self.before.contains(socket))
+            .map(|(port, _)| port)
+            .collect();
+        ports.sort_unstable();
+        ports.dedup();
+        if let Some(ns) = lock().get(&self.owner) {
+            ports = forwardable(ports, &ns.wells);
+            ports.retain(|port| !ns.cdp_ports.values().any(|cdp| cdp == port));
+        }
+        ports
+    }
+
+    /// Whether something that was listening on `port` at the start still is.
+    pub fn still_held(&self, port: u16) -> bool {
+        let open = self.open();
+        self.before
+            .iter()
+            .any(|socket| socket.0 == port && open.contains(socket))
+    }
+}
+
+/// Pulls the listening ports out of a `/proc/net/tcp` table, each with the
+/// inode of its socket. That tells a server from the one that had its port
+/// before it.
 ///
 /// Split from the reading so it can be tested without a kernel -- the suite has
 /// to run on a bare machine, per AGENTS.md.
@@ -210,7 +280,7 @@ fn forwardable(mut ports: Vec<u16>, wells: &HashMap<u16, Well>) -> Vec<u16> {
 /// Only state `0A` (`TCP_LISTEN`) counts. Every other line is an established
 /// connection or a socket on its way down, and forwarding to those would
 /// produce host ports that answer nothing.
-fn parse_listeners(table: &str) -> Vec<u16> {
+fn parse_listeners(table: &str) -> Vec<(u16, u64)> {
     table
         .lines()
         .skip(1) // the header
@@ -221,9 +291,11 @@ fn parse_listeners(table: &str) -> Vec<u16> {
             if state != "0A" {
                 return None;
             }
-            u16::from_str_radix(local.rsplit(':').next()?, 16).ok()
+            let port = u16::from_str_radix(local.rsplit(':').next()?, 16).ok()?;
+            let inode = fields.nth(5)?.parse().ok()?;
+            Some((port, inode))
         })
-        .filter(|port| *port != 0)
+        .filter(|(port, _)| *port != 0)
         .collect()
 }
 
@@ -1590,7 +1662,7 @@ pub async fn reserve_cdp_port(plan: &PlanId) -> Option<u16> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::super::namespaces;
     use super::*;
 
@@ -1786,7 +1858,44 @@ mod tests {
 ";
         // 0x0BB8 is 3000. The second row is state 01 -- ESTABLISHED -- and a
         // forward to it would answer nothing.
-        assert_eq!(parse_listeners(table), vec![3000]);
+        assert_eq!(parse_listeners(table), vec![(3000, 53694)]);
+    }
+
+    /// Takes a port that was just let go. Another test starting a process can
+    /// hold the old socket for a moment more.
+    pub(crate) fn bind_again(at: std::net::SocketAddr) -> std::net::TcpListener {
+        for _ in 0..100 {
+            if let Ok(listener) = std::net::TcpListener::bind(at) {
+                return listener;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        panic!("{at} was not let go")
+    }
+
+    /// A server that had the port first is not the one just started, and the
+    /// one that takes the port after it is, on either kind of address.
+    #[test]
+    fn only_a_port_opened_since_the_start_counts() {
+        use std::net::TcpListener;
+
+        let plan = PlanId::new("plan-watching-ports");
+        for address in ["127.0.0.1:0", "[::1]:0"] {
+            // A machine without IPv6 has nothing to check there.
+            let Ok(old) = TcpListener::bind(address) else {
+                continue;
+            };
+            let at = old.local_addr().unwrap();
+            let watch = PortWatch::start(&plan);
+            assert!(!watch.own_network());
+            assert!(!watch.opened().contains(&at.port()), "{at} was there first");
+            assert!(watch.still_held(at.port()));
+
+            drop(old);
+            let _new = bind_again(at);
+            assert!(watch.opened().contains(&at.port()), "{at} is a new one");
+            assert!(!watch.still_held(at.port()));
+        }
     }
 
     /// A header alone yields nothing, rather than panicking on a missing field.

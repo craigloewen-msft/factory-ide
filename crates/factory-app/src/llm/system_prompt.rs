@@ -516,7 +516,8 @@ fn workspace_block(
             "\n\nThis is a Windows project. Your commands run on Windows in Git Bash, with \
              the user's Windows programs: `cargo`, `git` and `node` are the Windows ones, and \
              Linux programs are not there. File tools take the path above; commands know this \
-             folder as {}. Give `tmux_run` the `port` a dev server listens on, so it is \
+             folder as {}. Start a dev server with `tmux_run` and give its port as \
+             `readiness.port`, or as `port` if you do not wait for it, so it is \
              reserved. Reach that server with `curl` from a command.",
             project
                 .to_windows(Path::new(&workspace.path))
