@@ -157,6 +157,7 @@ impl Story {
             finding: None,
             feedback: Vec::new(),
             screenshots: Vec::new(),
+            station: None,
             evidence: evidence.iter().map(|e| e.to_string()).collect(),
             repro: self.item.repro.clone(),
             drop_repro: None,
@@ -233,6 +234,7 @@ impl Story {
             kind: TrailKind::Stopped,
             note: why.into(),
             stop: Some(kind),
+            station: None,
         });
         self.item.updated_at = at;
         self

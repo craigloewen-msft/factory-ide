@@ -423,6 +423,22 @@ pub async fn set_isolation(
     crate::factory::engine::apply(&id, factory_core::flow::Event::Isolate { to }).map_err(fail)
 }
 
+/// Moves one work order to another line, keeping what is done. Only the user's
+/// own page asks for this.
+#[server(ChangeLine, "/api")]
+pub async fn change_line(id: String, line: String) -> Result<WorkItem, ServerFnError> {
+    let id = factory_core::WorkItemId::new(id);
+    let item = crate::factory::engine::item(&id)
+        .ok_or_else(|| fail("That work order is not in this factory."))?;
+    // The line it is on may have been deleted since, and it may still stay.
+    let line = if line == item.line.id {
+        item.line
+    } else {
+        crate::factory::lines::find(&line).map_err(fail)?
+    };
+    crate::factory::engine::apply(&id, factory_core::flow::Event::ChangeLine { line }).map_err(fail)
+}
+
 /// The project default for a direct launch, without a line.
 #[cfg(feature = "ssr")]
 pub(crate) fn direct_isolation(

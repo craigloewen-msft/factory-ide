@@ -12,6 +12,7 @@ use super::items::{
     brought_up_at, check_tally, history, now_doing, outcome_of, pill_of, short_duration,
     ticking_clock, whereabouts, Decision, Stepper,
 };
+use super::line_control::LineControl;
 use super::metrics::span;
 use super::waits::Waits;
 use crate::app::KingdomState;
@@ -70,16 +71,21 @@ fn ItemPage(id: Memo<String>) -> impl IntoView {
     let run_id = Memo::new(move |_| run.get());
     let drafts = drafts(state, item);
 
+    let status = move || {
+        item.with(|i| {
+            i.as_ref().map(|i| {
+                let (label, tint) = pill_of(i);
+                view! { <span class=format!("pill {tint}")>{label}</span> }
+            })
+        })
+    };
     let facts = move || {
         item.get().map(|i| {
-            let (label, tint) = pill_of(&i);
             let city = state
                 .kingdom
                 .with(|k| k.city(&i.project).map(|c| c.name.clone()))
                 .unwrap_or_else(|| i.project.to_string());
             view! {
-                <span class=format!("pill {tint}")>{label}</span>
-                <span>{i.line.name.clone()}" line"</span>
                 <span class="faint">"\u{b7}"</span>
                 <span>{city}</span>
                 {i.external.clone().map(|e| view! {
@@ -109,7 +115,7 @@ fn ItemPage(id: Memo<String>) -> impl IntoView {
             })
         })
     };
-    // Only its parts follow the item, so the isolation panel stays open.
+    // Only its parts follow the item, so an open panel stays open.
     let head = move || {
         view! {
             <div class="page-head">
@@ -119,6 +125,8 @@ fn ItemPage(id: Memo<String>) -> impl IntoView {
                         {move || item.with(|i| i.as_ref().map(|i| i.title.clone()))}
                     </h1>
                     <div class="row wrap facts">
+                        {status}
+                        <LineControl item=item/>
                         {facts}
                         <IsolationControl item=item/>
                         <span class="faint">"\u{b7}"</span>
@@ -221,7 +229,7 @@ fn moments(item: &WorkItem, request: Option<&Request>) -> Vec<(Timestamp, String
         came_in.map(|at| (at, "Came in".to_string())),
         triaged,
         item.created_at
-            .map(|at| (at, format!("Filed on the {} line", item.line.name))),
+            .map(|at| (at, format!("Filed on the {} line", item.filed_on()))),
         item.finished()
             .map(|at| (at, item.state.label().to_string())),
     ]
@@ -968,12 +976,7 @@ fn Traveler(item: Memo<Option<WorkItem>>) -> impl IntoView {
                     .map(|i| {
                         let run = i.run.clone();
                         let report = i.report.clone().map(|r| {
-                            let stage = i
-                                .line
-                                .stages
-                                .get(r.stage)
-                                .map(|s| s.kind.label())
-                                .unwrap_or("");
+                            let stage = i.reported_by().map(|k| k.label()).unwrap_or("");
                             view! {
                                 <dt>"Last report"</dt>
                                 <dd>
@@ -1144,12 +1147,7 @@ fn Trail(item: Memo<Option<WorkItem>>) -> impl IntoView {
                                 .iter()
                                 .zip(days)
                                 .map(|(t, day)| {
-                                    let stage = i
-                                        .line
-                                        .stages
-                                        .get(t.stage)
-                                        .map(|s| s.kind.label())
-                                        .unwrap_or("");
+                                    let stage = i.station_of(t).map(|k| k.label()).unwrap_or("");
                                     view! {
                                         <DayLine day=day/>
                                         <div class="ev">
@@ -1308,7 +1306,7 @@ fn final_report(item: &WorkItem) -> Option<impl IntoView> {
     }
     let summary = item.delivered()?.trim();
     let report = item.report.as_ref()?;
-    let kind = item.line.stages.get(report.stage)?.kind;
+    let kind = item.reported_by()?;
     let review = kind == StageKind::Review;
     if summary.is_empty() || !(kind.builds() || review) {
         return None;
@@ -1316,11 +1314,12 @@ fn final_report(item: &WorkItem) -> Option<impl IntoView> {
 
     // Review replaces the build report, but each completed attempt left its summary.
     let built = if review {
-        let build = item.line.build_stage_before(report.stage)?;
         item.trail
             .iter()
             .rev()
-            .find(|t| t.stage == build && t.kind == TrailKind::Reported)
+            .find(|t| {
+                t.kind == TrailKind::Reported && item.station_of(t).is_some_and(|k| k.builds())
+            })
             .map(|t| t.note.trim())
             .filter(|s| !s.is_empty() && *s != summary)
             .map(|s| view! { <Prose text=s.to_string()/> })
@@ -2114,7 +2113,9 @@ mod packet_tests {
                 (400, "Shipped".into())
             ]
         );
-        // Filed by hand: there is no request behind it.
+        // Filed by hand: there is no request behind it. The line it was moved to
+        // since is not the one it was filed on.
+        item.line = Pipeline::bug_fix();
         assert_eq!(said(&item, None), [(300, line), (400, "Shipped".into())]);
     }
 

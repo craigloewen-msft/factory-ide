@@ -15,7 +15,7 @@ use crate::work::{
     CheckOutcome, CheckResult, Effect, Finding, Gate, IssueRecommendation, ItemState, Landed,
     QcVerdict, ReportStatus, Risk, StageReport, TrailKind, Verdict, WatchOutcome, WorkItem,
 };
-use crate::Timestamp;
+use crate::{line_change, Timestamp};
 use serde::{Deserialize, Serialize};
 
 /// How many times an agent stage is started before an item stops for want of a
@@ -44,6 +44,10 @@ pub enum Event {
     /// takes it too, for the item its request becomes if he restarts it.
     Isolate {
         to: crate::Isolation,
+    },
+    /// The user moved it to another line. See [`crate::line_change`].
+    ChangeLine {
+        line: crate::pipeline::Pipeline,
     },
     /// The user judged it at QC.
     Verdict(Verdict),
@@ -117,6 +121,7 @@ impl Event {
             Event::AwaitFix => "hold it for a fix",
             Event::Covered { .. } => "set the test coverage",
             Event::Isolate { .. } => "change the isolation of it",
+            Event::ChangeLine { .. } => "change the line of it",
             Event::Verdict(_) => "take a verdict",
             Event::AutoApproved => "approve it by auto run",
             Event::AutoRestarted => "start it again by auto run",
@@ -188,6 +193,8 @@ pub fn advance(item: &WorkItem, event: Event, at: Option<Timestamp>) -> Result<W
         }
 
         (_, Event::Isolate { to }) => isolate(&mut next, *to, at)?,
+
+        (_, Event::ChangeLine { line }) => line_change::change(&mut next, line, at)?,
 
         (ItemState::Stopped { .. }, Event::Remedy(remedy)) => {
             next.restarts = 0;
@@ -881,8 +888,7 @@ fn reroute(
             item.line.name, line.name
         ),
     );
-    next.line = line.clone();
-    next.line.isolation = line.isolation.for_project(item.project_isolation);
+    line_change::swap(next, line);
     next.external = None;
     // The base key: a fix of a re-review (`pr:o/r#4@sha`) is for the pull request.
     next.fixes = Some(crate::intake::External {
@@ -963,8 +969,10 @@ fn isolate(
 
 /// Moves the item to stage `s`, walking through anything that needs no work:
 /// stations not built yet, and gates the line sets to `never`.
+///
+/// A move to another line that waited for this is made first.
 pub fn enter(item: &mut WorkItem, s: usize, at: Option<Timestamp>) {
-    item.stage = s;
+    item.stage = line_change::take_waiting(item, s, at);
     loop {
         item.attempts = 0;
         item.pending_effect = None;
@@ -1187,14 +1195,23 @@ fn again_or_stop(item: &mut WorkItem, why: String, kind: StopKind, at: Option<Ti
         let tries = item.attempts;
         stop(item, format!("{why} (Tried {tries} times.)"), kind, at);
     } else {
-        item.log(
-            at,
-            TrailKind::Note,
-            format!("{why} It will be started again."),
-        );
+        item.log(at, TrailKind::Note, retry_note(&why));
         item.rework = Some(why);
         item.state = ItemState::Queued;
     }
+}
+
+/// What the log says when a stage starts again because of `why`.
+fn retry_note(why: &str) -> String {
+    format!("{why} It will be started again.")
+}
+
+/// Whether the note `item` carries is [`again_or_stop`]'s, not the user's.
+pub(crate) fn carries_retry_note(item: &WorkItem) -> bool {
+    item.rework.as_deref().is_some_and(|why| {
+        let logged = retry_note(why);
+        item.trail.iter().any(|t| t.note == logged)
+    })
 }
 
 /// The user's remedy for a stop: checked against what [`stop::remedies`]
@@ -1359,7 +1376,7 @@ fn send_back(item: &mut WorkItem, why: String, at: Option<Timestamp>) {
                 ),
             );
             item.rework = Some(why);
-            item.stage = b;
+            item.stage = line_change::take_waiting(item, b, at);
             item.attempts = 0;
             item.state = ItemState::Queued;
         }
@@ -1617,6 +1634,7 @@ mod tests {
             finding: None,
             feedback: Vec::new(),
             screenshots: Vec::new(),
+            station: None,
         })
     }
 
@@ -2474,6 +2492,7 @@ mod tests {
             finding: None,
             feedback: Vec::new(),
             screenshots: Vec::new(),
+            station: None,
         });
         assert!(advance(&i, stale, AT).is_err());
         let done = report(&i, ReportStatus::Done);

@@ -13,6 +13,7 @@ mod intake;
 mod isolation;
 mod items;
 mod ledger;
+mod line_control;
 mod lines;
 mod metrics;
 pub(crate) mod order;

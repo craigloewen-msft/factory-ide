@@ -478,6 +478,7 @@ mod tests {
             kind: TrailKind::Stopped,
             note: String::new(),
             stop: Some(kind),
+            station: None,
         }
     }
 

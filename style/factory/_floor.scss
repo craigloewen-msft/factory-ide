@@ -158,19 +158,20 @@ details.card.direct {
   padding-bottom: 8px;
   .page-head { margin-bottom: 6px; }
 }
-// A work order's isolation, and the panel that changes it.
+// A work order's line and its isolation, each with the panel that changes it.
 .page-head .facts { margin-top: 4px; color: var(--muted); max-width: 760px; }
-.isolation {
+.order-pick {
   position: relative; display: inline-flex; align-items: center; gap: 6px;
 
   > .pill { cursor: pointer; }
   > .pill:not(.violet) { background: none; }
   > .pill:hover { border-color: var(--muted); }
 }
-.isolation-scrim { position: fixed; inset: 0; z-index: 40; }
-.isolation-panel {
+.order-pick-scrim { position: fixed; inset: 0; z-index: 40; }
+.order-pick-panel {
   position: absolute; left: 0; top: calc(100% + 6px); z-index: 41;
   width: 320px; max-width: calc(100vw - 32px);
+  max-height: 70vh; overflow-y: auto;
   display: flex; flex-direction: column; gap: 6px; padding: 12px;
   background: var(--panel); border: 1px solid var(--line); border-radius: 8px;
   box-shadow: 0 8px 24px rgba(0, 0, 0, .35); color: var(--text);
@@ -181,17 +182,18 @@ details.card.direct {
     padding: 7px 10px; cursor: pointer;
     background: var(--panel-2); border: 1px solid var(--line); border-radius: 6px;
   }
-  .level:hover { border-color: var(--muted); }
+  .level:hover:not(:disabled) { border-color: var(--muted); }
+  .level:disabled { cursor: default; opacity: .6; }
   .level.on { border-color: var(--violet); }
 }
 // The button can be anywhere along the line, so on a narrower page the panel
 // starts where the line does.
 @media (max-width: 1240px) {
   .page-head .facts { position: relative; }
-  .isolation { position: static; }
+  .order-pick { position: static; }
 }
 @media (max-width: 700px) {
-  .isolation-panel { position: fixed; left: 16px; right: 16px; top: auto; bottom: 16px; width: auto; }
+  .order-pick-panel { position: fixed; left: 16px; right: 16px; top: auto; bottom: 16px; width: auto; }
 }
 .item-layout {
   display: grid; grid-template-columns: minmax(0, 2fr) minmax(280px, 1fr);

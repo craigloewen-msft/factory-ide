@@ -965,6 +965,7 @@ mod tests {
             kind: TrailKind::ChecksFailed,
             note: String::new(),
             stop: None,
+            station: None,
         });
         i.state = ItemState::Shipped {
             commit: "abc".into(),
@@ -1063,6 +1064,7 @@ mod tests {
             kind: TrailKind::Verdict,
             note: "Proposal approved.".into(),
             stop: None,
+            station: None,
         });
         assert!(is_design(&i, &old));
     }

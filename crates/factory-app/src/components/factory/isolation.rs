@@ -202,8 +202,8 @@ pub(super) fn IsolationControl(item: Memo<Option<WorkItem>>) -> impl IntoView {
     };
     let panel = move || {
         view! {
-            <div class="isolation-scrim" on:click=move |_| close()></div>
-            <div class="isolation-panel" role="dialog" aria-label="Isolation of this order">
+            <div class="order-pick-scrim" on:click=move |_| close()></div>
+            <div class="order-pick-panel" role="dialog" aria-label="Isolation of this order">
                 {move || match asking.get() {
                     Some(to) => question(to).into_any(),
                     None => view! {
@@ -230,7 +230,7 @@ pub(super) fn IsolationControl(item: Memo<Option<WorkItem>>) -> impl IntoView {
             when=move || can_change.get()
             fallback=move || item.with(|i| i.as_ref().and_then(isolation_tag))
         >
-            <span class="isolation">
+            <span class="order-pick">
                 <button
                     class=move || {
                         let sealed = facts.with(|f| f.as_ref().is_some_and(|f| f.now.is_sealed()));

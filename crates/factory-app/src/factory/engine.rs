@@ -765,7 +765,7 @@ fn why_silent(item: &WorkItem) -> String {
 fn stopped_here_before(item: &WorkItem) -> bool {
     item.trail
         .iter()
-        .any(|t| t.stage == item.stage && t.kind == TrailKind::Stopped)
+        .any(|t| t.kind == TrailKind::Stopped && item.station_of(t) == item.stage_kind())
 }
 
 /// The landing of work an earlier Ship landed before the item heard, because
@@ -802,9 +802,15 @@ pub fn apply(id: &WorkItemId, mut event: Event) -> Result<WorkItem, String> {
             .position(|i| &i.id == id)
             .ok_or_else(|| format!("There is no {id} in this factory."))?;
         let before = k.items[index].clone();
-        // Only the fix builds the pull request. Apply the same protection as
-        // direct intake when an untrusted review becomes a build.
-        if let Event::Verdict(factory_core::Verdict::Reroute { line, .. }) = &mut event {
+        // Apply the same protection as direct intake when an order for a
+        // stranger's text comes to another line, which may build where the
+        // first only read.
+        let to = match &mut event {
+            Event::Verdict(factory_core::Verdict::Reroute { line, .. })
+            | Event::ChangeLine { line } => Some(line),
+            _ => None,
+        };
+        if let Some(line) = to {
             if before
                 .from_request
                 .as_ref()
@@ -1211,6 +1217,7 @@ pub fn accept_report(
         finding: report.finding,
         feedback: report.feedback,
         screenshots: report.screenshots,
+        station: None,
     });
     let saved = item.clone();
     store::save(&root, &saved).map_err(|e| format!("Could not keep the report: {e}"))?;

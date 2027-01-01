@@ -328,6 +328,10 @@ pub struct StageReport {
     /// user sees them at the end of the report without opening the log.
     #[serde(default)]
     pub screenshots: Vec<Screenshot>,
+    /// The kind of stage it is for, kept once the item has left the line
+    /// `stage` counts along. Read it with [`WorkItem::reported_by`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub station: Option<StageKind>,
 }
 
 /// One screenshot a stage report points at: a workspace-relative image path
@@ -675,6 +679,8 @@ pub enum TrailKind {
     Blocked,
     /// Nothing it waited for is outstanding any more.
     Unblocked,
+    /// The user moved it to another line, which set it going again.
+    Moved,
 }
 
 /// One line of an item's history.
@@ -689,6 +695,10 @@ pub struct TrailEntry {
     /// For a stop: what kind it was, so the andon can count them.
     #[serde(default)]
     pub stop: Option<crate::stop::StopKind>,
+    /// The kind of stage it was, kept once the item has left the line `stage`
+    /// counts along. Read it with [`WorkItem::station_of`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub station: Option<StageKind>,
 }
 
 /// One request travelling down a line.
@@ -699,8 +709,11 @@ pub struct WorkItem {
     pub title: String,
     /// What was asked for, as it was asked.
     pub request: String,
-    /// The line, as it stood when the item was made.
+    /// The line, as it stood when the item was put on it.
     pub line: Pipeline,
+    /// The line the user picked for it, until it next changes stage.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_line: Option<Box<Pipeline>>,
     #[serde(default)]
     pub risk: Risk,
     #[serde(default)]
@@ -891,6 +904,9 @@ pub struct WorkItem {
     pub updated_at: Option<Timestamp>,
 }
 
+/// How the first entry in an item's log starts.
+const OPENED_ON: &str = "Opened on the ";
+
 impl WorkItem {
     /// What it was taken in from on GitHub: its `external`, or -- for
     /// feedback on the user's own pull request -- the pull request it answers.
@@ -1000,6 +1016,7 @@ impl WorkItem {
             title,
             request,
             line,
+            next_line: None,
             risk: Risk::default(),
             size: Size::default(),
             stage: 0,
@@ -1058,9 +1075,19 @@ impl WorkItem {
             created_at: at,
             updated_at: at,
         };
-        let note = format!("Opened on the {} line.", item.line.name);
+        let note = format!("{OPENED_ON}{} line.", item.line.name);
         item.log(at, TrailKind::Created, note);
         item
+    }
+
+    /// The name of the line it was first on. Once it has been moved, only its
+    /// log still says.
+    pub fn filed_on(&self) -> &str {
+        self.trail
+            .iter()
+            .find(|t| t.kind == TrailKind::Created)
+            .and_then(|t| t.note.strip_prefix(OPENED_ON)?.strip_suffix(" line."))
+            .unwrap_or(&self.line.name)
     }
 
     /// Whether it is running `attempt` at the agent stage `stage` now.
@@ -1118,7 +1145,7 @@ impl WorkItem {
         match self
             .spend
             .iter_mut()
-            .find(|e| e.stage == stage && e.model == model)
+            .find(|e| e.stage == stage && e.kind == kind && e.model == model)
         {
             Some(e) => {
                 e.cost.tokens_in += call.tokens_in;
@@ -1144,6 +1171,7 @@ impl WorkItem {
             kind,
             note: note.into(),
             stop: None,
+            station: None,
         });
         if at.is_some() {
             self.updated_at = at;
@@ -1268,6 +1296,21 @@ impl WorkItem {
             }
             _ => None,
         }
+    }
+
+    /// The kind of stage `entry` was logged at, on whichever line that was.
+    pub fn station_of(&self, entry: &TrailEntry) -> Option<StageKind> {
+        entry.station.or_else(|| self.kind_at(entry.stage))
+    }
+
+    /// The kind of stage its latest report is for.
+    pub fn reported_by(&self) -> Option<StageKind> {
+        let report = self.report.as_ref()?;
+        report.station.or_else(|| self.kind_at(report.stage))
+    }
+
+    fn kind_at(&self, stage: usize) -> Option<StageKind> {
+        self.line.stages.get(stage).map(|s| s.kind)
     }
 
     /// The stage's name as shown, or the final state's.
@@ -1536,6 +1579,7 @@ mod tests {
             finding: None,
             feedback: Vec::new(),
             screenshots: Vec::new(),
+            station: None,
         });
         item.checks.push(CheckResult {
             name: "tests".into(),

@@ -29,6 +29,7 @@ fn done(item: &WorkItem) -> Event {
         finding: None,
         feedback: Vec::new(),
         screenshots: Vec::new(),
+        station: None,
     })
 }
 
@@ -60,6 +61,8 @@ fn fixing_a_pull_requests_findings_keeps_the_same_work_order() {
     }
     assert!(matches!(i.state, ItemState::Waiting(_)), "{:?}", i.state);
 
+    let logged: Vec<_> = i.trail.iter().map(|t| i.station_of(t)).collect();
+
     // 4-5: "Fix these changes" moves the SAME order onto the bug-fix line.
     let i = go(
         &i,
@@ -69,6 +72,12 @@ fn fixing_a_pull_requests_findings_keeps_the_same_work_order() {
         }),
     );
     assert_eq!(i.id, WorkItemId::numbered(7), "a new order was made");
+    let kept: Vec<_> = i.trail.iter().map(|t| i.station_of(t)).collect();
+    assert_eq!(
+        kept[..logged.len()],
+        logged[..],
+        "its log names other stages"
+    );
     assert_eq!(i.line.id, Pipeline::bug_fix().id);
     assert_eq!(i.effective_isolation(), factory_core::Isolation::Shared);
     assert_eq!(

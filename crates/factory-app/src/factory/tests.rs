@@ -998,6 +998,7 @@ async fn an_orphaned_effect_is_picked_up_after_a_restart() {
             finding: None,
             feedback: Vec::new(),
             screenshots: Vec::new(),
+            station: None,
         });
     }
 
@@ -6090,6 +6091,118 @@ async fn a_run_moves_to_the_isolation_the_user_picked() {
     assert!(target.exists(), "its own build is still good");
     assert!(told("you now have a filesystem and a network of your own"));
     finish(&item.id).await;
+}
+
+/// A bug fix moved at Ship QC is reviewed by an agent in the same run, and comes
+/// back to the user to be shipped.
+#[tokio::test]
+async fn a_bug_fix_becomes_a_feature_change_without_starting_over() {
+    use crate::factory_api::change_line;
+    let _gate = GLOBAL_KINGDOM.lock().await;
+    let floor = floor();
+    sources(&floor, "");
+    let project = CityId::new("c1");
+    crate::profile::save_project_isolation(
+        floor.project.parent().unwrap(),
+        project.clone(),
+        Some(factory_core::Isolation::Shared),
+    )
+    .unwrap();
+    let with_mock = |mut line: Pipeline| {
+        for stage in &mut line.stages {
+            if stage.kind.executor() == factory_core::Executor::Agent {
+                stage.model = Some(crate::llm::mock::MODEL_ID.into());
+            }
+        }
+        line
+    };
+    std::fs::write(
+        crate::profile::home().join("lines/feature.toml"),
+        with_mock(Pipeline::feature()).to_toml(),
+    )
+    .unwrap();
+
+    let at_gate =
+        |i: &WorkItem| matches!(i.state, ItemState::Waiting(_) | ItemState::Stopped { .. });
+    let accept = || Event::Verdict(factory_core::Verdict::Accept);
+    let id = engine::create(
+        &project,
+        "The greeting is wrong",
+        with_mock(Pipeline::bug_fix()),
+    )
+    .unwrap()
+    .id;
+    until(&id, "Design QC", at_gate).await;
+    engine::apply(&id, accept()).unwrap();
+    let built = until(&id, "Ship QC", at_gate).await;
+    assert_eq!(
+        built.reported_by(),
+        Some(StageKind::Build),
+        "{:?}",
+        built.state
+    );
+    assert!(built.repro_red.is_some());
+
+    assert!(change_line(id.to_string(), "pr-review".into())
+        .await
+        .is_err());
+    assert!(change_line(id.to_string(), "no-such-line".into())
+        .await
+        .is_err());
+    let moved = change_line(id.to_string(), "feature".into()).await.unwrap();
+    assert_eq!(moved.line.id, "feature");
+    assert_eq!(moved.stage_kind(), Some(StageKind::Review));
+    assert_eq!(moved.line.isolation, factory_core::Isolation::Shared);
+
+    let reviewed = until(&id, "Ship QC again", at_gate).await;
+    assert!(
+        matches!(reviewed.state, ItemState::Waiting(_)),
+        "{:?}",
+        reviewed.state
+    );
+    assert_eq!(reviewed.reported_by(), Some(StageKind::Review));
+    assert_eq!(reviewed.run, built.run, "the same conversation and files");
+    assert_eq!(reviewed.repro, built.repro);
+    let builds = reviewed
+        .trail
+        .iter()
+        .filter(|t| t.kind == factory_core::TrailKind::Reported)
+        .filter(|t| reviewed.station_of(t) == Some(StageKind::Build));
+    assert_eq!(builds.count(), 1, "it was not built again");
+
+    engine::apply(&id, accept()).unwrap();
+    let over = until(&id, "the end", |i| {
+        i.state.is_settled() || matches!(i.state, ItemState::Stopped { .. })
+    })
+    .await;
+    assert!(
+        matches!(over.state, ItemState::Shipped { .. }),
+        "{:?}",
+        over.state
+    );
+    assert!(change_line(id.to_string(), "bug-fix".into()).await.is_err());
+}
+
+/// A stranger's text is walled in when its order is moved to a line that builds,
+/// even if the line it came from only read.
+#[tokio::test]
+async fn untrusted_work_is_sealed_when_it_changes_line() {
+    let _gate = GLOBAL_KINGDOM.lock().await;
+    let _floor = floor();
+    let request: factory_core::Request = serde_json::from_value(serde_json::json!({
+        "id": "RQ-1", "project": "c1", "source": "issues", "kind": "github-issues",
+        "title": "t", "body": "b", "trust": "untrusted", "state": "Ready",
+    }))
+    .unwrap();
+    assert_eq!(request.trust, factory_core::Trust::Untrusted);
+    let from = request.id.clone();
+    lock().unwrap().requests.push(request);
+    let (id, _) = with_a_run("c1", |i| i.from_request = Some(from));
+    assert!(!engine::item(&id).unwrap().has_isolated_files());
+    let line = Pipeline::feature();
+    let moved = engine::apply(&id, Event::ChangeLine { line }).unwrap();
+    assert_eq!(moved.line.id, "feature");
+    assert!(moved.has_isolated_files());
 }
 
 /// Offered to a work order's own run on another project, and to nothing else.

@@ -505,7 +505,7 @@ pub fn busy_since(item: &WorkItem) -> Option<Timestamp> {
         .find(|t| {
             matches!(
                 t.kind,
-                TrailKind::Verdict | TrailKind::Remedied | TrailKind::Resumed
+                TrailKind::Verdict | TrailKind::Remedied | TrailKind::Resumed | TrailKind::Moved
             )
         })
         .and_then(|t| t.at)

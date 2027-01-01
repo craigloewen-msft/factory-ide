@@ -121,8 +121,7 @@ enum Phase {
 const QUEUED: Phase = Phase::Waiting("queued", "In the queue");
 
 /// The stage a dispatch started. Its note names it ("Build started."), which
-/// outlives a review being turned into a fix; the index then points into the
-/// item's new line, so it is only the fallback.
+/// outlives a change of line even in trails that do not say what the stage was.
 fn dispatched(item: &WorkItem, entry: &TrailEntry) -> Phase {
     let named = entry.note.split(" started").next().unwrap_or_default();
     // A station since removed, still in old trails.
@@ -134,7 +133,7 @@ fn dispatched(item: &WorkItem, entry: &TrailEntry) -> Phase {
         .find(|k| k.label() == named)
         // What older trails called Design and Agent review.
         .or_else(|| StageKind::from_key(&named.to_lowercase()))
-        .or_else(|| item.line.stages.get(entry.stage).map(|s| s.kind))
+        .or_else(|| item.station_of(entry))
         .unwrap_or(StageKind::Build);
     Phase::Stage(kind.key(), kind.label(), Some(kind))
 }
@@ -466,6 +465,7 @@ mod tests {
                 kind: *kind,
                 note: note.to_string(),
                 stop: None,
+                station: None,
             })
             .collect();
         if let Some(at) = done {

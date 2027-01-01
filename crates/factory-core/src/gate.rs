@@ -117,12 +117,7 @@ fn guard_warnings(item: &WorkItem) -> Vec<String> {
         .trail
         .iter()
         .rposition(|t| {
-            t.kind == TrailKind::Reported
-                && item
-                    .line
-                    .stages
-                    .get(t.stage)
-                    .is_some_and(|s| s.kind.builds())
+            t.kind == TrailKind::Reported && item.station_of(t).is_some_and(|k| k.builds())
         })
         .unwrap_or(0);
     item.trail[since..]
@@ -169,6 +164,7 @@ mod tests {
             kind,
             note: note.into(),
             stop: None,
+            station: None,
         };
         // Build is stage 4 on the bug-fix line, QC stage 5.
         item.trail.push(guarded(4, TrailKind::Reported, "built"));

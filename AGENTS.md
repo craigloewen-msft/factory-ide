@@ -81,6 +81,7 @@ the factory adds):
 | the plant (the screen) | `PlantStatus`, `components/factory/plant.rs` |
 | shared resources (the screen) | `SharedResource`, `ResourceInventory`, `wells.rs` |
 | a security advisory taken in | `ExternalKind::Advisory`, `WorkItem::advisory`, `SourceSpec::advisories` |
+| moved to another line, on an order | `Event::ChangeLine`, `line_change.rs`, `WorkItem::next_line`, `components/factory/line_control.rs` |
 | the andon, a stop, a remedy | `ItemState::Stopped`, `StopKind`, `Remedy`, `stop.rs` |
 | blocked, start after, waits for | `Dependency`, `WorkItem::is_blocked`, `factory/dependencies.rs` |
 | a lease, waiting behind someone | `LeaseBook`, `Leased`, `factory/leases.rs` |

@@ -987,6 +987,7 @@ mod tests {
             kind: TrailKind::Dispatched,
             note: String::new(),
             stop: None,
+            station: None,
         };
         item.trail.push(dispatched(1));
         let mut plan = Plan::opened(

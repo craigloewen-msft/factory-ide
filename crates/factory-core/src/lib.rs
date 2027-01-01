@@ -22,6 +22,7 @@ pub mod ids;
 pub mod insights;
 pub mod intake;
 pub mod lease;
+pub mod line_change;
 pub mod metrics;
 pub mod mockdata;
 pub mod model;

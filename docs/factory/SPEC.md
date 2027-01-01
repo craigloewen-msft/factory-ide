@@ -233,6 +233,26 @@ The mocks show seven starter lines (`mocks/assets/data.js` → `LINES`). Two of
 them are today's flows: **PR review** is `begin_review` → findings →
 `post_review`, and **Fix PR findings** is `begin_fix` → `push_fix`.
 
+**Moving an order to another line.** The user can move an order from its page,
+for example a bug fix that turns out to need an agent review. It keeps its
+number, run, files, approved proposal, repro, log and cost
+(`Event::ChangeLine`, `factory_core::line_change`):
+
+- It goes to the first station of the new line whose job is not done. A bug fix
+  at Ship QC goes to Agent review on Feature change, then back to Ship QC.
+- While an agent works it moves when that stage ends. A stopped order moves once
+  it carries on, so the ways out of the stop stay as they were.
+- It cannot move at Ship or later. PR review, PR feedback and Investigate orders
+  cannot move, and nothing can move to those lines.
+- It cannot move past a review the user has not given. With its proposal still to
+  approve, the new line needs a Design QC too. While it waits at a gate, the new
+  line must ask him again before Ship, unless it stays at that gate. The panel
+  marks a gate set to `never` as one that does not stop.
+- A repro that was never seen to fail is dropped if the new line has no Reproduce
+  ahead, and Ship QC says that none was kept.
+- The log counts stages along the line, so a move writes down which station each
+  entry was about (`TrailEntry::station`).
+
 ### 4.4 Stations
 
 Every line walks the same seven stations, left to right (`flow::Station`); a
@@ -342,8 +362,9 @@ Nothing else on the page decides the order.
 - An action that ends in "…" opens one panel that asks only its own question.
 - What the user edits where he reads it (a review's comments, answers to
   feedback) stays in the packet. The button that sends it is in the bar.
-- Restart from intake and what the order waits for stand under the bar. They
-  move an order without deciding it.
+- Restart from intake and what the order waits for stand under the bar, and its
+  line and isolation are under the title. They change an order without deciding
+  it.
 
 `factory_core::actions` is this table in code, and its tests hold it to it.
 
